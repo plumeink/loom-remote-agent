@@ -279,6 +279,116 @@ fn failed_submission_does_not_leave_a_dispatch_or_a_command() {
 }
 
 #[tokio::test]
+async fn signed_executor_can_delegate_only_the_advertised_nonlocal_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let store = &app.db;
+    let (_, _, work) = setup(store);
+    let mut ep = endpoint("east");
+    ep.executor = body();
+    let call = store
+        .record_call(
+            &work,
+            "tool_call",
+            json!({
+                "call_key":"aliases","tool_id":"code_exec","arguments":{"code":"return 1"}
+            }),
+        )
+        .unwrap();
+    let pid = call["id"].as_str().unwrap();
+    let mut command = body();
+    command["tools"] = json!([
+        {"name":"west.project.read","input_schema":{}},
+        {"name":"project_read","input_schema":{}},
+        {"name":"local","input_schema":{}}
+    ]);
+    command["local_bindings"] = json!({"local":body()});
+    store
+        .submit_native(&work, pid, &ep, json!({}), command)
+        .unwrap();
+    let sender = Peer::new(&ep.realm, &ep.endpoint, &ep.peer, ep.key.as_bytes()).unwrap();
+    let deadline = (chrono::Utc::now() + chrono::Duration::seconds(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for (name, child) in [
+        ("west.project.read", "id"),
+        ("project_read", "alias"),
+        ("local", "wrong-route"),
+        ("west.project.write", "unlisted"),
+    ] {
+        let frame = sender
+            .command(
+                "oi.delegate",
+                child,
+                None,
+                &deadline,
+                json!({
+                    "parent_request_id":pid, "child_id":child, "action":name, "arguments":{}
+                }),
+            )
+            .unwrap();
+        receive(&app, &ep, &frame).await;
+        receive(&app, &ep, &frame).await;
+    }
+    let pending = store.children_pending(&work, pid).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0]["payload"]["action"], "west.project.read");
+    assert_eq!(pending[1]["payload"]["action"], "project_read");
+}
+
+#[tokio::test]
+async fn mixed_alias_and_id_local_receipts_are_audited_under_the_same_tool_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let store = &app.db;
+    let (_, rid, work) = setup(store);
+    let ep = endpoint("east");
+    let id = "east.loom-devops.status";
+    let alias = "loom-devops_status";
+    let source = json!({"app":"devops","action":"status","channel":"ops"});
+    let tool = json!({"source":"oi","id":id,"model_name":alias,"revision":"r1",
+        "binding":{"service":"loom-devops","member":"status","source":source}});
+    let call = store.record_call(&work,"tool_call",json!({
+        "call_key":"parallel","tool_id":"code_exec","arguments":{"code":"return 1"},"directory":[tool]
+    })).unwrap();
+    let pid = call["id"].as_str().unwrap();
+    let target = json!({"service":"loom-devops","action":"status","expected_source":source});
+    let mut command = body();
+    command["local_bindings"] = json!({(id):target,(alias):target});
+    store
+        .submit_native(&work, pid, &ep, json!({}), command)
+        .unwrap();
+    let envelope = store
+        .read(|c| Ok(ep.existing(c, &store.journal, pid).unwrap().unwrap().0))
+        .unwrap();
+    let reply = envelope.receipt(1,"succeeded",json!({"result":["a","b"],"local_calls":[
+        {"action":alias,"child_id":"1","arguments":{},"call_id":"alias","status":"succeeded","result":"a"},
+        {"action":id,"child_id":"2","arguments":{},"call_id":"id","status":"succeeded","result":"b"}
+    ]})).unwrap();
+    receive(&app, &ep, &reply).await;
+    receive(&app, &ep, &reply).await;
+    let calls = store.list("u", "tool_call", Some(&rid)).unwrap();
+    let children = calls
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["parent_id"] == pid)
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    assert!(
+        children
+            .iter()
+            .all(|c| c["tool_id"] == id && c["status"] == "completed")
+    );
+    for (cid, value) in [("alias", "a"), ("id", "b")] {
+        assert!(
+            children
+                .iter()
+                .any(|c| c["oi_call_id"] == cid && c["result"] == value)
+        );
+    }
+}
+
+#[tokio::test]
 async fn late_native_receipt_after_cancel_cannot_resume_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());

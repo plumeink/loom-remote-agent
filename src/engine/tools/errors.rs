@@ -1,0 +1,126 @@
+use jsonschema::ValidationError;
+use serde_json::{Value, json};
+
+/// Use the public schema location, never the rejected value or unrecognised keys.
+pub(super) fn argument_failure(error: &ValidationError<'_>) -> String {
+    use jsonschema::error::ValidationErrorKind::*;
+    let reason = match &error.kind {
+        Maximum { .. }
+        | Minimum { .. }
+        | ExclusiveMaximum { .. }
+        | ExclusiveMinimum { .. }
+        | MaxLength { .. }
+        | MinLength { .. }
+        | MaxItems { .. }
+        | MinItems { .. }
+        | Required { .. }
+        | Type { .. } => error.masked().to_string(),
+        _ => "check the tool parameters".to_owned(),
+    };
+    format!(
+        "INVALID_ARGUMENT: arguments do not match tool schema at {}: {reason}",
+        error.schema_path
+    )
+}
+
+// Only these short, structured validation messages can be reconstructed
+// without copying caller data, credentials or stack traces into the prompt.
+fn range(message: &str) -> Option<String> {
+    let (field, limits) = message.split_once(" must be between ")?;
+    if field.is_empty()
+        || field.len() > 64
+        || !field
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let (lo, hi) = limits.split_once(" and ")?;
+    let (lo, hi) = (lo.parse::<i64>().ok()?, hi.parse::<i64>().ok()?);
+    Some(format!("{field} must be between {lo} and {hi}"))
+}
+
+/// ToolCall retains the original receipt for audit. The model only needs
+/// diagnostic codes and guidance that does not quote arbitrary remote errors.
+pub(in crate::engine) fn model_result(error: &Value) -> Value {
+    if let Some(text) = error.as_str() {
+        return json!({"error":text});
+    }
+    let code = error["code"].as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    });
+    let Some(code) = code else {
+        return json!({"error":"tool failed"});
+    };
+    let message = error["message"].as_str().unwrap_or_default();
+    let hint = match code {
+        "INVALID_ARGUMENT" | "INVALID_ARGUMENTS" => range(message).unwrap_or_else(|| {
+            "Check parameter names, types and limits against the tool schema.".into()
+        }),
+        "PROGRAM_ERROR" if message.starts_with("syntax error:") => {
+            "Invalid Lua syntax. Use key=value in tables.".into()
+        }
+        "PROGRAM_ERROR" if message.starts_with("request failed: \"FORBIDDEN\"") => {
+            "FORBIDDEN. Verify the delegated tool name and permissions before retrying.".into()
+        }
+        "PROGRAM_ERROR" if message.contains("(global 'pcall')") => {
+            "pcall is unavailable. Use tools.parallel and check each result for an error.".into()
+        }
+        "PROGRAM_ERROR" => "Lua execution failed. Check the program and tool arguments.".into(),
+        "BINDING_CHANGED" => "Refresh tools and verify the current name and parameters.".into(),
+        _ => "Tool request failed. Check the error code before retrying.".into(),
+    };
+    json!({"error":{"code":code,"message":hint}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_reports_public_constraint_without_input_values() {
+        let validator = jsonschema::validator_for(&json!({
+            "type":"object","properties":{"yield_time_ms":{"type":"integer","minimum":0,"maximum":30000}}
+        })).unwrap();
+        for input in [json!(60000), json!("private-token")] {
+            let args = json!({"yield_time_ms":input});
+            let reason = argument_failure(&validator.validate(&args).unwrap_err());
+            assert!(reason.contains("yield_time_ms"));
+            assert!(!reason.contains("private-token") && !reason.contains("60000"));
+            if input.is_number() {
+                assert!(reason.contains("30000"));
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_error_only_discloses_safe_diagnostics() {
+        let error = json!({"code":"INVALID_ARGUMENT","message":"yield_time_ms must be between 0 and 30000",
+            "metadata":{"token":"secret"}});
+        assert_eq!(
+            model_result(&error),
+            json!({"error":{"code":"INVALID_ARGUMENT",
+            "message":"yield_time_ms must be between 0 and 30000"}})
+        );
+        for code in [
+            "PROGRAM_ERROR",
+            "RELEASE_NOT_FOUND",
+            "INVALID_ARGUMENT",
+            "not a safe code: secret",
+        ] {
+            let error = json!({"code":code,"message":"request failed: \"FORBIDDEN\"\nstack traceback: secret","extra":"secret"});
+            let out = model_result(&error);
+            assert!(!out.to_string().contains("secret"));
+            if code == "PROGRAM_ERROR" {
+                assert!(out.to_string().contains("FORBIDDEN"));
+            }
+        }
+        assert_eq!(
+            model_result(&json!("approval denied")),
+            json!({"error":"approval denied"})
+        );
+    }
+}

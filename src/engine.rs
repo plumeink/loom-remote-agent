@@ -109,7 +109,16 @@ fn stored_history(v: &Value) -> Vec<Value> {
         if !matches!(role, "user" | "assistant" | "tool") {
             continue;
         }
-        let content = if m["content"].is_string() || m["content"].is_array() {
+        let content = if role == "tool"
+            && m["status"] == "failed"
+            && let Some(error) = m["content"]
+                .pointer("/structuredContent/error")
+                .filter(|e| e.is_object())
+        {
+            // Project historical OI failures like live receipts. The stored
+            // content can contain an additional raw copy of the remote error.
+            json!(tools::errors::model_result(error).to_string())
+        } else if m["content"].is_string() || m["content"].is_array() {
             m["content"].clone()
         } else {
             json!(m["content"].to_string())
@@ -117,9 +126,10 @@ fn stored_history(v: &Value) -> Vec<Value> {
         // A historic tool receipt can outlive the ModelCall that issued it.
         // Render it as source material unless the provider-native pair is present.
         let mut message = if role == "tool" {
-            if m["content"]["content"]
-                .as_array()
-                .is_some_and(|bs| bs.iter().any(|b| b["type"] == "image"))
+            if m["status"] != "failed"
+                && m["content"]["content"]
+                    .as_array()
+                    .is_some_and(|bs| bs.iter().any(|b| b["type"] == "image"))
             {
                 json!({"role":"user","source":"tool_evidence","content":m["content"].to_string()})
             } else {
@@ -374,7 +384,7 @@ fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
-        let mut description = "Run a Lua program. Use return tools.call('name', {key=value}), or return tools.parallel({{id='name',args={}}}). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Return values become the tool result.".to_owned();
+        let mut description = "Run a Lua program. Use return tools.call('name', {key=value}), or return tools.parallel({{id='name',args={}}}). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Parallel results are ordered and may individually contain error. Check them before reporting success. Return values become the tool result.".to_owned();
         if has_oi {
             description.push_str(" Use search_tools to discover additional OI Service operations and their signatures.");
         }
@@ -1085,6 +1095,24 @@ mod image_degrade_tests {
             "[image not shown to this model: https://example.com/a.png]"
         );
         assert_eq!(degraded[1]["content"], "plain text");
+    }
+
+    #[test]
+    fn failed_receipt_replay_uses_safe_guidance_not_raw_text_or_media() {
+        let receipt = json!({"isError":true,
+            "structuredContent":{"error":{
+                "code":"INVALID_ARGUMENT","message":"yield_time_ms must be between 0 and 30000",
+                "detail":"secret"
+            }},
+            "content":[{"type":"text","text":"secret"},{"type":"image","data":"secret"}]
+        });
+        let history = chat_history(&json!([{
+            "role":"tool","event_id":"e","status":"failed","content":receipt
+        }]));
+        let content = history[0]["content"].as_str().unwrap();
+        assert!(content.contains("yield_time_ms must be between 0 and 30000"));
+        assert!(!content.contains("secret"));
+        assert_eq!(history[0]["source_event_id"], "e");
     }
 
     #[test]

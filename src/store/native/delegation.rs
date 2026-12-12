@@ -106,7 +106,10 @@ impl Store {
         let child = p["child_id"].as_str().unwrap_or("");
         let valid = if let Some((original, reply)) = ep.existing(c, j, parent).map_err(map_err)? {
             !e.expired()&&!original.expired()&&e["schema_version"]==1&&e["routing_key"].is_null()
-            && p["action"].as_str().is_some_and(|a|original["payload"]["local_bindings"].get(a).is_none())
+            && p["action"].as_str().is_some_and(|a| {
+                original["payload"]["local_bindings"].get(a).is_none()
+                && original["payload"]["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["name"] == a))
+            })
             && !child.is_empty()&&p["action"].is_string()&&p["arguments"].is_object()
             && !reply.is_some_and(|r|r.final_status()) && serde_json::from_value::<Publication>(ep.executor.clone()).is_ok_and(|b|b.matches(&original["payload"]))
             && c.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE id=? AND kind='tool_call' AND json_extract(doc,'$.tool_id')='code_exec' AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled'))",[parent],|r|r.get::<_,bool>(0))?
@@ -229,7 +232,7 @@ impl Store {
                 .find(|t| {
                     let b = &t["binding"];
                     t["source"] == "oi"
-                        && t["model_name"] == name
+                        && (t["id"] == name || t["model_name"] == name)
                         && target.is_object()
                         && b["service"] == target["service"]
                         && b["member"] == target["action"]

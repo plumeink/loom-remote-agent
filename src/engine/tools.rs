@@ -1,5 +1,6 @@
 use super::*;
 mod delegation;
+pub(super) mod errors;
 pub(crate) mod install;
 mod refresh;
 use crate::catalog::ToolScope;
@@ -47,7 +48,7 @@ fn program_tool_id<'a>(dir: &'a [Value], name: &str) -> Option<&'a str> {
 
 fn result_of(call: &Value) -> Value {
     if call["status"] == "failed" {
-        json!({"error":call["error"].as_str().unwrap_or("tool failed")})
+        errors::model_result(&call["error"])
     } else {
         call["result"].clone()
     }
@@ -369,7 +370,10 @@ fn settle(app: &App, w: &Work, call: &Value, result: Result<Value>) -> Result<Va
                         return Ok(pending(id));
                     }
                     receipt["status"] = json!("failed");
-                    receipt["error"] = json!(format!("OI tool error: {}", v["content"]));
+                    receipt["error"] = match v.pointer("/structuredContent/error") {
+                        Some(error) if error.is_object() => error.clone(),
+                        _ => json!(format!("OI tool error: {}", v["content"])),
+                    };
                 }
             }
             if !matches!(tool, "read_note" | "code_exec" | "search_notes") {
@@ -401,7 +405,9 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
         let args=&effective_args;
         if let Some(schema)=tool.get("input_schema").filter(|s|s.is_object()){
             let validator=jsonschema::validator_for(schema).map_err(|e|anyhow!("invalid tool schema: {e}"))?;
-            if !validator.is_valid(args){bail!("arguments do not match tool schema")}
+            if let Err(error) = validator.validate(args) {
+                bail!("{}", errors::argument_failure(&error));
+            }
         }
         if !app.db.renew(w,app.cfg.lease_seconds)?{bail!("run is no longer active")}
         if install::prepare(app,w,&tool,call)?{return Ok(pending(s(call,"id")?))}

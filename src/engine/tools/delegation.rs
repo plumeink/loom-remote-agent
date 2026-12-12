@@ -1,6 +1,34 @@
 use super::*;
 use loom_core::wire::Envelope;
 
+// OIS checks the exact action string before calling RA. Publish both spellings
+// only after the live grant, executor and result-sharing checks have passed.
+// Neither the private binding nor the Run directory belongs in a descriptor.
+fn publish_member(
+    tool: &Value,
+    target: Option<Value>,
+    tools: &mut Vec<Value>,
+    local: &mut Value,
+) -> Result<()> {
+    let id = s(tool, "id")?;
+    let alias = model_name(tool, id);
+    let advertised_alias = (tool["source"] == "oi" || tool["direct"] == true) && alias != id;
+    // The native descriptor contract caps each name at 256 bytes. A long
+    // qualified ID must not cause OIS to reject the whole directory.
+    for name in std::iter::once(id).chain(advertised_alias.then_some(alias.as_str())) {
+        if name.len() > 256 {
+            continue;
+        }
+        tools.push(json!({
+            "name":name,"description":tool["description"],"input_schema":tool["input_schema"]
+        }));
+        if let Some(binding) = &target {
+            local[name] = binding.clone();
+        }
+    }
+    Ok(())
+}
+
 async fn child(app: &App, w: &Work, call: &Value, e: &Envelope) -> Result<Value> {
     let owner = s(&w.run, "owner")?;
     let agent = s(&w.run, "agent_id")?;
@@ -98,8 +126,8 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                 let mut routes = std::collections::BTreeMap::new();
                 let mut tools = Vec::new();
                 for t in &live {
-                    let id = s(t, "id")?;
-                    let name = if t["source"] == "oi" {
+                    let mut target = None;
+                    if t["source"] == "oi" {
                         let binding = &t["binding"];
                         if binding["source"]["app"] == "code-mode"
                             && binding["source"]["action"] == "execute"
@@ -122,26 +150,20 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                         if !config.allows_result(from, dest) {
                             continue;
                         }
-                        let name = model_name(t, id);
                         if *from == instance && config.local_dispatch(t) {
-                            let mut target = json!({
+                            let mut local_action = json!({
                                 "service":binding["service"], "action":binding["member"],
                                 "expected_source":binding["source"]
                             });
                             if let Some(rev) =
                                 binding.get("expected_revision").filter(|v| v.is_string())
                             {
-                                target["expected_revision"] = rev.clone();
+                                local_action["expected_revision"] = rev.clone();
                             }
-                            local[&name] = target;
+                            target = Some(local_action);
                         }
-                        name
-                    } else {
-                        id.to_string()
-                    };
-                    tools.push(json!({
-                        "name":name,"description":t["description"],"input_schema":t["input_schema"]
-                    }));
+                    }
+                    publish_member(t, target, &mut tools, &mut local)?;
                 }
                 if let Err(err) = app
                     .db
@@ -193,4 +215,64 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
         json!({"status":"unknown","recovery_status":"awaiting_verification"}),
     )?;
     Ok(pending(cid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_checked_members_reach_oi_under_both_discovery_spellings() {
+        let status = json!({
+            "id":"ra-oi.loom-devops.status","model_name":"loom-devops_status",
+            "source":"oi","description":"deployment state","input_schema":{"type":"object"},
+            "binding":{"secret":"private"}
+        });
+        let read = json!({
+            "id":"office.dev.read","source":"oi","direct":true,"model_name":"dev_read",
+            "description":"read a file","input_schema":{"type":"object"}
+        });
+        let mut descriptors = vec![];
+        let mut local = json!({});
+        let target = json!({"service":"loom-devops","action":"status","expected_revision":"rev"});
+        publish_member(&status, Some(target.clone()), &mut descriptors, &mut local).unwrap();
+        publish_member(&read, None, &mut descriptors, &mut local).unwrap();
+        assert_eq!(descriptors.len(), 4);
+        assert_eq!(local.as_object().unwrap().len(), 2);
+        let dir = vec![status, read];
+        for descriptor in descriptors {
+            let name = descriptor["name"].as_str().unwrap();
+            let id = program_tool_id(&dir, name).unwrap();
+            assert_eq!(descriptor.as_object().unwrap().len(), 3);
+            assert_eq!(descriptor["input_schema"]["type"], "object");
+            assert!(!descriptor.to_string().contains("private"));
+            if id == "ra-oi.loom-devops.status" {
+                assert_eq!(local[name], target);
+            } else {
+                assert_eq!(id, "office.dev.read");
+                assert!(local.get(name).is_none());
+            }
+        }
+        assert_eq!(program_tool_id(&dir, "ra-oi.loom-devops.deploy"), None);
+        assert_eq!(native_tool_id(&dir, "loom-devops_status"), None);
+    }
+
+    #[test]
+    fn no_duplicate_or_unusable_names_in_the_delegated_directory() {
+        let mut descriptors = vec![];
+        let mut local = json!({});
+        for t in [
+            json!({"id":"read_note","source":"builtin","input_schema":{}}),
+            json!({"id":"single","source":"oi","model_name":"single","input_schema":{}}),
+            json!({"id":"x".repeat(257),"source":"oi","model_name":"short","input_schema":{}}),
+        ] {
+            publish_member(&t, None, &mut descriptors, &mut local).unwrap();
+        }
+        let names: Vec<_> = descriptors
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read_note", "single", "short"]);
+        assert_eq!(local, json!({}));
+    }
 }
