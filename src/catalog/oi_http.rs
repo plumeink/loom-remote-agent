@@ -6,21 +6,52 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode};
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
+pub(super) type ServicePeers = BTreeMap<String, String>;
+
+pub(super) fn service_peers(instance: &str, plugin: &str) -> R<Option<ServicePeers>> {
+    let raw = match std::env::var("LOOM_OI_SERVICE_PEERS") {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(_) => return Err("invalid LOOM_OI_SERVICE_PEERS".into()),
+    };
+    let mut config: BTreeMap<String, BTreeMap<String, ServicePeers>> =
+        serde_json::from_str(&raw).map_err(|_| "invalid LOOM_OI_SERVICE_PEERS")?;
+    let Some(mapping) = config
+        .get_mut(instance)
+        .and_then(|plugins| plugins.remove(plugin))
+    else {
+        return Ok(None);
+    };
+    if mapping.is_empty()
+        || mapping.iter().any(|(service, alias)| {
+            id(service).is_err() || alias.trim().is_empty() || alias == instance
+        })
+    {
+        return Err("invalid OIS service peer mapping".into());
+    }
+    Ok(Some(mapping))
+}
+
 impl Catalog {
     async fn oi_request(
         &self,
         settings: &Value,
         method: Method,
         path: &str,
+        alias: Option<&str>,
     ) -> R<(RequestBuilder, bool)> {
         let base = origin(string(settings, "base_url")?).map_err(err)?;
         let instance = string(settings, "ois_instance_id")?;
-        let token =
-            crate::store::native::static_token(instance, &base.origin().ascii_serialization())?.or(
-                paired_token(&self.home, &base.origin().ascii_serialization(), instance)
-                    .map_err(err)?
-                    .or_else(|| local_workspace_token(&base, instance)),
-            );
+        let authority = base.origin().ascii_serialization();
+        let token = if let Some(alias) = alias {
+            Some(crate::store::native::service_peer(instance, alias, &authority)?.1)
+        } else if let Some(token) = crate::store::native::static_token(instance, &authority)? {
+            Some(token)
+        } else {
+            paired_token(&self.home, &authority, instance)
+                .map_err(err)?
+                .or_else(|| local_workspace_token(&base, instance))
+        };
         let mut request = self
             .oi_http
             .request(method, base.join(path).map_err(err)?)
@@ -41,9 +72,10 @@ impl Catalog {
     pub(super) async fn oi_http_services(
         &self,
         settings: &Value,
+        alias: Option<&str>,
     ) -> R<(Vec<Value>, Vec<Value>, Option<Value>)> {
         let (req, authenticated) = self
-            .oi_request(settings, Method::GET, "/api/v1/consumer/services")
+            .oi_request(settings, Method::GET, "/api/v1/consumer/services", alias)
             .await?;
         let req = req.header("Loom-Catalog-Limit", "100");
         let mut services = Vec::new();
@@ -67,16 +99,23 @@ impl Catalog {
                 return Err(format!("OI catalog HTTP status {}", response.status()));
             }
             let mut data = response_json(response).await?;
-            if (data.get("instance_id").is_some()
+            if (alias.is_some()
+                || data.get("instance_id").is_some()
                 || cursor.is_some()
                 || !data["next_cursor"].is_null())
                 && data["instance_id"] != settings["ois_instance_id"]
             {
                 return Err("conflict: OIS catalog identity changed".into());
             }
-            if data["core_available"] == true && authenticated && cursor.is_none() {
+            // A scoped peer is already provisioned. Its permissions must
+            // never replace the default OIS link or register an executor.
+            if alias.is_none()
+                && data["core_available"] == true
+                && authenticated
+                && cursor.is_none()
+            {
                 let (request, _) = self
-                    .oi_request(settings, Method::GET, "/api/v1/consumer/core")
+                    .oi_request(settings, Method::GET, "/api/v1/consumer/core", None)
                     .await?;
                 let response = request
                     .send()
@@ -154,7 +193,7 @@ impl Catalog {
                 .await;
         }
         let (request, authenticated) = self
-            .oi_request(&settings, Method::POST, "/api/v1/exec")
+            .oi_request(&settings, Method::POST, "/api/v1/exec", None)
             .await?;
         if !authenticated
             && (body.get("workspace").is_some()
@@ -249,6 +288,29 @@ impl Catalog {
         }
         let settings = self.oi_settings(tool)?;
         let instance = string(&settings, "ois_instance_id")?;
+        // A pinned tool cannot silently migrate to another credential, even
+        // when the same service also appears in the default peer's directory.
+        let mapping = service_peers(instance, string(tool, "instance")?)?;
+        let service = string(&tool["binding"], "service")?;
+        let pinned = tool["binding"]["service_peer"].as_str();
+        if let Some(mapping) = mapping {
+            let alias = mapping
+                .get(service)
+                .ok_or("forbidden: no peer for this OIS service")?;
+            if pinned != Some(alias.as_str()) {
+                return Err("conflict: OIS service credential changed; refresh tools".into());
+            }
+            let base = origin(string(&settings, "base_url")?).map_err(err)?;
+            let (endpoint, _) = crate::store::native::service_peer(
+                instance,
+                alias,
+                &base.origin().ascii_serialization(),
+            )?;
+            return Ok(Some((alias.clone(), endpoint)));
+        }
+        if pinned.is_some() {
+            return Err("forbidden: OIS service credential mapping removed".into());
+        }
         Ok(crate::store::native::find(&self.db()?, instance)?.map(|ep| (instance.to_string(), ep)))
     }
     async fn request_native(

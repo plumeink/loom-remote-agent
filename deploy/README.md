@@ -56,6 +56,16 @@ python scripts/deploy.py --bundle release --state .loom/deployment --workspace .
 
 两种方式只启动 RA。未指定 RA 自身的数据库和事件队列时使用本地 SQLite。跨部署调用仍使用 OIS 已授权的原生通道。它们核对已登记的 OIS 身份并查看可用目录，保留现有 OIS 与 OIC 的配置。不再使用该 OIS 时，先撤销不需要的凭据和授权。
 
+### 一个 OIS 上有多组消费凭据
+
+已有插件迁移时保留插件 ID 和 Service ID，把插件的 `transport` 设为 `oi-http`，`ois_instance_id` 填真实实例 ID。工作区仍用原默认连接。若同一插件下的 Service 分属不同消费身份，可给 `LOOM_OI_PEERS` 增加独立别名。每个别名与默认连接使用相同的 `origin`、`realm` 和 `endpoint`，并在 OIS 配置各自的 `peer`、密钥和消费凭据。将 `LOOM_OI_SERVICE_PEERS` 设置为以下结构的 JSON。
+
+```json
+{"ois_id":{"existing-plugin":{"files":"files-scope","messages":"messages-scope"}}}
+```
+
+以上三层键依次为真实 OIS 实例 ID、插件 ID、Service ID。该插件只同步显式列出的 Service，按别名分别认证。缺凭据或撤销授权时拒绝调用，切换映射后要刷新工具。未列出的插件仍使用原连接。只在允许执行器处理对应结果时，才将别名加入执行器所属连接的 `share_with_executor` 列表。迁移前先备份 HOME，核对更新前后的工具 ID 和 Agent 授权。
+
 ## 首次核对
 
 1. 新建部署会在独立 OIC 安装 Code Mode，再由 Workspace Bundle 创建 `local` 项目。已有部署只读取可见项目。启动输出分别报告目录中的执行器、项目和模型配置。目录可见不代表 Agent 已获授权或执行器可运行。

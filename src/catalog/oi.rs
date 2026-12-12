@@ -71,6 +71,7 @@ impl Catalog {
         inst: &Value,
         settings: &Value,
         service: &Value,
+        service_peer: Option<&String>,
     ) -> R<Vec<Value>> {
         let native = settings["transport"] == "oi-http";
         if native && service["ready"] == false {
@@ -133,6 +134,9 @@ impl Catalog {
             let mut binding = json!({"transport":transport,"instance":instance,"service":sid,"member":name,"source":source});
             if native {
                 oi_workspace::bind_source(&mut binding, settings, service, remote)?;
+                if let Some(peer) = service_peer {
+                    binding["service_peer"] = json!(peer);
+                }
             }
             tools.push(json!({"id":format!("{set}.{name}"), "source":"oi","instance":instance,"toolset":set,
                 "binding":binding,"local_id":name,"model_name":format!("{sid}_{name}"),"input_schema":schema,
@@ -152,9 +156,31 @@ impl Catalog {
         &self,
         inst: &Value,
         settings: &Value,
+        peers: Option<&oi_http::ServicePeers>,
     ) -> R<(Vec<ServiceSnapshot>, Vec<Value>, Option<Value>)> {
-        let (services, issues, binding) = if settings["transport"] == "oi-http" {
-            self.oi_http_services(settings).await?
+        let (services, issues, binding) = if let Some(peers) = peers {
+            // Authenticate one paginated catalog per credential, not per
+            // action. A public service may appear in every response.
+            let mut scoped = Vec::new();
+            for alias in peers.values().collect::<BTreeSet<_>>() {
+                let (rows, _, _) = self.oi_http_services(settings, Some(alias)).await?;
+                for row in rows {
+                    let service = string(&row, "id")?;
+                    if peers.get(service) == Some(alias) {
+                        scoped.push(row);
+                    }
+                }
+            }
+            // A previously accessible service can disappear on revocation.
+            // Keep its identity for diagnostics, never take a different peer.
+            for service in peers.keys() {
+                if !scoped.iter().any(|row| row["id"] == *service) {
+                    scoped.push(json!({"id":service,"ready":false,"error":"unavailable to the configured OIS service peer"}));
+                }
+            }
+            (scoped, Vec::new(), None)
+        } else if settings["transport"] == "oi-http" {
+            self.oi_http_services(settings, None).await?
         } else {
             (self.oi_mcp_services(settings).await?, Vec::new(), None)
         };
@@ -169,7 +195,9 @@ impl Catalog {
                 id: key.into(),
                 kind: oi_workspace::service_kind(service).into(),
                 host: service.get("host").unwrap_or(&service["host_id"]).clone(),
-                definitions: self.oi_definitions(inst, settings, service).await,
+                definitions: self
+                    .oi_definitions(inst, settings, service, peers.and_then(|p| p.get(key)))
+                    .await,
             });
         }
         Ok((snapshots, issues, binding))
@@ -212,7 +240,26 @@ impl Catalog {
         let generation: i64 = self.db()?.query_row(
             "INSERT INTO catalog_refresh VALUES(?1,1) ON CONFLICT(id) DO UPDATE SET generation=generation+1 RETURNING generation",
             [&job], |r|r.get(0)).map_err(err)?;
-        let result = self.oi_snapshot(&inst, &settings).await;
+        let mut peer_scoped = false;
+        let result = if settings["transport"] == "oi-http" {
+            let instance = string(&settings, "ois_instance_id")?;
+            let previous = self.get("oi-discovery", key);
+            peer_scoped = match previous {
+                Ok(status) => status["service_peer_scope"] == instance,
+                Err(e) if e.starts_with("not found:") => false,
+                Err(e) => return Err(e),
+            };
+            match oi_http::service_peers(instance, key) {
+                Err(e) => Err(e),
+                Ok(None) if peer_scoped => Err("forbidden: missing OIS service peer mapping".into()),
+                Ok(mapping) => {
+                    peer_scoped = mapping.is_some();
+                    self.oi_snapshot(&inst, &settings, mapping.as_ref()).await
+                }
+            }
+        } else {
+            self.oi_snapshot(&inst, &settings, None).await
+        };
         let mut db = self.db()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -355,8 +402,11 @@ impl Catalog {
             )
             .map_err(err)?;
         }
-        let status = json!({"id":key,"healthy":error.is_none() && summary.iter().all(|s|s["ready"]==true),"error":error,"services":summary,"workspace_issues":issues,
+        let mut status = json!({"id":key,"healthy":error.is_none() && summary.iter().all(|s|s["ready"]==true),"error":error,"services":summary,"workspace_issues":issues,
             "source":"oi","instance_revision":inst["revision"],"settings_revision":oi_workspace::binding_revision(&settings)});
+        if peer_scoped {
+            status["service_peer_scope"] = settings["ois_instance_id"].clone();
+        }
         put(&tx, "oi-discovery", key, status.clone())?;
         tx.commit().map_err(err)?;
         self.oi_status(key)

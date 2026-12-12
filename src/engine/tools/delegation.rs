@@ -110,6 +110,8 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                             s(t, "instance")?,
                             s(t, "settings_revision")?,
                             binding["transport"].as_str(),
+                            binding["service_peer"].as_str(),
+                            binding["service"].as_str(),
                         );
                         let Some((from, dest)) = routes
                             .entry(scope)

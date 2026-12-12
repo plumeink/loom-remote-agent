@@ -166,6 +166,39 @@ pub(crate) fn static_token(
         .map(Some)
         .map_err(|e| e.to_string())
 }
+/// Aliases are provisioned client identities, never OIS discovery identities.
+/// Do not accept a dynamic link or substitute a default credential here.
+pub(crate) fn service_peer(
+    instance: &str,
+    alias: &str,
+    origin: &str,
+) -> std::result::Result<(Endpoint, String), String> {
+    let mut peers = configured().map_err(|e| e.to_string())?;
+    let ep = peers.remove(alias).ok_or("missing OIS service peer")?;
+    if ep.origin.trim_end_matches('/') != origin
+        || alias == instance
+        || ep.consumer_token_env.is_empty()
+    {
+        return Err("invalid OIS service credential binding".into());
+    }
+    if let Some(default) = peers.get(instance)
+        && (ep.realm != default.realm
+            || ep.endpoint != default.endpoint
+            || (!default.origin.is_empty() && default.origin.trim_end_matches('/') != origin))
+    {
+        return Err("conflict: service peer belongs to another OIS".into());
+    }
+    if peers
+        .values()
+        .any(|p| p.realm == ep.realm && p.endpoint == ep.endpoint && p.peer == ep.peer)
+    {
+        return Err("conflict: service peer must have a distinct Core identity".into());
+    }
+    ep.link()
+        .map_err(|_| "invalid OIS service peer transport")?;
+    let token = secret("", &ep.consumer_token_env).map_err(|_| "missing OIS service credential")?;
+    Ok((ep, token))
+}
 fn map_err(e: impl fmt::Display) -> StoreError {
     StoreError::Storage(e.to_string())
 }
