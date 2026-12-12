@@ -122,23 +122,24 @@ impl Catalog {
         } else {
             ""
         };
+        let shared = crate::database::shared();
         if kind == "toolset" {
             let value = set_record(&local, &change["members"])?;
             let yaml = json!({"kind":"Toolset","id":local,"members":value["members"]});
-            let path = safe(
-                &self.home,
-                &PathBuf::from("toolsets").join(format!("{local}.yaml")),
-            )?;
+            let path =
+                self.declaration_path(PathBuf::from("toolsets").join(format!("{local}.yaml")))?;
             return self.save_with(kind, &key, Some(expect), Some((&path, Some(&yaml))), || {
                 Ok(value)
             });
         }
         let dir = PathBuf::from("tools").join(&local);
-        let path = safe(&self.home, &dir.join("tool.yaml"))?;
-        let mut yaml = if target.is_some() {
-            serde_yaml::from_str::<Value>(&self.file(&path)?).map_err(err)?
-        } else {
-            json!({"kind":"Tool","id":local})
+        let path = self.declaration_path(dir.join("tool.yaml"))?;
+        let mut yaml = match target {
+            // Merge a partial edit against the same authoritative revision
+            // that save_with will compare-and-swap, never a stale pod file.
+            Some(_) if shared => old.clone(),
+            Some(_) => serde_yaml::from_str::<Value>(&self.file(&path)?).map_err(err)?,
+            None => json!({"kind":"Tool","id":local}),
         };
         for field in [
             "description",
@@ -165,11 +166,17 @@ impl Catalog {
         // selects that exact source, even across crashes and competing workers.
         let handler = format!("handler-{}.lua", sha(&json!(code)));
         yaml["handler"] = json!(handler);
-        let code_path = safe(&self.home, &dir.join(handler))?;
+        let code_path = if shared {
+            None
+        } else {
+            Some(safe(&self.home, &dir.join(handler))?)
+        };
         let mut value = descriptor(yaml.clone(), "home", &key)?;
         value["code"] = json!(code);
         self.save_with(kind, &key, Some(expect), Some((&path, Some(&yaml))), || {
-            if !code_path.is_file() {
+            if let Some(code_path) = code_path
+                && !code_path.is_file()
+            {
                 store::write(&code_path, code.as_bytes())?;
             }
             Ok(value)

@@ -53,7 +53,7 @@ fn resolve<'a>(app: &'a App, secret: &str, id: &str) -> Result<Option<&'a Identi
         app.cfg.tokens.iter().find_map(|(token, who)| {
             (binding(secret, token, who).as_slice() == saved).then_some(who)
         });
-    if identity.is_none() {
+    if identity.is_none() && !crate::database::shared() {
         app.db.revoke_webui_login(id)?;
     }
     Ok(identity)

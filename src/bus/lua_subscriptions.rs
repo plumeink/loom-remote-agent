@@ -5,30 +5,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use tokio::task::AbortHandle;
 
-const HANDLERS: &str = "loom.event.subscriptions";
-
-pub(crate) fn register_lua_subscription(lua: &Lua, api: &Table) -> mlua::Result<()> {
-    let handlers = lua.create_table()?;
-    lua.set_named_registry_value(HANDLERS, handlers.clone())?;
-    let subscribe =
-        lua.create_function(move |_, (_, spec, callback): (Table, Table, Function)| {
-            let id: String = spec.get("id")?;
-            if id.trim().is_empty() || handlers.contains_key(&id[..])? {
-                return Err(mlua::Error::runtime("empty or duplicate subscription id"));
-            }
-            let types: Vec<String> = spec.get("types")?;
-            if types.is_empty() || types.iter().any(|ty| ty.is_empty()) {
-                return Err(mlua::Error::runtime(
-                    "subscription requires named event types",
-                ));
-            }
-            let _: Option<String> = spec.get("source")?;
-            spec.set("handler", callback)?;
-            handlers.set(id, spec)
-        })?;
-    api.set("subscribe", subscribe)?;
-    lua.globals().set("plugin", api.clone())
-}
+use loom_core::plugin::HANDLERS;
 
 fn load_handlers(code: &str) -> Result<(Lua, Table)> {
     let (lua, _, _) = crate::catalog::lua::package(code).map_err(anyhow::Error::msg)?;

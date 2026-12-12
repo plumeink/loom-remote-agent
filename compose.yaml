@@ -1,0 +1,89 @@
+name: loom-remote-agent
+x-runtime: &runtime
+  image: loom-remote-agent:local
+  pull_policy: never
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 40s
+services:
+  init:
+    image: loom-remote-agent:local
+    build:
+      context: ${LOOM_CONTEXT:-..}
+      dockerfile: ${LOOM_DOCKERFILE:-loom-remote-agent/deploy/Dockerfile}
+    command: [--role, init, --state, /var/loom, --workspace, /workspace]
+    volumes:
+      - db-config:/var/loom/db
+      - redis-config:/var/loom/redis
+      - ois-state:/var/loom/ois
+      - host-state:/var/loom/oic
+      - ra-state:/var/loom/ra
+  db:
+    image: postgres:17-alpine
+    depends_on: {init: {condition: service_completed_successfully}}
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /docker-entrypoint-initdb.d/password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - db-config:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 3s
+      retries: 30
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    depends_on: {init: {condition: service_completed_successfully}}
+    command: [redis-server, --appendonly, "yes", --aclfile, /run/loom/users.acl]
+    volumes:
+      - redis-data:/data
+      - redis-config:/run/loom:ro
+    healthcheck:
+      test: [CMD-SHELL, "redis-cli ping | grep -q NOAUTH"]
+      interval: 3s
+      retries: 30
+  ois:
+    <<: *runtime
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    command: [--role, ois, --state, /var/loom, --bundle, /opt/loom]
+    ports: ["127.0.0.1:${LOOM_OIS_PORT:-25220}:25220"]
+    volumes: [ois-state:/var/loom/ois]
+    healthcheck:
+      test: [CMD, python, -c, "import ssl,urllib.request; urllib.request.urlopen('https://127.0.0.1:25220/.well-known/loom-oi',context=ssl.create_default_context(cafile='/var/loom/ois/ca.pem'),timeout=2).close()"]
+      interval: 3s
+      retries: 30
+  oic:
+    <<: *runtime
+    depends_on: {ois: {condition: service_healthy}}
+    command: [--role, oic, --state, /var/loom, --bundle, /opt/loom]
+    volumes:
+      - host-state:/var/loom/oic
+      - "${LOOM_PROJECTS:-projects}:/workspace"
+  ra:
+    <<: *runtime
+    command: [--role, ra, --state, /var/loom, --bundle, /opt/loom, --bind, "0.0.0.0:7331"]
+    depends_on:
+      ois: {condition: service_healthy}
+      oic: {condition: service_started}
+    ports: ["127.0.0.1:${LOOM_WEB_PORT:-7331}:7331"]
+    environment:
+      - LOOM_MODEL_ROUTES
+      - LOOM_DEFAULT_MODEL
+      - DEEPSEEK_API_KEY
+    volumes: [ra-state:/var/loom/ra]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7331/health',timeout=2)"]
+      interval: 4s
+      retries: 30
+volumes:
+  db-config:
+  redis-config:
+  postgres-data:
+  redis-data:
+  ois-state:
+  host-state:
+  ra-state:
+  projects:

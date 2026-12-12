@@ -1451,7 +1451,7 @@
       action('回答问题',()=>prompt.focus());
     } else if (pending.length) {
       for (const call of pending.filter(c=>c.status==='awaiting_approval')) {
-        action('查看审批 · '+call.tool_id,()=>desk.open('toolcall',call.id));
+        action(call.install_review ? '查看安装审批 · '+call.install_review.host : '查看审批 · '+call.tool_id,()=>desk.open('toolcall',call.id));
       }
     }
     if (current?.status !== 'awaiting_approval' && !t.question) action('查看运行',()=>desk.open('runs',t.active.id));

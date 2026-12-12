@@ -1,5 +1,5 @@
 use super::{resources::scoped, *};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use loom_core::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::time::{Duration, Instant};
 
 const PACKAGE: &str = "internal-tools";
@@ -152,11 +152,11 @@ impl Catalog {
         &self,
         inst: &Value,
         settings: &Value,
-    ) -> R<(Vec<ServiceSnapshot>, Vec<Value>)> {
-        let (services, issues) = if settings["transport"] == "oi-http" {
+    ) -> R<(Vec<ServiceSnapshot>, Vec<Value>, Option<Value>)> {
+        let (services, issues, binding) = if settings["transport"] == "oi-http" {
             self.oi_http_services(settings).await?
         } else {
-            (self.oi_mcp_services(settings).await?, Vec::new())
+            (self.oi_mcp_services(settings).await?, Vec::new(), None)
         };
         let mut seen = BTreeSet::new();
         let mut snapshots = vec![];
@@ -168,11 +168,11 @@ impl Catalog {
             snapshots.push(ServiceSnapshot {
                 id: key.into(),
                 kind: oi_workspace::service_kind(service).into(),
-                host: service["host"].clone(),
+                host: service.get("host").unwrap_or(&service["host_id"]).clone(),
                 definitions: self.oi_definitions(inst, settings, service).await,
             });
         }
-        Ok((snapshots, issues))
+        Ok((snapshots, issues, binding))
     }
 
     async fn oi_mcp_services(&self, settings: &Value) -> R<Vec<Value>> {
@@ -235,7 +235,7 @@ impl Catalog {
         let mut remaining_tools = owned(&tx, "tool", key)?;
         let mut remaining_sets: BTreeSet<_> = old_sets.keys().cloned().collect();
         let error = result.as_ref().err().cloned();
-        let (services, issues) = match result {
+        let (services, issues, binding) = match result {
             Ok(snapshot) => snapshot,
             Err(e) => (
                 old_sets
@@ -249,6 +249,7 @@ impl Catalog {
                     })
                     .collect(),
                 Vec::new(),
+                None,
             ),
         };
         let mut summary = vec![];
@@ -343,6 +344,9 @@ impl Catalog {
                 .map_err(err)?;
             }
         }
+        // Retain the peer for outstanding receipts even if discovery failed
+        // or no longer grants an executor. Never authorize from stale results.
+        crate::store::native::bind(&tx, &inst, &settings, binding, &summary)?;
         // A poll of an unchanged directory must not append a new version.
         if error.is_none() {
             tx.execute(
@@ -453,7 +457,7 @@ fn rev(db: &Connection, kind: &str, key: &str) -> R<Option<String>> {
 }
 
 fn owned(db: &Connection, kind: &str, instance: &str) -> R<BTreeMap<String, Value>> {
-    let mut q=db.prepare("SELECT id, document FROM catalog_current JOIN catalog_versions USING(kind,id,rev) WHERE kind=?1 AND json_extract(document,'$.source')='oi' AND json_extract(document,'$.instance')=?2").map_err(err)?;
+    let q=db.prepare("SELECT id, document FROM catalog_current JOIN catalog_versions USING(kind,id,rev) WHERE kind=?1 AND json_extract(document,'$.source')='oi' AND json_extract(document,'$.instance')=?2").map_err(err)?;
     let rows = q
         .query_map(params![kind, instance], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

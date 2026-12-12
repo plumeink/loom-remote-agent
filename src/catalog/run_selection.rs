@@ -1,5 +1,5 @@
-//! Freeze the selected OI surface at Run admission. Membership and authority can
-//! shrink during a Run, but a refresh cannot add members or rename a live call.
+//! Pin each OI selection. Only an explicit refresh may advance the active view.
+//! Running calls and earlier model turns always keep their original bindings.
 use super::*;
 
 impl Catalog {
@@ -16,6 +16,7 @@ impl Catalog {
             if t["source"] != "oi"
                 || t["binding"]["managed"].is_object()
                 || t["binding"]["manager"] == true
+                || t["binding"]["host_manager"] == true
             {
                 continue;
             }
@@ -77,6 +78,109 @@ impl Catalog {
         Ok(
             json!({"workspace":single,"workspaces":projects,"oi_bindings":pins,"workspace_diagnostic":diagnostic}),
         )
+    }
+
+    /// Only contact OIS connections used by the selected Session. A failed
+    /// catalog read must not be mistaken for a successful empty publication.
+    pub async fn sync_selected_oi(&self, session: &Value) -> R<()> {
+        let projects = selectors(session);
+        let mut instances: BTreeSet<String> = projects
+            .iter()
+            .filter_map(|w| w["instance"].as_str().map(str::to_owned))
+            .collect();
+        for plugin in self.all("plugin")? {
+            if plugin["package"] != "internal-tools" || plugin["enabled"] != true {
+                continue;
+            }
+            let name = string(&plugin, "id")?;
+            let prefix = resources::scoped(name, "");
+            if array(&session["services"])
+                .filter_map(Value::as_str)
+                .any(|service| service.starts_with(&prefix))
+            {
+                instances.insert(name.to_owned());
+            }
+        }
+        for instance in instances {
+            let state = self.refresh_oi(&instance).await?;
+            if state["stale"] == true || state["error"].is_string() {
+                return Err(format!("OI catalog refresh failed for {instance}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Preserve the original wire names, including retired names. A new
+    /// binding must never take the place of another one in this Run.
+    pub fn reselect_oi(
+        &self,
+        run: &Value,
+        session: &Value,
+        previous: &[Value],
+    ) -> R<(Value, Value)> {
+        let agent = self.get_agent(string(run, "owner")?, false, string(run, "agent_id")?)?;
+        let mut updated = self.freeze_selection(&agent, session)?;
+        let mut reserved = run["reserved_oi_names"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        for pin in array(&run["oi_bindings"]).chain(previous.iter().filter(|t| t["source"] == "oi"))
+        {
+            if let Some(name) = pin["model_name"].as_str() {
+                reserved
+                    .entry(name)
+                    .or_insert_with(|| json!({"id":pin["id"],"revision":pin["revision"]}));
+            }
+        }
+        let mut before: BTreeSet<_> = previous
+            .iter()
+            .filter(|t| t["source"] == "oi")
+            .filter_map(|t| t["model_name"].as_str())
+            .collect();
+        let mut added = vec![];
+        let mut retained = vec![];
+        let mut blocked = vec![];
+        if let Some(reason) = updated["workspace_diagnostic"].as_str() {
+            blocked.push(reason.to_owned());
+        }
+        for mut pin in updated["oi_bindings"]
+            .take()
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = string(&pin, "model_name")?.to_owned();
+            if let Some(old) = reserved.get(&name)
+                && (old["id"] != pin["id"] || old["revision"] != pin["revision"])
+            {
+                blocked.push(format!(
+                    "{name}: binding changed; start a new Run to use it"
+                ));
+                continue;
+            }
+            if let Some(old) = previous
+                .iter()
+                .find(|t| t["source"] == "oi" && t["id"] == pin["id"])
+            {
+                if old["model_name"] != name || old["revision"] != pin["revision"] {
+                    blocked.push(format!("{name}: changed source or alias"));
+                    continue;
+                }
+                pin["direct"] = old["direct"].clone();
+                before.remove(name.as_str());
+            } else {
+                pin["direct"] = json!(false);
+                added.push(name);
+            }
+            retained.push(pin);
+        }
+        updated["oi_bindings"] = json!(retained);
+        updated["reserved_oi_names"] = json!(reserved);
+        updated["agent_revision"] = agent["revision"].clone();
+        Ok((
+            updated,
+            json!({"added":added,"removed":before,"blocked":blocked}),
+        ))
     }
 
     pub(super) fn restore_selection(

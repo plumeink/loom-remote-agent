@@ -1,6 +1,6 @@
 # LOOM_HOME 与文件资源
 
-一个 loom-harness 服务实例对应一个可持久挂载的 HOME，通过 `--home` 或 `LOOM_HOME` 指定。服务在这里发现定义、应用修订并管理本地持久化数据。Agent 执行工具时可访问的项目工作区由接入方和运行授权决定。
+**单机兼容。** 通过 `--home` 或 `LOOM_HOME` 指定本机的持久目录。服务在这里发现定义、应用修订并管理本地数据。**多 Pod 目标（待实现）。** 一套 RA 部署只有一份逻辑 HOME，资源和修订由 PostgreSQL 统一管理。下文的定义路径在单机可对应实际文件，在集群里用于寻址逻辑资源。Agent 可操作的项目工作区另由 OI 授权。
 
 七个顶层目录及其资源归属是首版设计约定。下文的 YAML 展示完整的资源关系，具体键名、标识拼法、插件如何分包仍可在接口定版时调整。仓库当前提供设计规范。[实例目录示例](../../design-review.md#home)
 
@@ -20,11 +20,32 @@
 
 可选资源尚未配置时可省略其空目录。插件通过宿主授予的接口和作用域访问资源。文件里保存凭据引用，由宿主核验用途并按授权使用对应凭据。
 
+<a id="ra-home"></a>
+
+### 多 Pod 如何维护同一份 RA HOME
+
+**目标契约，待实现。** 需要用文件工具维护 RA 定义时，RA 通过内嵌 OIC SDK 登记受限的 Filesystem 契约，OIS 按发布授权将它作为 Service 提供给获准的调用者。图中以修改一份 Agent 定义为例。发起调用和处理文件请求可以落在不同的 RA Pod。
+
+```mermaid
+flowchart LR
+    A["Agent · RA Pod A"] -->|获准的文件调用| O["OIS · 核验 Service 成员与调用权"]
+    O -->|固定来源| F["Filesystem · RA HOME<br/>RA 通过内嵌 OIC SDK 提供"]
+    U["WebUI"] --> H["RA API · 任一就绪 Pod"]
+    F -->|资源路径、内容、期望修订| V["RA 资源管理<br/>核验身份、范围、格式与修订"]
+    H -->|资源 ID、定义、期望修订| V
+    V -->|原子应用| P[("PostgreSQL<br/>定义、历史修订与生效版本")]
+    P -->|按修订读取| W["其他 RA Pod"]
+```
+
+- **文件范围。** RA 根据调用者身份和资源权限决定可列出、读取或修改的定义。文件入口将获准的相对路径解析成资源 ID，不能借绝对路径、父目录或链接访问 Pod 文件。禁止暴露 `state/`、密钥、其他租户资源或原始产物目录。Note 与附件沿用各自的授权读取接口。发布此入口不附带 Shell、工作区、安装插件或启用插件的权限。
+- **同一份修订。** 两个入口读回同一份定义及修订，写入走[同一应用流程](#apply)。例如 WebUI 已将 `agents/release/agent.yaml` 从修订 7 改到 8，Agent 再基于 7 写入会收到冲突，应重读后决定如何合并。校验失败时所有 Pod 继续使用 8。成功回执沿原请求返回已提交的修订，接手的 Pod 按相同引用读取。
+- **启动与恢复。** 每套[逻辑部署](../architecture/oi-integration.md#deployment)只初始化一次。扩容、重启或某个 Pod 缓存为空时，从共享库加载当前修订。已应用资源和历史执行所需的旧版本不能依赖某个 Pod 的目录。文件入口未发布或 OIS 暂不可用时，获准用户仍可经 WebUI 管理 RA 自身资源。
+
 <a id="notes-storage"></a>
 
 ### Session 的 Note 文件
 
-每条 Note 对应 `LOOM_HOME/artifacts/notes/<session-id>/<note-id>.md` 中的一个 Markdown 文件。下面是一条 CI 排查笔记。YAML 文件头记录简介、创建时间和保存时统计的正文总行数，结束分隔符后是正文。
+单机模式下，每条 Note 对应 `LOOM_HOME/artifacts/notes/<session-id>/<note-id>.md` 中的一个 Markdown 文件。下面是一条 CI 排查笔记。YAML 文件头记录简介、创建时间和保存时统计的正文总行数，结束分隔符后是正文。
 
 ```markdown
 ---
@@ -35,7 +56,7 @@ line_count: 1
 用例 release_tag 在校验预发布标签时失败。
 ```
 
-宿主接纳超过字节阈值的文本工具结果时，为该 ToolCall 的内容块在所属 Session 中保存一次 Note。模型本轮展示多少文字由上下文预算决定。接手原 Run 的 worker 挂载同一份持久化的 `artifacts/notes/` 目录，用原引用读回同一个文件。首版直接按 Session 目录读取文件头即可检索，无需另建 Note SQLite 库。相关 Event、Session 历史条目和工具结果详情沿用同一 `note_ref`。Agent 也可通过 `write_note` 主动创建 Note。三项工具的读取范围、搜索及分页见 [Note 接口契约](contracts.md#notes)。
+宿主接纳超过字节阈值的文本工具结果时，为该 ToolCall 的内容块在所属 Session 中保存一次 Note。模型本轮展示多少文字由上下文预算决定。单机 worker 共享持久化的 `artifacts/notes/` 目录，按 Session 目录读取文件头即可检索，无需另建 Note SQLite 库。多 Pod 目标要求接手的 worker 也能用原引用按权限读回同一内容。相关 Event、Session 历史条目和工具结果详情沿用同一 `note_ref`。Agent 也可通过 `write_note` 主动创建 Note。三项工具的读取范围、搜索及分页见 [Note 接口契约](contracts.md#notes)。
 
 <a id="resources"></a>
 
@@ -136,7 +157,7 @@ spec:
 | 模板 | 本期需要提供的能力 |
 | --- | --- |
 | 普通 Agent | 查看自己的 Agent 定义；用 `sessions.history()` 按序查看当前 Session 的消息和回执；用 `events.search(scope: current_agent_inbox)` 查看直接投递给当前 Agent 的 Event；在当前 Session 使用 `write_note`、`search_notes`、`read_note`。宿主从 `ctx` 绑定身份，按原材料权限返回结果。 |
-| 创造者 | 包含普通 Agent 全部能力。可在授权范围内查运行实例和版本指南，读插件源码，提交 manifest 与 Lua 形成新版本，启用、修订或停用插件，修改自己的指令和工具绑定，读写获准的插件设置，并预览上下文。新工具在下一次 ModelCall 的目录生效后，创造者实际调用它，从 ToolCall 核实执行版本和结果。 |
+| 创造者 | 包含普通 Agent 全部能力。可在授权范围内查运行实例和版本指南，读插件源码，提交 manifest 与 Lua 形成新版本，启用、修订或停用插件，修改自己的指令和工具绑定，读写获准的插件设置，并预览上下文。确认新工具已进入相应 ModelCall 的目录后，创造者实际调用它，从 ToolCall 核实执行版本和结果。 |
 
 **插件声明可读的配置。** 提供模板和消费配置可以由不同插件承担。消费方在自己的 manifest 声明 `agent_config_schema`。模板的 `spec.extensions` 按目标插件**实例 ID** 分组；创建时，宿主用对应包版本的 schema 校验，作为生成的 Agent 修订中的 `extensions` 保存。下面是历史查询插件及选用它的模板片段，`history-main` 是该部署启用的实例 ID。
 
@@ -199,6 +220,8 @@ credential_ref: ci-read
 
 ### 官方能力的目录索引
 
+以下为首版分包示例。目标架构保留 RA 自身资源、上下文与运行管理的[内置工具](contracts.md#builtin-tools)。涉及外部执行的 Lua、MCP 与 Code Mode 示例按兼容路径理解。模型提交的程序由 OI 侧的 [Code Mode 执行器](../architecture/oi-integration.md#code-mode)运行。
+
 以下 17 行覆盖官方能力的一种**候选分包**。包内示例均相对于 `packages/<包名>/<版本>/`，省略共同的 `plugin.yaml`、`plugin.lua`。实例资源相对于 `plugins/<实例标识>/`，省略共同的 `instance.yaml`。花括号给出该实例 `settings.yaml` 的示例值。`{}` 表示使用包默认值，可省略设置文件。完整包树、设置和主备模型、Skill 来源的 YAML 见[逐包目录与示例](../../design-review.md#packages)。
 
 | 建议包名 | 包内代表文件 | 实例设置、其他资源或运行数据的归属 |
@@ -227,16 +250,16 @@ credential_ref: ci-read
 
 | 时点 | 宿主行为 |
 | --- | --- |
-| 发现与应用 | 启动扫描或显式应用时校验 schema、引用与操作权限。单个资源的 YAML 和引用的 Lua 作为同一修订应用。`apiVersion` 识别文件结构，`revision` 标识已经应用的内容。 |
-| REST 写入与并发更新 | 文件和已有资源的 REST 表达读写同一份定义，经过同一校验和持久化路径。写入按期望修订检测冲突。插件实例设置走统一 Settings 服务，独立的连接等资源走所属服务。 |
+| 发现与应用 | 单机启动扫描或显式应用时校验 schema、引用与操作权限。多 Pod 从共享库读取已应用修订。单个资源的 YAML 和引用的 Lua 作为同一修订应用。`apiVersion` 识别文件结构，`revision` 标识已经应用的内容。 |
+| REST 写入与并发更新 | 文件和已有资源的 REST 表达读写同一份定义，经过同一校验和持久化路径。写入按期望修订检测冲突。多 Pod 在同一事务内保存新修订并切换生效版本。插件实例设置走统一 Settings 服务，独立的连接等资源走所属服务。 |
 | 失败与读回 | 区分待应用内容、上次生效修订及本次错误。校验或装配失败时，已有可用版本继续服务。安装、针对目标启用和模型实际可见是三个分别可查的状态。 |
-| 执行与接续 | Run 保留受理时的 Agent 定义及绑定依据。ModelCall 保存实际输入和工具目录。ToolCall 固定执行者、工具版本与配置修订，同一次调用重试或换 worker 时仍可取回。后续推理按已生效的变更同步 section 与可用工具，实际派发时复核授权。 |
+| 执行与接续 | Run 保留受理时的 Agent 定义及绑定依据。ModelCall 保存实际输入和工具目录。ToolCall 固定执行者、工具版本与配置修订，同一次调用重试或换 worker 时仍可取回。资源保存本身不改写在途调用。目标架构允许通过 [`refresh_tools()`](oi-http-workspaces.md#refresh-tools) 更新原 Run 下一次 ModelCall 的获准目录，实际派发仍复核当前授权。 |
 
 <a id="persistence"></a>
 
 ## 持久化与迁移边界
 
-宿主持久保存 Event、Delivery、Inbox、Run 等待与 Goal 进度、调用、应用记录及其版本引用。多 worker 部署共享 Note 的持久卷目录，并保证后继 worker 能读取原状态、包版本、脚本和产物。附件、二进制结果等其他大对象可用本地 `artifacts/` 或对象存储，状态中保留按授权解析的稳定引用。[执行与恢复](../architecture/runtime.md)
+宿主持久保存 Event、Delivery、Inbox、Run 等待与 Goal 进度、调用、应用记录及其版本引用。[多 Pod 部署目标](../architecture/runtime.md#multi-pod)要求各副本从同一 PostgreSQL 读取有效资源和历史修订，包含可还原的插件包、脚本及设置。Note、附件和二进制结果保留稳定引用，正文须由合格副本共同访问的持久存储承载。单机可继续用本地 `artifacts/`。
 
 服务默认在 `LOOM_HOME/state/loom.db` 保存业务事实、事务发件箱及本地总线的消费进度。同一台机器上的 API 与 worker 共享这一文件，重启后可继续消费。切换到 Redis Streams 时，业务状态和各订阅的处理记录继续保存在原 HOME。[分发与切换](../architecture/runtime.md#event-distribution)
 

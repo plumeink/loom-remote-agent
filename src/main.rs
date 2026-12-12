@@ -4,6 +4,7 @@ mod bus;
 mod catalog;
 mod config;
 mod context;
+mod database;
 mod dispatch;
 mod engine;
 mod store;
@@ -25,6 +26,7 @@ pub struct App {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    database::configure()?;
     let cfg = Arc::new(Config::load()?);
     let state = cfg.home.join("state");
     std::fs::create_dir_all(&state)?;
@@ -54,6 +56,7 @@ async fn main() -> Result<()> {
         }
     };
     println!("loom-harness event bus: {}", cfg.event_bus.name());
+    store::native::start(app.clone())?;
     let _bus = bus::spawn_bus(
         app.db.clone(),
         bus.clone(),

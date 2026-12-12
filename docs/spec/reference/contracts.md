@@ -7,7 +7,7 @@
 | 调用方的意图 | 使用的入口 | 结果如何认定 |
 | --- | --- | --- |
 | 定义或查询 Agent、插件、MCP 连接 | 对应资源的 REST 服务。插件可以登记自己的资源路由，生效接口随安装和启用情况变化 | 读回该资源及生效配置。MCP 连接的配置由 MCP 插件解释 |
-| 从 HOME 或客户端维护同一份定义 | Agent 等可编辑资源经文件应用或相应的 JSON REST 服务写入。两条路径使用相同的稳定 ID、校验和修订语义 | 成功后可读回同一份已应用定义。校验失败可查原因，旧修订继续生效。独立 Tool 的管理与显式应用的 HTTP 路径待定。[HOME 资源规范](home.md) |
+| 从 HOME 或客户端维护同一份定义 | 文件应用和 JSON REST 服务复用同一资源管理入口。多 Pod 目标中，Agent 通过 OIS 调用 [Filesystem · RA HOME](home.md#ra-home)，WebUI 使用 RA API，均按资源权限和期望修订写入 | 成功后各副本可读回同一份已应用定义。修订过期返回冲突，校验失败时旧修订继续生效。独立 Tool 的管理与显式应用的 HTTP 路径待定。 |
 | 按模板创建 Agent | 插件可以声明提供的模板 YAML，也可以声明自己消费的 Agent 配置 schema（候选键 `agent_config_schema`）。创建时由宿主按目标插件实例校验配置、工具绑定及调用者权限 | 生效配置随新 Agent 的修订保存，对应实例通过 `ctx.agent_config` 读取自己的配置。插件实例的 Settings 独立管理。[模板与 Agent 修订](home.md#agent-templates) |
 | 配置插件 | 统一的 `/api/settings/{plugin}` 资源。宿主负责按插件声明校验配置，并把本次生效值交给插件的 `ctx` | 插件以生效版本工作；应能区分配置已提交与运行侧已应用 |
 | 上报、留档或交办 | 上报 Event，再按意图向 Agent 或 Session 定向投递。投递安排支持直接、定时、按条件三种方式，用户可通过 API 配置，也可授权 Agent 管理同一份安排 | 入箱、接收方已处理、Run 已完成是三个可区分的结果。只将资料投给 Session 时可以没有 Run |
@@ -29,7 +29,21 @@
 
 Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPluginProvider`。官方与第三方插件共用扩展机制。宿主定义每个扩展点的输入、输出和错误，构造本次调用上下文。一个观察结果的插件和一个负责提交本次模型响应的提供方承担不同职责，宿主须能选定谁的返回值驱动 Run。
 
-插件启用时通过统一入口 `plugin:subscribe` 声明事件类型和范围。宿主按实例授权分发，以实例内稳定的订阅 ID 分别记录消费进度，持久保存处理结果及待执行动作后确认消费。宿主默认使用 SQLite 本地事件总线，选择 Redis Streams 时插件沿用同一入口。向 Agent 或 Session 定向投递另行登记 EventDelivery，各目标的收件结果与各订阅的消费进度分别查询。[事件分发约定](../architecture/runtime.md#event-distribution) · [中断与重送验收](../goals/v1.md#event-distribution-acceptance)
+插件启用时通过统一入口 `plugin:subscribe` 声明事件类型和范围。宿主按实例授权分发，以实例内稳定的订阅 ID 分别记录消费进度，持久保存处理结果及待执行动作后确认消费。单机默认使用 SQLite 本地事件总线，选择 Redis Streams 时插件沿用同一入口。多 Pod 与原生 OIS 接入的依赖见[部署约定](../architecture/oi-integration.md#deployment)。向 Agent 或 Session 定向投递另行登记 EventDelivery，各目标的收件结果与各订阅的消费进度分别查询。[事件分发约定](../architecture/runtime.md#event-distribution) · [中断与重送验收](../goals/v1.md#event-distribution-acceptance)
+
+<a id="builtin-tools"></a>
+
+### RA 内置工具与 OI 执行的边界
+
+**目标契约，待实现。** 按操作实际管理的对象划分职责。`direct` 和 Code Mode 描述模型怎样发起调用，不能决定调用在哪里执行或扩大权限。
+
+| 操作 | 执行与授权 |
+| --- | --- |
+| 管理 RA 的 Agent、Session、上下文、Note、Goal 和插件资源 | RA 按当前身份、资源范围及工具绑定提供内置能力。只操作 RA 自身资源时无需 OIS。插件管理权不附带对宿主文件和进程的访问权。 |
+| `search_tools` 与 [`refresh_tools()`](oi-http-workspaces.md#refresh-tools) | 前者检索本轮目录，后者无参数，由 RA 复核当前 Session 已批准的范围并返回刷新结果。刷新成功后原 Run 从下一次 ModelCall 使用新目录。新增的普通成员通过搜索和 Code Mode 使用，保持原 `direct` 列表稳定。刷新不能替代配对、选用 Service 或审批。[在途调用规则](../architecture/runtime.md#run-tool-refresh) |
+| 文件工具、Shell、外部 MCP 与模型提交的程序 | RA 按原 ToolCall 记录授权及绑定，经 OI 交给目标实现。即便 `code_exec` 是模型的直接入口，程序仍由 [Code Mode OIApp](../architecture/oi-integration.md#code-mode) 执行。若目标是 RA HOME，文件调用也经过 OIS，由 RA 自己提供受限文件契约。 |
+
+### 首版插件与工具接入约定
 
 | 扩展能力 | 首版契约 |
 | --- | --- |
@@ -40,7 +54,7 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 | 混合工具集 | 部署者可在工具管理实例登记一份成员表，引用自定义 Lua 与 MCP 工具。Agent 绑定该集合后，宿主按 Tool ID 去重、按成员授权并固定本轮目录。集合编辑或连接下线后，在途调用仍按原绑定关联回执。[来源、配置与派发契约](tool-sources.md) |
 | 外部操作恢复 | 工具适配器声明首次受理回执丢失后，外部服务支持哪些查询或幂等重试方式。宿主对原生和 Code Mode 调用使用同一套[恢复规则](#外部工具的恢复能力)。 |
 | MCP 与自定义 Lua | MCP 插件按连接发现并登记远端操作，独立及随包 Lua 工具按来源登记处理函数。[工具来源契约](tool-sources.md) |
-| OI Service 接入 | 目标契约按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [现行单选契约](oi-http-workspaces.md#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md) |
+| OI Service 接入 | 目标契约按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [旧版单选契约](oi-http-workspaces.md#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md) |
 | 系统指令 | Agent 持有基础 system prompt。工具、工具集及其他插件可注册、刷新、撤出 section。Session 创建时形成初始指令，后续每次模型调用前核对变化 |
 | 压缩和分支 | 官方能力覆盖上下文压缩和 `branch`。压缩需要保留对所覆盖历史的追溯；分支从指定历史位置产生独立 Session，可引用原 Event。父 Run 中已经派发的工具及其迟到结果仍按原调用关联 |
 
@@ -50,7 +64,7 @@ Tool 和 Toolset 的具体登记字段、Code Mode 脚本语言、扩展点名�
 
 ### Note 的检索、读取与历史回看
 
-一篇 Note 属于一个 Session，保存为 `LOOM_HOME/artifacts/notes/<session-id>/<note-id>.md`。Markdown 文件的 YAML 头包含简短描述 `description`、创建时间 `created_at` 和正文行数 `line_count`，结束分隔符后的内容为正文。文件名和宿主路径只用于存储，调用方持有稳定的 `note_ref`。云端各 worker 挂载同一持久目录，文件本身足以支持检索和读取。[HOME 目录约定](home.md#notes-storage)
+一篇 Note 属于一个 Session，单机保存为 `LOOM_HOME/artifacts/notes/<session-id>/<note-id>.md`。Markdown 文件的 YAML 头包含简短描述 `description`、创建时间 `created_at` 和正文行数 `line_count`，结束分隔符后的内容为正文。调用方持有稳定的 `note_ref`。多 Pod 目标要求各副本通过该引用按原权限检索和读取，调用方无需知道文件名、宿主路径或写入副本。[HOME 目录约定](home.md#notes-storage)
 
 | 工具 | 调用契约 |
 | --- | --- |
@@ -115,11 +129,11 @@ Tool 和 Toolset 的具体登记字段、Code Mode 脚本语言、扩展点名�
 | 普通模板的日常工具 | `agents.get`、`sessions.history()`、`events.search(scope: current_agent_inbox)` 和三个 Note 工具 | 查自身定义、读当前 Session 已获准的历史、查直接投给当前 Agent 的事件，并能按权限写、搜、读当前 Session 的 Note。查询身份和作用域由宿主绑定，历史复用上下文条目读取。[Note 契约](#notes) |
 | 创造者模板的自管理 | 在日常工具上增加下列自检、文档和插件管理工具，以及 `agents.update`、`settings.get/update`、`context.preview` | 在获准范围提交含 manifest 和 Lua 的插件新版本并启停，修改自身指令与工具绑定，读写获准的实例设置，试算上下文。真实工具调用仍经过派发时的授权检查。 |
 | 查实例和读指南 | `harness.inspect`、`harness.docs` | 先查当前版本可见的工具或扩展点，再按引用读匹配的示例。官方和第三方插件可在 manifest 登记随包文档，安装时建索引，查阅文档独立于是否已开启该工具集 |
-| 按需开启工具（候选） | `tool_access.activate`，Agent 绑定上的 `activation` | Agent 声明可常开或按需开的 Tool/Toolset；获准的临时开启只作用于本 Run。下一次模型请求同步目录、直接工具声明和相关 section，换 worker 后仍可继续 |
+| 按需开启工具（候选） | `tool_access.activate`，Agent 绑定上的 `activation` | Agent 声明可常开或按需开的 Tool/Toolset，获准的临时开启只作用于本 Run。此候选能力独立于刷新，`refresh_tools()` 不开启未选工具集。 |
 | 管理和验证扩展 | `plugins.get/install/set_enabled`、`context.preview` | 读回插件源码与版本，修订、安装到获准范围并停用。可拿历史样本只读试算组装结果，再通过正式运行记录核实实际出站输入。安装包本身不会扩大调用权限 |
 | 会话、设置与 Note | `sessions.create/branch`、`agents.get/update`、`settings.get/update`、`write_note`、`search_notes`、`read_note` | 创建独立 Session 后可选择是否交办。授权的 Agent 可写笔记、按描述检索，或从工具结果的引用读回原文。[Note 契约](#notes) |
 
-例如，用户要求创造者给自己添加提取 CI 错误码的工具。创造者先查实例和匹配版本的开发文档，提交并启用插件版本，再绑定到自身。下一轮从可用目录调用新工具，对已有 Note 实际提取 `E421`，以 ToolCall 核对执行版本及结果。停用后下一轮目录撤下该入口。[模板配置](home.md#agent-templates) · [真实工具调用验收](../goals/v1.md#agent-template-acceptance)
+首版示例中，用户要求创造者给自己添加提取 CI 错误码的工具。创造者先查实例和匹配版本的开发文档，提交并启用插件版本，再绑定到自身。确认工具进入目录后，对已有 Note 实际提取 `E421`，以 ToolCall 核对执行版本及结果。停用后立即禁止新派发。[模板配置](home.md#agent-templates) · [真实工具调用验收](../goals/v1.md#agent-template-acceptance)
 
 ## 完整评审索引
 

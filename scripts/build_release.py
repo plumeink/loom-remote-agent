@@ -1,0 +1,126 @@
+"""Build one platform's RA + OI distribution from sibling source checkouts."""
+
+import argparse
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+RA = Path(__file__).resolve().parents[1]
+EXT = ".exe" if os.name == "nt" else ""
+
+
+def build(out, oi, ra_bin=None, mode_bin=None):
+    out.mkdir(parents=True, exist_ok=True)
+    core = RA.parent / "loom-core"
+    if not ra_bin:
+        subprocess.run(["cargo", "build", "--locked", "--release"], cwd=RA, check=True)
+        ra_bin = (
+            Path(os.getenv("CARGO_TARGET_DIR", RA / "target"))
+            / "release"
+            / ("loom-harness" + EXT)
+        )
+    shutil.copy2(ra_bin, out / ("loom-harness" + EXT))
+    if oi is None:
+        return
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[
+        platform.machine().lower()
+    ]
+    target = {"win32": "windows", "linux": "linux", "darwin": "darwin"}[sys.platform]
+    with tempfile.TemporaryDirectory() as tmp:
+        # Do not change developers' go.work files or copy absolute build-host paths.
+        work = Path(tmp) / "go.work"
+        subprocess.run(
+            ["go", "work", "init", str(oi), str(core)],
+            cwd=tmp,
+            check=True,
+            env={k: v for k, v in os.environ.items() if k != "GOWORK"},
+        )
+        subprocess.run(
+            [
+                "go",
+                "work",
+                "edit",
+                "-replace=github.com/wyw-ai/loom-core@v0.0.0=" + core.as_posix(),
+            ],
+            cwd=tmp,
+            check=True,
+            env=dict(os.environ, GOWORK=str(work)),
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(oi / "scripts/build-workspace.py"),
+                "--os",
+                target,
+                "--arch",
+                arch,
+                "--out",
+                str(out),
+            ],
+            cwd=oi,
+            check=True,
+            env=dict(os.environ, GOWORK=str(work)),
+        )
+    code = oi / "apps/code-mode"
+    if not mode_bin:
+        subprocess.run(
+            ["cargo", "build", "--locked", "--release"], cwd=code, check=True
+        )
+        mode_bin = (
+            Path(os.getenv("CARGO_TARGET_DIR", code / "target"))
+            / "release"
+            / ("loom-code-mode" + EXT)
+        )
+    dest = out / "code-mode"
+    dest.mkdir(exist_ok=True)
+    shutil.copy2(mode_bin, dest / ("loom-code-mode" + EXT))
+    manifest = (code / "app.yaml").read_text(encoding="utf-8")
+    (dest / "app.yaml").write_text(
+        manifest.replace("./loom-code-mode]", "./loom-code-mode" + EXT + "]"),
+        encoding="utf-8",
+    )
+
+
+def package(destination, reuse):
+    """Publish runnable launchers with this platform's pre-built distribution."""
+    for folder in ("scripts", "deploy"):
+        (destination / folder).mkdir(exist_ok=True)
+    for name in ("scripts/deploy.py", "deploy/README.md"):
+        shutil.copy2(RA / name, destination / name)
+    if sys.platform != "linux":
+        return
+    for name in ("Dockerfile.bin", "Dockerfile.bin.dockerignore"):
+        shutil.copy2(RA / "deploy" / name, destination / "deploy" / name)
+    for name in (
+        ("compose.reuse.yaml",) if reuse else ("compose.yaml", "compose.reuse.yaml")
+    ):
+        text = (RA / name).read_text(encoding="utf-8")
+        text = text.replace("${LOOM_CONTEXT:-..}", ".").replace(
+            "${LOOM_DOCKERFILE:-loom-remote-agent/deploy/Dockerfile}",
+            "deploy/Dockerfile.bin",
+        )
+        (destination / name).write_text(text, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--oi", type=Path, default=RA.parent / "loom-oi")
+    p.add_argument("--ra-bin", type=Path)
+    p.add_argument("--mode-bin", type=Path)
+    p.add_argument("--reuse-oi", action="store_true")
+    p.add_argument(
+        "--package",
+        action="store_true",
+        help="include deployment scripts and prebuilt Linux Compose",
+    )
+    args = p.parse_args()
+    destination = args.out.resolve()
+    out = destination / "release" if args.package else destination
+    build(out, None if args.reuse_oi else args.oi.resolve(), args.ra_bin, args.mode_bin)
+    if args.package:
+        package(destination, args.reuse_oi)

@@ -1,0 +1,9 @@
+FROM python:3.13-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates bash && rm -rf /var/lib/apt/lists/*
+COPY release/ /opt/loom/
+ARG REUSE_OI=no
+RUN chmod +x /opt/loom/loom-harness && if [ "$REUSE_OI" != yes ]; then \
+    chmod +x /opt/loom/ois /opt/loom/oic /opt/loom/code-mode/loom-code-mode && \
+    find /opt/loom/workspace-bundle -path '*/runtime/*' -type f -exec chmod +x {} +; fi
+COPY scripts/deploy.py /opt/deploy.py
+ENTRYPOINT ["python","-u","/opt/deploy.py"]

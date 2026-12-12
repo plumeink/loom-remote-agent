@@ -1,6 +1,6 @@
 use crate::{
     App,
-    context::{self, GoalInput},
+    context::{self, GoalInput, degrade_image_parts, has_image_part},
     store::Work,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,6 +13,7 @@ mod model_request;
 #[cfg(test)]
 mod recovery_tests;
 mod tools;
+pub(crate) use tools::install;
 pub(crate) use tools::model_name;
 
 /// Chat Completions providers accept images on user messages. Keep each native
@@ -210,7 +211,7 @@ fn run_history(
                     *part = json!({"type":"attachment","attachment_id":id});
                 }
             }
-            crate::attachments::resolve(&app.cfg.home, owner, std::slice::from_mut(message))?;
+            crate::attachments::resolve(&app.cfg.home, owner, std::slice::from_mut(message));
         }
     }
     let prior_run = &checkpoint["run_id"];
@@ -370,6 +371,7 @@ fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
     let has_oi = discovery::available(catalog);
     if has_oi {
         tools.push(discovery::schema());
+        tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
         let mut description = "Run a Lua program. Use return tools.call('name', {key=value}), or return tools.parallel({{id='name',args={}}}). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Return values become the tool result.".to_owned();
@@ -380,12 +382,36 @@ fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
             description.push_str(&format!(" Available operations: {}", json!(members)));
         }
         tools.push(function("code_exec",&description,
-            json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false})));
+            json!({"type":"object","properties":{"code":{"type":"string"},"input":{"type":"object"}},"required":["code"],"additionalProperties":false})));
     }
     if goal {
         tools.push(function("goal_complete","Mark the current goal completed with evidence from this run.",json!({"type":"object","properties":{"evidence":{"type":"string"}},"required":["evidence"]})));
     }
     tools
+}
+// If an executor is unavailable the model can still call host-native tools.
+// Do not broaden the OI directory or silently change an OI member's mode.
+fn executable_schemas(
+    app: &App,
+    owner: &str,
+    agent: &str,
+    dir: &[Value],
+    goal: bool,
+) -> Vec<Value> {
+    if matches!(app.db.executor(owner, agent), Ok(Some(_)))
+        || cfg!(all(debug_assertions, feature = "legacy-fixtures"))
+    {
+        return schemas(dir, goal);
+    }
+    let mut local = dir.to_vec();
+    for tool in &mut local {
+        if tool["source"] == "builtin" {
+            tool["direct"] = true.into()
+        }
+    }
+    let mut result = schemas(&local, goal);
+    result.retain(|item| item["function"]["name"] != "code_exec");
+    result
 }
 fn function(name: &str, description: &str, parameters: Value) -> Value {
     json!({"type":"function","function":{"name":name,"description":description,"parameters":parameters}})
@@ -496,7 +522,7 @@ pub fn preview(app: &App, owner: &str, sid: &str, agent_id: &str) -> Result<Valu
         None,
     )?;
     let sections = sections_for(app, owner, agent_id, &directory, &session["workspace"])?;
-    let mut preview = json!({"messages":context::build_messages(agent["system_prompt"].as_str().unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT),&sections,&conversation,None,false),"tools":schemas(&directory,false)});
+    let mut preview = json!({"messages":context::build_messages(agent["system_prompt"].as_str().unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT),&sections,&conversation,None,false),"tools":executable_schemas(app,owner,agent_id,&directory,false)});
     if let Some(reason) = diagnostic {
         preview["workspace_diagnostic"] = json!(reason);
     }
@@ -582,10 +608,29 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     }
     .map_err(anyhow::Error::msg)?;
     let mut directory = objects(&directory);
+    // Refreshed tools are discoverable immediately. Keep the native OI schema and
+    // workspace hint from before the first refresh so previous prompts remain reusable.
+    let baseline = run["refresh_base_call_id"]
+        .as_str()
+        .map(|id| {
+            let first = app.db.get(owner, "tool_call", id)?;
+            app.catalog
+                .tools_with_pinned_oi(owner, false, agent_id, &objects(&first["directory"]))
+                .map(|tools| objects(&tools))
+                .map_err(anyhow::Error::msg)
+        })
+        .transpose()?;
+    let prompt_directory = baseline.as_deref().unwrap_or(&directory);
     let schema = if progress || final_round {
         vec![]
     } else {
-        schemas(&directory, goal.is_some() && run["goal_completed"] != true)
+        executable_schemas(
+            app,
+            owner,
+            agent_id,
+            prompt_directory,
+            goal.is_some() && run["goal_completed"] != true,
+        )
     };
     let all_history = app.db.history(owner, sid)?;
     let history_items = objects(&all_history);
@@ -682,7 +727,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             .as_str()
             .unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT)
     };
-    let mut sections = sections_for(app, owner, agent_id, &directory, &run["workspace"])?;
+    let mut sections = sections_for(app, owner, agent_id, prompt_directory, &run["workspace"])?;
     if progress {
         let mut current = Vec::new();
         for id in objects(&run["waiting_for"]) {
@@ -715,7 +760,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         goal.as_ref(),
         prompt,
     );
-    crate::attachments::resolve(&app.cfg.home, owner, &mut messages)?;
+    crate::attachments::resolve(&app.cfg.home, owner, &mut messages);
     messages = project_tool_images(messages);
     let insert = usize::from(messages.first().is_some_and(|m| m["role"] == "system"));
     messages.splice(insert..insert, frozen);
@@ -725,6 +770,8 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     }
     let mut last_error = String::from("no compatible model");
     let mut accepted = None;
+    let has_image_evidence = messages.iter().any(has_image_part);
+    let degraded = has_image_evidence.then(|| degrade_image_parts(messages.clone()));
     let reason = if final_round {
         "round_limit_summary"
     } else if progress {
@@ -740,26 +787,30 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         let Some(provider) = app.cfg.models.get(&name) else {
             continue;
         };
-        if messages.iter().any(|m| {
-            m["content"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"))
-        }) && !provider.images
-        {
-            continue;
-        }
+        let request_messages = if provider.images {
+            &messages
+        } else {
+            degraded.as_ref().unwrap_or(&messages)
+        };
         let key = format!("model:{step}:{}:{name}", inputs.len());
         let previous = app.db.model_call_by_key(owner, rid, &key)?;
         let limit = context::context_limit(agent) as usize;
         let call = if let Some(old) = previous {
             old
         } else {
-            let before_bytes = context::input_bytes(&messages);
+            let before_bytes = context::input_bytes(request_messages);
             let request = json!({"call_key":format!("compact:{key}"),"model":name,"provider_model":provider.model,
                 "reason":"compaction","ctx_snapshot":{"limit_bytes":limit,"used_bytes":before_bytes,"before_bytes":before_bytes}});
-            let view =
-                compaction::prepare(app, w, provider, request, &messages, before_bytes, limit)
-                    .await?;
+            let view = compaction::prepare(
+                app,
+                w,
+                provider,
+                request,
+                request_messages,
+                before_bytes,
+                limit,
+            )
+            .await?;
             let mut covered = Vec::new();
             let mut covered_events = Vec::new();
             let mut checkpoint_ids = Vec::new();
@@ -767,14 +818,14 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 for (start, end, id) in view.checkpoints() {
                     covered.push((start, end));
                     covered_events.extend(
-                        messages[start..end]
+                        request_messages[start..end]
                             .iter()
                             .filter_map(|m| m.get("source_event_id")),
                     );
                     checkpoint_ids.push(id);
                 }
             }
-            let effective = view.as_ref().map_or(&messages, |v| &v.messages);
+            let effective = view.as_ref().map_or(request_messages, |v| &v.messages);
             let offered_directory = if progress || final_round {
                 &[][..]
             } else {
@@ -993,5 +1044,68 @@ mod image_projection_tests {
                 .contains(png)
         );
         assert_eq!(stored[0]["content"]["content"][0]["data"], png);
+    }
+}
+
+#[cfg(test)]
+mod image_degrade_tests {
+    use super::*;
+
+    #[test]
+    fn text_only_requests_keep_image_facts_without_image_parts() {
+        let png = "iVBORw0KGgoAAAANSUhEUg==";
+        let messages = vec![json!({"role":"user","content":vec![
+            json!({"type":"text","text":"look"}),
+            json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{png}")}}),
+        ]})];
+        let degraded = degrade_image_parts(messages.clone());
+        let parts = degraded[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "text");
+        let note = parts[1]["text"].as_str().unwrap();
+        assert!(note.contains("image/png"));
+        assert!(!note.contains(png));
+        assert!(has_image_part(&messages[0]));
+        assert!(!has_image_part(&degraded[0]));
+    }
+
+    #[test]
+    fn remote_image_urls_survive_degradation_and_plain_messages_pass_through() {
+        let messages = vec![
+            json!({"role":"user","content":vec![
+                json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}}),
+            ]}),
+            json!({"role":"user","content":"plain text"}),
+        ];
+        let degraded = degrade_image_parts(messages);
+        let note = degraded[0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            note,
+            "[image not shown to this model: https://example.com/a.png]"
+        );
+        assert_eq!(degraded[1]["content"], "plain text");
+    }
+
+    #[test]
+    fn stored_tool_receipts_degrade_for_text_only_models() {
+        let png = "iVBORw0KGgo=";
+        let receipt = json!({"content":[{"type":"image","mimeType":"image/jpeg","data":png}]});
+        let history = chat_history(&json!([
+            {"role":"tool","event_id":"e","content":receipt},
+            {"role":"assistant","content":"done"},
+        ]));
+        let degraded = degrade_image_parts(history);
+        assert!(
+            degraded.iter().all(|m| !has_image_part(m)),
+            "no image parts remain"
+        );
+        let note = degraded[0]["content"]
+            .as_array()
+            .and_then(|parts| parts.last())
+            .and_then(|part| part["text"].as_str())
+            .unwrap();
+        assert!(note.contains("image/jpeg"));
+        assert!(!note.contains(png));
     }
 }

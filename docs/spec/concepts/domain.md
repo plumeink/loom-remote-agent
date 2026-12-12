@@ -5,6 +5,7 @@
 | 概念 | 含义与关系 |
 | --- | --- |
 | Agent | 承担工作的主体。每个 Agent 有独立 spec，定义稳定 ID、名称、简介、基础 system prompt、默认模型及备选，并引用 Tool 或 Toolset。同一 Agent 可参与不同会话。 |
+| Agent 入口（接入目标） | RA 将可接收外部交办的逻辑入口绑定到授权范围和目标 Agent，经 OIC SDK 登记为 App 的 Action，由 OIS 发布。入口不对应某个固定 Session 或进程。[调用与投递](../architecture/oi-integration.md#inbound) |
 | AgentTemplate | 插件随包提供的 Agent 定义样例。调用方选定来源和版本并指定新的 Agent ID，由宿主校验并创建可独立维护的 Agent。首版官方模板为普通 Agent 和创造者。[模板和插件扩展字段](../reference/home.md#agent-templates) |
 | Session | 连续交办的会话身份，也是可以单独收件的地址。只接收资料的 Session 可以没有 Run。 |
 | Run | 一项交办从受理到交付、失败或取消的生命周期。一个 Run 归属一个 Session，由选定的 Agent 执行。一次 Run 可以跨多轮推理和多个 worker。 |
@@ -12,6 +13,7 @@
 | Event | 一个发生过的事实。保存来源与必要的关联，使同一内容能被多次投递、选入多个会话或供插件观察。 |
 | 来源与投递安排 | 来源提供事实。投递安排根据直接请求、时间或来源条件决定何时向哪些目标投递。Lua 规则可选择投递内容和目标。评审名称为 `EventSource`、`Dispatch`。 |
 | 投递与收件 | 一次实际投递连接一个 Event 与一个目标 Agent 或 Session。目标的 Inbox 保存收件记录；是否留档、发起新工作或接续已有 Run，由消费意图和目标状态决定。评审名称为 `EventDelivery`。 |
+| 工具目录修订（目标） | 一次模型请求可检索的成员和固定来源。主动刷新可在原 Run 的两次 ModelCall 间更新修订。同批工具、审批及在途委托沿用各自的原修订。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) |
 | ModelCall 与 ToolCall | ModelCall 关联一次推理决定、相应输入和结果。故障切换时应能追溯实际模型。每项工具执行可独立关联其请求与回执。Code Mode 的外层调用与内部子调用分别保留身份。 |
 | Note | 归属一个 Session、由宿主在 HOME 保存的 Markdown 文本，有描述、正文和稳定引用 `note_ref`。Agent 可主动写 Note，超出存储阈值的工具文本也可自动保存为 Note。原回执保留预览和引用，Session 历史和结果 Event 可引用同一份原始版本。可按描述发现、按引用读全文或指定正文行。[Note 契约](../reference/contracts.md#notes) |
 | Message list | 某次模型调用使用的有序输入。从当前 Session 选定的 Event、工具结果、图片等材料组装而成。需要重用的材料和版本可被引用，每次组装允许编辑和排序。 |

@@ -27,12 +27,12 @@ pub(super) fn checkpoint(c: &Connection, owner: &str, sid: &str) -> Result<Optio
         return Ok(None);
     };
     let input_ids = {
-        let mut stmt = c.prepare(
+        let stmt = c.prepare(
             "SELECT i.value->>'id' FROM objects r,json_each(r.doc,'$.inputs') i
              WHERE r.owner=?1 AND r.kind='run' AND r.id=?2 ORDER BY i.key LIMIT ?3",
         )?;
         stmt.query_map(params![owner, run_id, count], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+            .collect::<loom_core::db::Result<Vec<_>>>()?
     };
     let mut tail = Vec::new();
     if call["status"] == "completed" && call["message"]["role"] == "assistant" {

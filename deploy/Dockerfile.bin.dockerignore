@@ -1,0 +1,5 @@
+*
+!release/
+!scripts/
+scripts/*
+!scripts/deploy.py

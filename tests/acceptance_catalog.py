@@ -244,7 +244,7 @@ class CatalogAcceptance(unittest.TestCase):
         cls.bin = Path(
             os.environ.get(
                 "LOOM_TEST_BINARY",
-                Path(__file__).resolve().parents[1]
+                os.getenv("LOOM_TEST_BIN") or Path(__file__).resolve().parents[1]
                 / "target/debug"
                 / ("loom-harness.exe" if os.name == "nt" else "loom-harness"),
             )

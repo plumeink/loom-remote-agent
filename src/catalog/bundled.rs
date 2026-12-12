@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::TransactionBehavior;
+use loom_core::db::TransactionBehavior;
 
 const WEBUI_MANIFEST: &str = include_str!("bundled/webui/plugin.yaml");
 const WEBUI_ENTRYPOINT: &str = include_str!("bundled/webui/plugin.lua");

@@ -1,5 +1,5 @@
 //! SQLite owns the durable records. A worker only owns a short, fenced execution lease.
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use loom_core::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::Path;
@@ -12,6 +12,7 @@ mod delivery;
 mod dispatch;
 mod extensions;
 mod local_bus;
+pub(crate) mod native;
 mod overview;
 mod prompt;
 mod replies;
@@ -47,8 +48,8 @@ impl fmt::Display for StoreError {
     }
 }
 impl std::error::Error for StoreError {}
-impl From<rusqlite::Error> for StoreError {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<loom_core::db::Error> for StoreError {
+    fn from(e: loom_core::db::Error) -> Self {
         Self::Storage(e.to_string())
     }
 }
@@ -61,6 +62,7 @@ impl From<serde_json::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Mutex<Connection>>,
+    journal: loom_core::journal::Journal,
     catalog: Option<crate::catalog::Catalog>,
 }
 
@@ -197,8 +199,8 @@ fn normalize_workspaces(record: &mut Value) {
     };
     record["workspaces"] = Value::Array(ws);
 }
-fn fetch_many(c: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
-    let mut stmt = c.prepare(sql)?;
+fn fetch_many(c: &Connection, sql: &str, args: impl loom_core::db::Params) -> Result<Vec<Value>> {
+    let stmt = c.prepare(sql)?;
     let raw = stmt.query_map(args, |r| r.get::<_, String>(0))?;
     let mut docs = vec![];
     for row in raw {
@@ -228,7 +230,7 @@ fn user_preview(content: &Value) -> Option<String> {
     (!preview.is_empty()).then_some(preview)
 }
 fn add_session_previews(c: &Connection, owner: &str, sessions: &mut [Value]) -> Result<()> {
-    let mut user_items = c.prepare(
+    let user_items = c.prepare(
         "SELECT doc -> '$.content' FROM history WHERE owner=?1 AND session=?2
          AND json_extract(doc,'$.role')='user'
          AND coalesce(json_extract(doc,'$.event.source'),json_extract(doc,'$.event.source_id'),'user')='user'
@@ -322,11 +324,14 @@ fn replay(
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let c = Connection::open(path)?;
+        let mut c = crate::database::open(path)?;
         c.busy_timeout(Duration::from_secs(5))?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        initialize_shared_schema(&c)?;
-        c.execute_batch("
+        let journal = loom_core::journal::Journal::attach(&mut c, "remote-agent")
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        let migration = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        initialize_shared_schema(&migration)?;
+        migration.execute_batch("
             CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,owner TEXT NOT NULL,session TEXT NOT NULL,
               origin TEXT NOT NULL,doc TEXT NOT NULL,UNIQUE(owner,session,origin));
             CREATE INDEX IF NOT EXISTS history_session_order ON history(owner,session,seq);
@@ -367,7 +372,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS suggestion_usage(owner TEXT NOT NULL,subject TEXT NOT NULL,
               minute INTEGER NOT NULL,samples INTEGER NOT NULL,PRIMARY KEY(owner,subject));
         ")?;
+        migration.commit()?;
         Ok(Self {
+            journal,
             db: Arc::new(Mutex::new(c)),
             catalog: None,
         })

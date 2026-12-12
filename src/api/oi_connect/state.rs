@@ -1,6 +1,6 @@
 use super::origin;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use loom_core::db::{Connection, OptionalExtension, params};
 use std::{fs, path::Path, time::Duration};
 
 pub(super) struct Pending {
@@ -16,7 +16,7 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    fn read(row: &loom_core::db::Row<'_>) -> loom_core::db::Result<Self> {
         Ok(Self {
             key: row.get(0)?,
             origin: row.get(1)?,
@@ -31,8 +31,7 @@ impl Pending {
     }
 }
 
-fn open(home: &Path) -> Result<Connection> {
-    let path = home.join("state").join("oi-credentials.db");
+fn prepare_local(path: &Path) -> Result<()> {
     // Pre-create with private permissions, including when another API process is starting.
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -41,17 +40,25 @@ fn open(home: &Path) -> Result<Connection> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(&path) {
+    match options.open(path) {
         Ok(_) => (),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             ensure!(
-                fs::symlink_metadata(&path)?.is_file(),
+                fs::symlink_metadata(path)?.is_file(),
                 "invalid OI private store"
             );
         }
         Err(e) => return Err(e.into()),
     }
-    let db = Connection::open(path)?;
+    Ok(())
+}
+
+fn open(home: &Path) -> Result<Connection> {
+    let path = home.join("state").join("oi-credentials.db");
+    if !crate::database::shared() {
+        prepare_local(&path)?;
+    }
+    let db = crate::database::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS credentials (
         origin TEXT NOT NULL, identity TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(origin,identity));
@@ -96,7 +103,7 @@ pub(super) fn active(
 
 pub(super) fn save(home: &Path, actor: &str, rec: Pending, now: i64) -> Result<Pending> {
     let mut db = open(home)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tx = db.transaction_with_behavior(loom_core::db::TransactionBehavior::Immediate)?;
     tx.execute("DELETE FROM pairings WHERE actor=?1 AND origin=?2 AND identity=?3 AND (expires<=?4 OR complete=1)",
         params![actor,rec.origin,rec.identity,now])?;
     tx.execute("INSERT INTO pairings (id,origin,identity,remote_id,device_code,user_code,verification_url,expires,actor)
@@ -110,7 +117,7 @@ pub(super) fn save(home: &Path, actor: &str, rec: Pending, now: i64) -> Result<P
 
 pub(super) fn grant(home: &Path, rec: &Pending, token: &str) -> Result<()> {
     let mut db = open(home)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tx = db.transaction_with_behavior(loom_core::db::TransactionBehavior::Immediate)?;
     ensure!(
         tx.execute(
             "UPDATE pairings SET complete=1,device_code='' WHERE id=?1 AND complete=0",

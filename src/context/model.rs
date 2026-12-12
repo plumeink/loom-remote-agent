@@ -324,6 +324,45 @@ pub struct SuggestionSample {
     pub timing: ModelTiming,
 }
 
+pub(crate) fn has_image_part(message: &Value) -> bool {
+    message["content"]
+        .as_array()
+        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))
+}
+
+pub(crate) fn image_evidence(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("data:")
+        && let Some((meta, payload)) = rest.split_once(',')
+    {
+        let mime = meta.split(';').next().unwrap_or("image");
+        let kib = payload.len() as u64 * 3 / 1024 / 4 + 1;
+        return format!("{mime}, about {kib} KiB");
+    }
+    url.to_owned()
+}
+
+/// A model route without image support must stay usable: image parts are
+/// replaced per request instead of making the whole route incompatible.
+pub(crate) fn degrade_image_parts(messages: Vec<Value>) -> Vec<Value> {
+    messages
+        .into_iter()
+        .map(|mut message| {
+            if let Some(parts) = message["content"].as_array_mut() {
+                for part in parts.iter_mut() {
+                    if part["type"] == "image_url" {
+                        let url = part["image_url"]["url"].as_str().unwrap_or_default();
+                        *part = json!({"type":"text","text":format!(
+                            "[image not shown to this model: {}]",
+                            image_evidence(url)
+                        )});
+                    }
+                }
+            }
+            message
+        })
+        .collect()
+}
+
 /// Caller supplies only the history visible to the requesting user and
 /// rechecks the Session version, reply, permission and plugin before delivery.
 pub async fn suggest(
@@ -335,7 +374,7 @@ pub async fn suggest(
     if prompt.trim().is_empty() {
         return Ok(None);
     }
-    let visible: Vec<_> = visible_history
+    let visible: Vec<_> = degrade_image_parts(visible_history.to_vec())
         .iter()
         .map(|message| json!({"role": message["role"], "content": message["content"]}))
         .collect();

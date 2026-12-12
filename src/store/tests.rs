@@ -1,6 +1,6 @@
 use super::*;
 
-fn setup(store: &Store) -> (String, String, Work) {
+pub(super) fn setup(store: &Store) -> (String, String, Work) {
     store
         .tx(|c| {
             let agent = json!({"id":"reader","owner":"u","revision":12});

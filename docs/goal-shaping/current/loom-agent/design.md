@@ -1,8 +1,24 @@
 # loom-harness 设计共识
 
-Loom Remote Agent 的整体目标是管理 Agent 与上下文。宿主管理 Agent、Session、Run、事件和每轮模型输入。操作受控端所需的工具统一通过 OI 接入与执行，具体执行环境归 OI 管理。下文保留第一期的交付设计。[长期目标与现有实现差距](../../../spec/goals/project.md)
+Loom Remote Agent 的整体目标是管理 Agent 与上下文。宿主管理 Agent、Session、Run、事件和每轮模型输入，保留工具检索与刷新、历史、Note、Goal 等自身能力。操作受控端所需的工具统一通过 OI 接入与执行，具体执行环境归 OI 管理。下文“第一期交付目标”及后续章节保留首版设计，涉及工具来源、执行和通信时以统一接入目标为准。[长期目标与现有实现差距](../../../spec/goals/project.md)
 
 后续开发以[项目规范](../../../spec/README.md)为入口。[首轮设计归档](../../archive/loom-agent/2026-11-23-initial/overview.md)保存了 2026-11-23 的方案和时序图，2026-11-24 的[普通交办与 Goal 续跑设计](../../archive/loom-agent/2026-11-24-goal-continuation/design.md)补充了交付前的判断。
+
+## 统一接入目标
+
+RA 内嵌 Loom Core 管理通用事件与插件机制，自身保留运行状态、模型与上下文、投递和扩展点的定义。旧 HOME 中的事件、订阅进度、在途工具和既有 Lua 插件需能接续。未接入 OIS 时仍能进行纯文本对话。
+
+单机部署继续使用原 HOME 中的 SQLite。RA 管理业务表，Core 管理自己的内部表和迁移，双方在 RA 开启的同一笔事务中保存业务状态与投递记录。进程重启或接手时，沿同一部署的[存储与事务边界](../../../spec/architecture/oi-integration.md#storage)接续。
+
+本次还要支持[多 Pod 部署](../../../spec/architecture/runtime.md#multi-pod)。同一套 RA 的多个 Pod 共用 PostgreSQL 和 Redis。用户通过同一个站点访问 WebUI，请求落到任一健康的 WebUI 副本都能延续登录、对话、运行进度与管理操作，无需固定到某个 Pod。更换或增加副本不会改变已生效的配置。[跨副本验收](../../../spec/goals/project.md#multi-pod-tests)
+
+RA 发行程序可用脚本或 Compose 部署 RA 与 OI，也可复用独立 OI。RA 提供获准的 HOME 文件视图，分布式环境由各副本共用 PostgreSQL 中的资源和修订。Agent 经 OIS 编辑这些文件与 WebUI 使用相同的校验。自动装包、发布和使用的范围见[设备接入共识](../oi-workspace-tools/design.md)。
+
+RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既可使用 Service，也可按授权把自己的能力登记为 App。独立 OIC 负责托管本机应用。两者共用 Service 的固定来源和授权规则，无需按产品或通信方式区分成员。
+
+工具回执只推进原 ToolCall。外部应用调用获准的 Agent 入口时，RA 对同一次决定只可靠收件一次，再按自己的规则选择 Session、决定是否推理。收件成功与 Run 完成分别核验。[双向架构](../../../spec/architecture/oi-integration.md) · [目标验收](../../../spec/goals/project.md#oi-interop)
+
+模型可以用 `code_exec` 临时组合本轮工具，也可在获授管理权限后保存、测试和发布可复用程序。官方 `code-mode` OIApp 执行受限 Lua、管理代码修订及程序实例的 Action。OIS 另行决定 Service 发布和授权。RA 只保留工具目录、调用与上下文，按原 Run 处理受限委托和审批。保存程序不会保存会话权限。[Code Mode 委托与恢复](../../../spec/architecture/oi-integration.md#code-mode)
 
 ## 第一期交付目标
 
@@ -132,4 +148,4 @@ YAML 文件和 JSON REST 读写同一份资源。宿主按期望修订核对并�
 
 ## 后续对接背景
 
-项目起点是构建 Loom 原生 Agent。此前讨论过群聊协作、Agent 对接 Actor、通过 loom-oi 操作受控端。这些关系留作后续对接参考。
+项目起点是构建 Loom 原生 Agent。群聊协作和 Agent 对接 Actor 留作后续对接参考。通过 OI 调用能力遵循上文的统一接入目标。

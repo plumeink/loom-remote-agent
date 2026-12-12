@@ -15,7 +15,7 @@ window.LoomWorkspaces = (() => {
   };
   const serviceLabel = s => s.name || s.service || s.id;
   const projectNote = p => [p.instance, p.alias && (p.alias + '_…')].filter(Boolean).join(' · ');
-  const serviceNote = s => [s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
+  const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
 
   // Only accept an unambiguous alias announced by the same OIS. In particular,
   // a display name, directory, Host or new project using an old name isn't an alias.
@@ -94,6 +94,8 @@ window.LoomWorkspaces = (() => {
     const serviceBox = section('其他服务');
     const managers = section('工作区管理权限');
     managers.append(node('p', 'ws-explain', '仅在需要用 Agent 创建、修改或停用工作区时勾选。'));
+    const devices = section('设备管理权限');
+    devices.append(node('p', 'ws-explain', '允许本次会话使用已授权的设备管理操作，包括可能的应用安装。'));
     for (const [k, project] of selectedProjects) {
       const row = option(projectLabel(project), projectNote(project), k, projects.has(k), yes => {
         if (yes) projects.set(k, projectRef(project));
@@ -110,7 +112,7 @@ window.LoomWorkspaces = (() => {
         update();
       });
       if (preferred.services.includes(id)) row.append(node('small', 'ws-default', '默认'));
-      (s.kind === 'manager' ? managers : serviceBox).append(row);
+      (s.kind === 'host-manager' ? devices : s.kind === 'manager' ? managers : serviceBox).append(row);
     }
     function unavailable(target, title, id, selection) {
       const row = option(title, '已不可用，取消勾选可移除', id, true, () => {
@@ -125,7 +127,7 @@ window.LoomWorkspaces = (() => {
       unavailable(projectBox, p.instance + ' / ' + p.workspace_ref, k, projects);
     for (const id of services) if (!selectedServices.has(id)) unavailable(serviceBox, id, id, services);
     container.replaceChildren();
-    for (const box of [projectBox, serviceBox, managers])
+    for (const box of [projectBox, serviceBox, managers, devices])
       if (box.querySelector('input')) container.append(box);
     if (container.childElementCount) {
       const actions = node('div', 'ws-actions');
@@ -143,7 +145,7 @@ window.LoomWorkspaces = (() => {
   }
 
   // Keep the ordinary tool binder intact. This editor only grants or revokes
-  // whole OI Services, preserving unrelated tool, plugin and member grants.
+  // whole OI Services except for device management, which is action-specific.
   function accessControl(agent, projects, catalog, granted, admin) {
     const root = node('div', 'ws-access');
     root.append(node('p', 'ws-access-guide', admin ?
@@ -269,10 +271,34 @@ window.LoomWorkspaces = (() => {
       sync();
     }
     const services = new Map(catalog.filter(s => s.source === 'oi' &&
-      ['ordinary','manager'].includes(s.kind)).map(s => [s.id, s]));
+      ['ordinary','manager','host-manager'].includes(s.kind)).map(s => [s.id, s]));
     for (const s of granted) if (!services.has(s.id)) services.set(s.id, s);
     for (const id of preferred.services) if (!services.has(id)) services.set(id, {id, ready:false});
-    const serviceRows = [...services.values()].map(s => {
+    const devices = section('设备管理权限');
+    devices.append(node('p', 'ws-explain', '逐项授权。安装应用通常需要 plan_install 和 install_app。授权后仍需在发起会话中勾选设备管理服务。'));
+    const deviceRows = [];
+    for (const service of services.values()) {
+      if (service.kind !== 'host-manager') continue;
+      const box = node('div', 'ws-host-options');
+      devices.append(node('strong', '', serviceLabel(service)), box);
+      if (!admin) {
+        box.append(node('small', '', '可用操作由管理员指定'));
+        continue;
+      }
+      const whole = agent.grants?.toolsets?.includes(service.id);
+      const wholeBinding = agent.tools?.some(b => b.toolset === service.id);
+      const members = (service.members || []).map(key => {
+        const initial = !!((whole || agent.grants?.tools?.includes(key)) &&
+          (wholeBinding || agent.tools?.some(b => (b.tool || b) === key)));
+        const row = checkbox(key.slice(service.id.length + 1), initial);
+        row.input.disabled = service.ready === false && !initial;
+        box.append(row.wrap);
+        return {initial, key, input:row.input};
+      });
+      if (whole) box.append(node('small', '', '已授权整个管理服务。修改后只保留勾选的操作。'));
+      deviceRows.push({service, members});
+    }
+    const serviceRows = [...services.values()].filter(s => s.kind !== 'host-manager').map(s => {
       const manager = s.kind === 'manager';
       const bound = (agent.tools || []).some(b => b?.toolset === s.id) && agent.grants?.toolsets?.includes(s.id);
       const wasAllowed = byId.has(s.id) || !!bound;
@@ -290,6 +316,7 @@ window.LoomWorkspaces = (() => {
     if (!ordinary.querySelector('input')) ordinary.append(node('p', 'ws-explain', '暂无可用的普通服务。'));
     root.append(ordinary);
     if (managers.querySelector('input')) root.append(managers);
+    if (devices.querySelector('strong')) root.append(devices);
     root.append(node('p', 'ws-explain', '已有会话保留各自的选择。撤销授权后，后续调用会立即受限。'));
     return {element:root, read() {
       const patch = {
@@ -318,6 +345,19 @@ window.LoomWorkspaces = (() => {
           patch.grants = {...agent.grants, toolsets:[...ids]};
         }
         if (hostsChanged) patch.grants = {...(patch.grants || agent.grants), service_hosts:hostGrants};
+        for (const {service, members} of deviceRows) {
+          if (!members.some(m => m.initial !== m.input.checked)) continue;
+          const changed = new Set(members.map(m => m.key));
+          const enabled = members.filter(m => m.input.checked).map(m => m.key);
+          const grants = patch.grants || agent.grants || {};
+          patch.grants = {...grants,
+            toolsets:(grants.toolsets || []).filter(key => key !== service.id),
+            tools:[...(grants.tools || []).filter(key => !changed.has(key)), ...enabled],
+          };
+          patch.tools = (patch.tools || agent.tools || []).filter(b =>
+            b.toolset !== service.id && !changed.has(b.tool || b));
+          patch.tools.push(...enabled.map(tool => ({tool})));
+        }
       }
       return patch;
     }};

@@ -266,12 +266,12 @@ class ContextAcceptance(unittest.TestCase):
         self.assertEqual(self.app.wait(continued["run_id"], timeout=10)["status"], "completed")
         self.assertEqual(self.provider.calls[-1]["messages"][1], original_image)
         self.app.api("DELETE", f"attachments/{aid}")
-        count = len(self.provider.calls)
         deleted = self.app.api("POST", control, {"action":"continue"}, key="deleted-image")
         run = self.app.wait(deleted["run_id"], timeout=10)
-        self.assertEqual(run["status"], "failed")
-        self.assertIn("attachment not accessible", run["error"])
-        self.assertEqual(len(self.provider.calls), count)
+        self.assertEqual(run["status"], "completed")
+        parts = self.provider.calls[-1]["messages"][1]["content"]
+        self.assertEqual(parts[0]["type"], "text")
+        self.assertIn("unavailable", parts[0]["text"])
 
     def sample(self, run, version=None, token="user-token"):
         if version is None:
@@ -1567,15 +1567,47 @@ class ContextAcceptance(unittest.TestCase):
         self.assertEqual(tools[0]["status"], "completed")
         self.assertIn("linux", str(tools[0]["result"]))
         self.app.api("POST", "agents", {"id": "textonly", "model": {"default": "text"}})
-        failed = self.run_wait(content, sid=self.session("textonly"), status="failed")
-        self.assertIn("compatible", failed["error"])
+        seen_text = []
+
+        def text_only(payload):
+            parts = next(
+                m["content"]
+                for m in payload["messages"]
+                if isinstance(m["content"], list)
+            )
+            seen_text.append(parts)
+            return answer("text-only reply")
+
+        self.provider.respond = text_only
+        plain = self.run_wait(content, sid=self.session("textonly"))
+        self.assertEqual(plain["output"], "text-only reply")
+        parts = seen_text[0]
+        self.assertEqual(parts[0]["text"], "before")
+        self.assertEqual(parts[1]["type"], "text")
+        self.assertIn("image/png", parts[1]["text"])
+        self.assertEqual(parts[2]["text"], "after")
         with self.assertRaises(HTTPError) as denied:
             self.app.api("GET", f"attachments/{aid}/content", token="other-token")
         self.assertEqual(denied.exception.code, 404)
         denied.exception.close()
         self.app.api("DELETE", f"attachments/{aid}")
-        unreadable = self.run_wait(content, sid=self.session(), status="failed")
-        self.assertIn("attachment", unreadable["error"])
+        seen_missing = []
+
+        def missing_image(payload):
+            parts = next(
+                m["content"]
+                for m in payload["messages"]
+                if isinstance(m["content"], list)
+            )
+            seen_missing.append(parts)
+            return answer('{"case":"checkout_retry","error":"E421"}')
+
+        self.provider.respond = missing_image
+        degraded = self.run_wait(content, sid=self.session())
+        self.assertEqual(degraded["status"], "completed")
+        parts = seen_missing[0]
+        self.assertEqual(parts[1]["type"], "text")
+        self.assertIn("unavailable", parts[1]["text"])
         self.provider.respond = lambda p: answer('{"case":"checkout_retry"}')
         wrong = self.run_wait(
             "wrong schema", sid=self.session(), result_schema=schema, status="failed"

@@ -51,7 +51,7 @@ pub(crate) fn secure_token_transport(url: &Url) -> bool {
 // never becomes a plugin setting and cannot be redirected by editing a URL.
 pub(crate) fn local_workspace_token(url: &Url, instance: &str) -> Option<String> {
     let configured = origin(&std::env::var("LOOM_OI_LOCAL_URL").ok()?).ok()?;
-    if !loopback(url)
+    if !secure_token_transport(url)
         || configured != *url
         || std::env::var("LOOM_OI_LOCAL_INSTANCE_ID").ok()?.trim() != instance
     {
@@ -70,7 +70,7 @@ pub(crate) async fn bootstrap_local(app: &App) -> Result<()> {
     let instance = std::env::var("LOOM_OI_LOCAL_INSTANCE_ID")?;
     ensure!(
         local_workspace_token(&url, &instance).is_some() && !instance.is_empty(),
-        "local workspace needs a loopback OIS and a pinned instance"
+        "local workspace needs a loopback or HTTPS OIS and a pinned instance"
     );
     let owner = std::env::var("LOOM_OI_LOCAL_OWNER").ok();
     let admins = app
@@ -199,7 +199,8 @@ async fn grants(
 ) -> Result<(usize, bool, bool), ApiError> {
     // The handshake only needs to know whether any Service is visible.
     let mut req = app
-        .http
+        .catalog
+        .oi_http
         .get(url.join(CATALOG).expect("static OIS route"))
         .header("Loom-Catalog-Limit", "1");
     if let Some(token) = token {
@@ -295,7 +296,7 @@ async fn discover_local(app: &App, who: &Identity) -> ApiResult {
             let id = if let Some(b) = linked {
                 b.identity.clone()
             } else {
-                Some(identify(&app.http, &origin(&raw).ok()?).await.ok()?)
+                Some(identify(&app.catalog.oi_http, &origin(&raw).ok()?).await.ok()?)
             };
             let linked = linked.or_else(|| {
                 id.as_ref().and_then(|id| bound.iter().find(|b| b.identity.as_ref() == Some(id)))
@@ -357,7 +358,8 @@ async fn start_pairing(app: &App, who: &Identity, url: &Url, identity: &str) -> 
         return Ok(pairing(&rec));
     }
     let rsp = send(
-        app.http
+        app.catalog
+            .oi_http
             .post(url.join(PAIRINGS).expect("static OIS route"))
             .json(&json!({})),
         Duration::from_secs(10),
@@ -537,7 +539,7 @@ async fn connect(app: &App, who: &Identity, body: &Value) -> ApiResult {
     if let Some(existing) = exact.filter(|b| b.identity.is_none() || (!b.enabled && !b.pending)) {
         return Ok(connected(existing));
     }
-    let identity = identify(&app.http, &url).await?;
+    let identity = identify(&app.catalog.oi_http, &url).await?;
     if exact.is_some_and(|b| b.identity.as_deref() != Some(&identity)) {
         return Err(ApiError(
             StatusCode::CONFLICT,
@@ -553,8 +555,9 @@ async fn connect(app: &App, who: &Identity, body: &Value) -> ApiResult {
     if body["authorize"] == true {
         return start_pairing(app, who, &url, &identity).await;
     }
-    let token = paired_token(&app.cfg.home, &base, &identity)
-        .map_err(storage)?
+    let token = crate::store::native::static_token(&identity, &base)
+        .map_err(|e| storage(anyhow::anyhow!(e)))?
+        .or(paired_token(&app.cfg.home, &base, &identity).map_err(storage)?)
         .or_else(|| local_workspace_token(&url, &identity));
     let (count, more, workspace_pairing) = match grants(app, &url, token.as_deref()).await {
         Ok(v) => v,
@@ -583,7 +586,8 @@ async fn complete(app: &App, who: &Identity, key: &str) -> ApiResult {
         ));
     }
     let url = origin(&rec.origin).map_err(storage)?;
-    if !secure_token_transport(&url) || identify(&app.http, &url).await? != rec.identity {
+    if !secure_token_transport(&url) || identify(&app.catalog.oi_http, &url).await? != rec.identity
+    {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "OIS 身份已变化，请重新连接。".into(),
@@ -593,7 +597,8 @@ async fn complete(app: &App, who: &Identity, key: &str) -> ApiResult {
         .join(&format!("{PAIRINGS}/{}/token", rec.remote_id))
         .expect("validated OIS route");
     let rsp = send(
-        app.http
+        app.catalog
+            .oi_http
             .post(exchange)
             .json(&json!({"device_code":rec.device_code})),
         Duration::from_secs(10),

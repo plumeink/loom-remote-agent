@@ -32,13 +32,13 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
   for (const s of sets) {
     if (s.source !== 'oi') continue;
     oiSets.add(s.id);
-    if (s.kind === 'manager' || s.kind === 'workspace' || s.workspaces)
+    if (s.kind === 'manager' || s.kind === 'host-manager' || s.kind === 'workspace' || s.workspaces)
       for (const id of s.members || []) managed.add(id);
   }
   for (const t of catalog.values()) {
     if (t.source !== 'oi') continue;
     if (t.toolset) oiSets.add(t.toolset);
-    if (t.binding?.managed || t.binding?.manager) managed.add(t.id);
+    if (t.binding?.managed || t.binding?.manager || t.binding?.host_manager) managed.add(t.id);
   }
 
   const kinds = {toolset:'工具集', tool:'工具'};

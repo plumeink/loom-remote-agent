@@ -30,6 +30,9 @@ const RUN_FIXED: &[&str] = &[
     "workspaces",
     "services",
     "oi_bindings",
+    "tool_directory_revision",
+    "refresh_base_call_id",
+    "reserved_oi_names",
     "workspace_diagnostic",
     "agent_revision",
     "system_prompt_event_id",
@@ -46,6 +49,7 @@ const RUN_FIXED: &[&str] = &[
 const CALL_FIXED: &[&str] = &[
     "id",
     "tool_call_id",
+    "tool_directory_revision",
     "model_call_id",
     "run_id",
     "owner",
@@ -291,16 +295,83 @@ impl Store {
                     &format!("final:{rid}"),
                     &json!({"role":"assistant","run_id":rid,"status":status,"content":content}),
                 )?;
-                emit(
+                let event = emit(
                     c,
                     &owner,
                     &format!("run.{status}"),
                     json!({"run_id":rid,"session_id":run["session_id"]}),
                 )?;
+                if status == "completed" {
+                    self.publish_completion(c, &run, field(&event, "id")?)?;
+                }
             }
             Ok(run)
         })
     }
+    /// Compare-and-swap only the discoverable OI selection. A replay reads the
+    /// original receipt, never a freshly calculated scope from a later request.
+    pub fn commit_tool_refresh(
+        &self,
+        work: &Work,
+        cid: &str,
+        session: &Value,
+        selection: &Value,
+        mut receipt: Value,
+    ) -> Result<Value> {
+        self.tx(|c| {
+            let mut run = run_for_lease(c, work)?;
+            let owner = field(&work.run, "owner")?;
+            let mut call = load(c, owner, "tool_call", cid)?;
+            if call["run_id"] != run["id"] || call["entry"] != "refresh" {
+                return Err(StoreError::NotFound);
+            }
+            if terminal(&call["status"]) {
+                return Ok(call);
+            }
+            let current = load(c, owner, "session", field(&run, "session_id")?)?;
+            let revision = run["tool_directory_revision"].as_u64().unwrap_or(0);
+            if revision != call["tool_directory_revision"].as_u64().unwrap_or(0)
+                || ["id", "agent_id", "workspace", "workspaces", "services"]
+                    .iter()
+                    .any(|k| current[*k] != session[*k])
+            {
+                return Err(StoreError::Conflict(
+                    "tool selection changed during refresh".into(),
+                ));
+            }
+            let current_agent: Option<String> = c
+                .query_row(
+                    "SELECT rev FROM catalog_current WHERE kind='agent' AND id=?",
+                    [field(&run, "agent_id")?],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_agent.as_deref() != selection["agent_revision"].as_str() {
+                return Err(StoreError::Conflict(
+                    "agent scope changed during refresh".into(),
+                ));
+            }
+            let changed = run["oi_bindings"] != selection["oi_bindings"];
+            let next = revision + u64::from(changed);
+            receipt["revision"] = json!(next);
+            if changed {
+                if !run["refresh_base_call_id"].is_string() {
+                    run["refresh_base_call_id"] = json!(cid);
+                }
+                run["tool_directory_revision"] = json!(next);
+                run["reserved_oi_names"] = selection["reserved_oi_names"].clone();
+                run["oi_bindings"] = selection["oi_bindings"].clone();
+                run["workspace_diagnostic"] = selection["workspace_diagnostic"].clone();
+                save(c, "run", &run)?;
+            }
+            call["status"] = json!("completed");
+            call["result"] = receipt;
+            save(c, "tool_call", &call)?;
+            tool_history(c, owner, &run, &call, &call["result"])?;
+            Ok(call)
+        })
+    }
+
     /// Reuse the Run's first tool selection without reading historical message lists.
     pub fn run_tool_directory(&self, owner: &str, rid: &str) -> Result<Option<Vec<Value>>> {
         self.read(|c| {
@@ -358,6 +429,8 @@ impl Store {
             body["run_id"] = json!(rid);
             body["session_id"] = run["session_id"].clone();
             body["step"] = run["step"].clone();
+            body["tool_directory_revision"] =
+                json!(work.run["tool_directory_revision"].as_u64().unwrap_or(0));
             body.as_object_mut().unwrap().remove("_created");
             if body["status"].is_null() {
                 body["status"] = json!("pending")
@@ -387,6 +460,14 @@ impl Store {
             Ok(call)
         })
     }
+    pub fn installation_plans(&self, owner: &str, run: &str) -> Result<Vec<Value>> {
+        self.read(|c| {
+            let calls=fetch_many(c,r#"SELECT doc FROM objects WHERE owner=? AND kind='tool_call' AND parent=? AND doc LIKE '%"oi_install_plan"%' ORDER BY seq"#, params![owner,run])?;
+            Ok(calls.into_iter().filter(|c| c["status"]=="completed")
+                .filter_map(|mut c|c.as_object_mut()?.remove("oi_install_plan")).collect())
+        })
+    }
+
     pub fn update_call(&self, work: &Work, kind: &str, cid: &str, patch: Value) -> Result<Value> {
         let kind = kind_name(kind)?;
         if !matches!(kind, "tool_call" | "model_call" | "compaction_call") {
@@ -437,6 +518,9 @@ impl Store {
                 return Err(StoreError::Conflict("call already terminal".into()));
             }
             merge(&mut call, &patch, CALL_FIXED)?;
+            if kind == "tool_call" && patch["install_ready"] == true {
+                self.apply_install(c, owner, &run, &mut call)?;
+            }
             save(c, kind, &call)?;
             if terminal(&call["status"]) && kind == "tool_call" {
                 tool_history(
@@ -460,6 +544,50 @@ impl Store {
             Ok(call)
         })
     }
+    fn apply_install(
+        &self,
+        c: &Connection,
+        owner: &str,
+        run: &Value,
+        call: &mut Value,
+    ) -> Result<()> {
+        if call["status"] == "completed"
+            && call["install_review"].is_object()
+            && matches!(
+                run["status"].as_str(),
+                Some("running" | "waiting" | "queued")
+            )
+        {
+            let mut session = load(c, owner, "session", field(run, "session_id")?)?;
+            let review = &call["install_review"];
+            if review["needs_admin"] == true && call["approval_decision"]["allow"] != true {
+                return Err(StoreError::Conflict(
+                    "missing approval for Agent grant".into(),
+                ));
+            }
+            c.execute_batch("SAVEPOINT grant_install")?;
+            let access = self
+                .catalog
+                .as_ref()
+                .ok_or("catalog unavailable".to_owned())
+                .and_then(|catalog| catalog.admit_install(c, owner, &mut session, review));
+            let status = match access {
+                Ok(members) => {
+                    save(c, "session", &session)?;
+                    json!({"state":"selected","members":members,"next":"refresh_tools"})
+                }
+                Err(e) => {
+                    c.execute_batch("ROLLBACK TO SAVEPOINT grant_install")?;
+                    json!({"state":"not_selected","reason":e})
+                }
+            };
+            c.execute_batch("RELEASE SAVEPOINT grant_install")?;
+            call["install_access"] = status.clone();
+            call["result"]["install_access"] = status;
+        }
+        Ok(())
+    }
+
     pub fn receive_tool_result(
         &self,
         owner: &str,
@@ -468,68 +596,101 @@ impl Store {
         key: &str,
     ) -> Result<Value> {
         expect_object(&body)?;
-        self.tx(|c| {
-            let mut call = load(c, owner, "tool_call", cid)?;
-            let op = format!("receipt:{cid}");
-            if replay(c, owner, &op, Some(key), &body)?.is_some() {
-                return Ok(call);
-            }
-            let previous = call["status"].clone();
-            if matches!(
-                previous.as_str(),
-                Some("awaiting_approval" | "pending_approval" | "awaiting_input")
-            ) {
-                return Err(StoreError::Conflict(
-                    "receipt cannot resolve this approval or question".into(),
-                ));
-            }
-            if call["job_id"]
-                .as_str()
-                .zip(body["job_id"].as_str())
-                .is_some_and(|(a, b)| a != b)
-            {
-                return Err(StoreError::Conflict("receipt refers to another job".into()));
-            }
-            if !terminal(&previous) {
-                let status = body["status"].as_str().unwrap_or("completed");
-                let status = match status {
-                    "accepted" | "progress" | "running" | "pending" | "waiting" | "completed"
-                    | "failed" | "cancelled" => status,
-                    "succeeded" | "success" | "final" => "completed",
-                    "error" => "failed",
-                    _ => return Err(StoreError::Invalid("unknown tool receipt status".into())),
-                };
-                call["status"] = json!(status);
-                call["receipt"] = body.clone();
-                if let Some(job) = body.get("job_id") {
-                    call["job_id"] = job.clone()
-                }
-                if terminal(&call["status"]) {
-                    call["result"] = body
-                        .get("result")
-                        .or(body.get("output"))
-                        .unwrap_or(&body)
-                        .clone();
-                    if let Some(err) = body.get("error") {
-                        call["error"] = err.clone()
+        self.tx(|c| self.receive_tool_result_in(c, owner, cid, body, key, None))
+    }
+    pub(super) fn receive_tool_result_in(
+        &self,
+        c: &Connection,
+        owner: &str,
+        cid: &str,
+        body: Value,
+        key: &str,
+        core_patch: Option<Value>,
+    ) -> Result<Value> {
+        let mut call = load(c, owner, "tool_call", cid)?;
+        // Only a verified native receipt may settle a Core request.
+        if core_patch.is_none() && call["external_dispatch"]["transport"] == "core" {
+            return Err(StoreError::Conflict(
+                "expected an authenticated Core receipt".into(),
+            ));
+        }
+        let op = format!("receipt:{cid}");
+        if replay(c, owner, &op, Some(key), &body)?.is_some() {
+            return Ok(call);
+        }
+        let previous = call["status"].clone();
+        if matches!(
+            previous.as_str(),
+            Some("awaiting_approval" | "pending_approval" | "awaiting_input")
+        ) {
+            return Err(StoreError::Conflict(
+                "receipt cannot resolve this approval or question".into(),
+            ));
+        }
+        if call["job_id"]
+            .as_str()
+            .zip(body["job_id"].as_str())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(StoreError::Conflict("receipt refers to another job".into()));
+        }
+        if !terminal(&previous) {
+            let status = body["status"].as_str().unwrap_or("completed");
+            let status = match status {
+                "accepted" | "progress" | "running" | "pending" | "waiting" | "completed"
+                | "failed" | "cancelled" | "unknown" => status,
+                "succeeded" | "success" | "final" => "completed",
+                "error" => "failed",
+                _ => return Err(StoreError::Invalid("unknown tool receipt status".into())),
+            };
+            call["status"] = json!(status);
+            call["receipt"] = body.clone();
+            if let Some(id) = body.get("oi_call_id") {
+                call["oi_call_id"] = id.clone();
+                for key in ["binding", "binding_revision"] {
+                    if let Some(value) = call["external_dispatch"].get(key).cloned() {
+                        call[key] = value;
                     }
                 }
-                let run = load(c, owner, "run", field(&call, "run_id")?)?;
-                let content = if terminal(&call["status"]) {
-                    &call["result"]
-                } else {
-                    &body
-                };
-                let event = tool_history(c, owner, &run, &call, content)?;
-                if terminal(&call["status"]) {
-                    call["receipt_event_id"] = json!(event);
-                    call["receipt_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
-                }
-                save(c, "tool_call", &call)?;
             }
-            remember(c, owner, &op, Some(key), &body, cid)?;
-            Ok(call)
-        })
+            if let Some(job) = body.get("job_id") {
+                call["job_id"] = job.clone()
+            }
+            if terminal(&call["status"]) {
+                call["result"] = body
+                    .get("result")
+                    .or(body.get("output"))
+                    .unwrap_or(&body)
+                    .clone();
+                if let Some(err) = body.get("error") {
+                    call["error"] = err.clone()
+                }
+            }
+            let run = load(c, owner, "run", field(&call, "run_id")?)?;
+            if let Some(patch) = core_patch
+                && call["status"] == "completed"
+            {
+                if let Some(plan) = patch.get("oi_install_plan") {
+                    call["oi_install_plan"] = plan.clone();
+                }
+                if patch["install_ready"] == true {
+                    self.apply_install(c, owner, &run, &mut call)?;
+                }
+            }
+            let content = if terminal(&call["status"]) {
+                &call["result"]
+            } else {
+                &body
+            };
+            let event = tool_history(c, owner, &run, &call, content)?;
+            if terminal(&call["status"]) {
+                call["receipt_event_id"] = json!(event);
+                call["receipt_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
+            }
+            save(c, "tool_call", &call)?;
+        }
+        remember(c, owner, &op, Some(key), &body, cid)?;
+        Ok(call)
     }
 }
 

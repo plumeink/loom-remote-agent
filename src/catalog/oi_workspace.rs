@@ -13,9 +13,10 @@ const ACTIONS: [&str; 11] = [
     "list_skills",
     "read_skill",
 ];
-const RESERVED: [&str; 4] = [
+const RESERVED: [&str; 5] = [
     "code_exec",
     "search_tools",
+    "refresh_tools",
     "goal_complete",
     "session_control",
 ];
@@ -65,6 +66,7 @@ pub(super) fn service_kind(service: &Value) -> &'static str {
         for cap in caps {
             let kind = match cap.as_str() {
                 Some("loom.workspace.manager.v1") => "manager",
+                Some("loom.oic.v1") => "host-manager",
                 Some("loom.workspace.v1") => "workspace",
                 Some(other) if !other.starts_with("loom.workspace.") => continue,
                 _ => return "invalid",
@@ -75,7 +77,7 @@ pub(super) fn service_kind(service: &Value) -> &'static str {
         }
     }
     match (purpose, service.get("workspaces").is_some()) {
-        (Some("manager"), true) => "invalid",
+        (Some("manager" | "host-manager"), true) => "invalid",
         (Some(kind), _) => kind,
         (None, true) => "workspace", // compatibility with the fixed-role catalog
         _ => "ordinary",
@@ -92,9 +94,51 @@ pub(super) fn bind_source(
     if kind == "invalid" {
         return Err("invalid: conflicting or unsupported workspace purpose".into());
     }
-    if kind == "manager" {
-        if string(service, "host")?.is_empty() || binding["source"]["channel"] != service["channel"]
+    // Modern OIS publications expose opaque contract metadata and a
+    // publication revision. Other clients can treat them as ordinary Services.
+    if let Some(revision) = service["revision"].as_str().filter(|r| !r.is_empty())
+        && (kind == "ordinary"
+            || kind == "host-manager"
+            || service["metadata"]["workspace_id"].is_string()
+            || (kind == "manager" && service["host_id"].is_string()))
+    {
+        binding["expected_revision"] = json!(revision);
+    }
+    // A paired SDK host may accept a command without an exclusive resource.
+    // Preserve the catalog's null route instead of guessing from its channel.
+    binding["routing_key"] = action["routing_key"].clone();
+    if action["action_revision"].is_string() {
+        binding["action_revision"] = action["action_revision"].clone();
+    }
+    if let (Some(on_action), Some(on_service)) =
+        (action["host"].as_str(), service["host_id"].as_str())
+        && on_action != on_service
+    {
+        return Err("invalid: inconsistent publication Host".into());
+    }
+    if kind == "host-manager" {
+        let source = &binding["source"];
+        let host = service["host_id"]
+            .as_str()
+            .or(service["host"].as_str())
+            .filter(|h| !h.is_empty())
+            .ok_or("invalid: missing management Host")?;
+        if source["app"] != "oic"
+            || source["action"] != binding["member"]
+            || source["channel"].as_str().is_none_or(str::is_empty)
+            || service["channel"]
+                .as_str()
+                .is_some_and(|c| source["channel"] != c)
+            || action["host"].as_str().is_some_and(|h| h != host)
         {
+            return Err("invalid: inconsistent built-in OIC source".into());
+        }
+        binding["host_manager"] = json!(true);
+        binding["host"] = json!(host);
+    }
+    if kind == "manager" {
+        let host = service["host_id"].as_str().or(service["host"].as_str());
+        if host.is_none_or(str::is_empty) || binding["source"]["channel"] != service["channel"] {
             return Err("invalid: workspace manager source".into());
         }
         binding["manager"] = json!(true);
@@ -102,7 +146,11 @@ pub(super) fn bind_source(
     if kind == "ordinary" && action["workspace_id"].is_string() {
         binding["execution"] = json!({"workspace_ref":string(action,"workspace_id")?,"revision":string(action,"revision")?});
     }
-    if let Some(host) = action["host"].as_str().filter(|h| !h.is_empty()) {
+    if let Some(host) = action["host"]
+        .as_str()
+        .or(service["host_id"].as_str())
+        .filter(|h| !h.is_empty())
+    {
         binding["host"] = json!(host);
     }
     // These opaque scope IDs are assertions made by the authenticated producer.
@@ -328,8 +376,16 @@ pub(super) fn bind_managed(service: &Value, tools: &mut [Value]) -> R<()> {
             .get("metadata")
             .is_some_and(|m| array(&m["capabilities"]).any(|s| s == "loom.workspace.v1"))
     {
-        let reference = id(string(service, "workspace_id")?)?;
-        let host = string(service, "host")?;
+        let info = if service["metadata"]["workspace_id"].is_string() {
+            &service["metadata"]
+        } else {
+            service
+        };
+        let reference = id(string(info, "workspace_id")?)?;
+        let host = service["host_id"]
+            .as_str()
+            .or(service["host"].as_str())
+            .ok_or("invalid: missing workspace Host")?;
         let channel = id(string(service, "channel")?)?;
         let revision = string(service, "revision")?;
         if tools.is_empty() || revision.is_empty() || host.is_empty() {
@@ -368,7 +424,7 @@ pub(super) fn bind_managed(service: &Value, tools: &mut [Value]) -> R<()> {
                 return Err("conflict: workspace member has a different source".into());
             }
             b["managed"] = json!({"workspace_ref":reference,"host":host,"channel":channel,"revision":revision,
-                "name":service["name"],"alias":service["alias"],"dedicated":true,"action":name});
+                "name":info["name"],"alias":info["alias"],"manager_service":info["manager_service"],"dedicated":true,"action":name});
             if let Some(old) = service.get("legacy_workspace_ref") {
                 b["managed"]["legacy_workspace_ref"] = old.clone();
                 b["managed"]["legacy_service"] = service["legacy_service"].clone();
@@ -704,7 +760,7 @@ impl Catalog {
         }
     }
 
-    fn merge_pinned_oi(&self, agent: &Value, pinned: &[Value]) -> R<Value> {
+    pub(super) fn merge_pinned_oi(&self, agent: &Value, pinned: &[Value]) -> R<Value> {
         let mut tools = self.selected_members(agent, OiScope::Exclude)?;
         tools.extend(pinned.iter().filter(|t| t["source"] == "oi").cloned());
         tools.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -799,7 +855,9 @@ impl Catalog {
             }
             let set = self.get("toolset", &key)?;
             let service = &t["binding"]["service"];
-            let kind = if t["binding"]["manager"] == true {
+            let kind = if t["binding"]["host_manager"] == true {
+                "host-manager"
+            } else if t["binding"]["manager"] == true {
                 "manager"
             } else {
                 "ordinary"
@@ -841,7 +899,10 @@ impl Catalog {
         }
         if !defaults["services"].is_null() {
             for service in array(&defaults["services"]) {
-                if self.get("toolset", service.as_str().unwrap())?["kind"] == "manager" {
+                if matches!(
+                    self.get("toolset", service.as_str().unwrap())?["kind"].as_str(),
+                    Some("manager" | "host-manager")
+                ) {
                     return Err("forbidden: management requires explicit Session opt-in".into());
                 }
             }
@@ -874,6 +935,7 @@ impl Catalog {
                 if t["source"] == "oi"
                     && t["binding"]["managed"].is_null()
                     && t["binding"]["manager"] != true
+                    && t["binding"]["host_manager"] != true
                 {
                     sets.insert(string(&t, "toolset")?.to_owned());
                 }
@@ -1035,7 +1097,7 @@ impl Catalog {
             let managed = t["binding"]["managed"].is_object();
             let manager = t["binding"]["manager"] == true;
             let ordinary_enabled = if services.is_null() {
-                !manager
+                !manager && t["binding"]["host_manager"] != true
             } else {
                 includes(services, &key)
             };

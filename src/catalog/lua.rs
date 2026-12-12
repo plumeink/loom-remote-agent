@@ -1,40 +1,9 @@
 use super::{R, store::err};
-use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, VmState};
+use mlua::{Function, Lua, LuaSerdeExt, Table};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 fn vm() -> R<Lua> {
-    let lua = Lua::new_with(
-        StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8,
-        LuaOptions::default(),
-    )
-    .map_err(err)?;
-    // Base library loaders must also be removed; an authored tool receives no filesystem capability.
-    for n in [
-        "dofile",
-        "loadfile",
-        "load",
-        "require",
-        "print",
-        "collectgarbage",
-        "pcall",
-        "xpcall",
-    ] {
-        lua.globals().raw_set(n, mlua::Value::Nil).map_err(err)?;
-    }
-    lua.set_memory_limit(16 * 1024 * 1024).map_err(err)?;
-    let fuel = AtomicU32::new(0);
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(1000),
-        move |_, _| {
-            if fuel.fetch_add(1, Ordering::Relaxed) >= 2000 {
-                return Err(mlua::Error::runtime("Lua instruction budget exceeded"));
-            }
-            Ok(VmState::Continue)
-        },
-    )
-    .map_err(err)?;
-    Ok(lua)
+    loom_core::plugin::vm().map_err(err)
 }
 pub(super) fn validate(code: &str) -> R<()> {
     let lua = vm()?;
@@ -91,28 +60,16 @@ fn invoke(lua: &Lua, f: Function, ctx: &Value, args: &Value) -> R<Value> {
 }
 // Capture declarations from the package entry point. The caller decides instance identity and grants.
 pub(crate) fn package(code: &str) -> R<(Lua, Table, Table)> {
-    let lua = vm()?;
-    let tools = lua.create_table().map_err(err)?;
-    let sets = lua.create_table().map_err(err)?;
-    let api = lua.create_table().map_err(err)?;
-    crate::bus::register_lua_subscription(&lua, &api).map_err(err)?;
-    for (name, registry) in [
+    let hooks = [
         ("register_context", "loom.context"),
         ("register_trigger", "loom.trigger"),
         ("register_goal_strategy", "loom.goal_strategy"),
         ("register_suggestion_prompt", "loom.suggestion_prompt"),
         ("register_compaction_prompt", "loom.compaction_prompt"),
-    ] {
-        let register = lua
-            .create_function(move |vm, f: Function| {
-                if !vm.named_registry_value::<mlua::Value>(registry)?.is_nil() {
-                    return Err(mlua::Error::runtime("duplicate hook"));
-                }
-                vm.set_named_registry_value(registry, f)
-            })
-            .map_err(err)?;
-        api.set(name, register).map_err(err)?;
-    }
+    ];
+    let (lua, api) = loom_core::plugin::builder(&hooks).map_err(err)?;
+    let tools = lua.create_table().map_err(err)?;
+    let sets = lua.create_table().map_err(err)?;
     let routes = lua.create_table().map_err(err)?;
     let sections = lua.create_table().map_err(err)?;
     for (name, dst) in [
@@ -148,11 +105,7 @@ pub(crate) fn package(code: &str) -> R<(Lua, Table, Table)> {
         api.set(name, f.clone()).map_err(err)?;
         lua.globals().set(name, f).map_err(err)?;
     }
-    lua.globals().set("loom", api.clone()).map_err(err)?;
-    let ret: mlua::Value = lua.load(code).eval().map_err(err)?;
-    if let mlua::Value::Function(init) = ret {
-        init.call::<()>(api).map_err(err)?;
-    }
+    loom_core::plugin::initialize(&lua, api, code).map_err(err)?;
     Ok((lua, tools, sets))
 }
 pub(super) fn extensions(code: &str) -> R<(Vec<Value>, Vec<Value>)> {

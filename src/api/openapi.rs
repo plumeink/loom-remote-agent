@@ -87,7 +87,7 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
     if who.admin {
         routes.extend_from_slice(ADMIN)
     }
-    if who.approve {
+    if who.approve || who.admin {
         routes.push(("tool-calls/{id}/approval", "post"))
     }
     if who.source {

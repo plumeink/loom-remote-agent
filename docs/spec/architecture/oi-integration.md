@@ -1,0 +1,255 @@
+# RA 通过 OIC SDK 双向接入 OIS
+
+**目标架构，待实现与联验。** RA 通过同一套 OIS 协议消费 Service，并按授权把自身能力作为 App 登记给 OIS。调用者只选择 Service 和成员。RA 自己决定由哪个 Agent、Session 和 Run 接手。
+
+现行 [OI HTTP 适配器](../../../src/catalog/oi_http.rs)通过 HTTP 发现和执行，当前[工作区管理页](../../../src/catalog/workspace_manager.rs)也直接发 HTTP 请求。下图描述迁移后的两条路径，图中连接表示模块间的数据流。
+
+```mermaid
+flowchart TB
+    subgraph RA["Remote Agent · ra-a"]
+        UI["WebUI / 管理 API"]
+        Run["Agent · Session · Run"]
+        T["工具目录与 ToolCall"]
+        I["Agent 入口与 Inbox"]
+        SDK["内嵌 OIC SDK"]
+        R["本进程 Loom Core"]
+        UI <-->|对话与输出| Run
+        Run <-->|工具请求与结果| T
+        T <--> B["RA 内置工具 · 目录、历史、Note、Goal"]
+        T <-->|消费 Service| SDK
+        UI <-->|工作区管理| SDK
+        SDK <-->|登记能力与接收调用| I
+        I -->|Delivery| Run
+        SDK <--> R
+    end
+    X[("office · Redis Streams")]
+    subgraph OIS["OIS · ois-office"]
+        C["内嵌 Loom Core"]
+        S["登记、Service 目录与调用管理"]
+        H["通道管理"]
+        S <--> C
+        C <--> H
+    end
+    subgraph Host["设备 Host"]
+        O["独立 OIC"]
+        F["文件 App"]
+        W["规则 App"]
+        O <--> M["内置 oic 管理 App"]
+        O <--> F
+        O <--> W
+    end
+    SDK <-->|HTTP 发现、配对与目录| S
+    R <-->|命令、回执与获准事实| X
+    X <--> C
+    H <-->|WS / WSS| O
+```
+
+## 谁负责什么
+
+| 组件 | 负责的决定和状态 |
+| --- | --- |
+| RA 宿主及插件 | 管理 Agent、Session、Delivery、Run、模型和上下文。确定每轮工具范围、授权、审批及等待条件。选定可以对外开放的入口和事实。 |
+| OIC SDK | 实现 [OIS 接入协议](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/ois-access.md)。处理身份、登记、订阅、调用与回执，复用 RA 进程内的 Core。RA 无需额外启动 OIC 进程来发布入口。 |
+| 独立 OIC | 复用相同协议，提供通用安装和实例托管能力。工作区由 Host 上的 Workspace OIApp 组织。独立 OIC 的内置 `oic` 管理 App 和本机 CLI 共用宿主管理逻辑。Agent 通过该 Host 获准发布的管理 Service 远程配置和安装。 |
+| OIS | 按通用规则核验登记、发布、消费、订阅及调用权限，传递发布者的契约元数据。维护固定来源、绑定修订、调用与反向路径。不解析 Agent 的私有会话。 |
+| Loom Core | 提供事务发件箱、订阅进度、路由、重投、回执关联及插件运行库。RA 定义上下文、Goal 等扩展点与授权，Core 管理插件版本、实例和受限 Lua 调用。 |
+
+<a id="deployment"></a>
+
+## 部署组合和首次初始化
+
+**组件由各自项目交付，组合由 RA 发行程序编排。** OI 保持[独立部署能力](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/architecture/system.md#deployment)。手动部署可运行平台安装脚本，自动部署使用 `docker compose up -d`。两者使用相同的组件版本、初始化输入与验收规则。Core 随进程加载，无单独服务。安装脚本不进入 RA Server 或应用 Bundle。
+
+| 选择 | 发行程序负责 | 操作者负责 |
+| --- | --- | --- |
+| 新建 RA + OI | 准备持久化、PostgreSQL、Redis、OIS、独立 OIC、RA 及 WebUI，按批准的组合准备执行器和本机工作区 | 认领管理身份、配置模型，按需要指定安装位置、允许的目录和授权范围 |
+| 复用现有 OIS | 只安装 RA 所需组件，按稳定 OIS 身份配对并检查已发布的执行器和项目。缺项可用获准的 OI 安装路径补齐 | 提供 OIS 地址，确认所需消费或发布权限。不会改写已有 OI 的管理员、策略和服务 |
+| 后续加入设备 | 设备只需独立 OIC，使用 WS/WSS。授权目录就绪后 RA 自动同步 | 安装 OIC、填 OIS 地址并确认设备管理范围。无需给每台设备部署 RA、Code Mode、Registry 或工作区 |
+
+### 初始化顺序
+
+1. **确定部署和资源归属。** 记录新建与复用的资源。RA、OIS 和 Redis 默认在互通网络中；可共用基础设施，各自保留状态、身份和命名空间。创建或连接后端、迁移并检查就绪。集群按逻辑部署协调一次初始化，不能由每个 Pod 重置配置。
+2. **建立连接。** OIS 可用后，独立 OIC 按批准范围登记 Host 与内置管理成员。允许远程管理时，RA 另按[接入策略或明确选择](../reference/oi-http-workspaces.md#package-manager)把对应成员提供给获准的管理 Agent 与会话。RA 后台通过 HTTP 发现并配对，核对 OIS 实例、原生通信域和受限身份，经 Core 核验请求和回执。目录可达和实际可调用分别检查。未给管理授权时不得自行扩大范围。
+3. **先准备执行器。** 完整组合用 OIC 本机安装逻辑读取随发行物提供的 `code-mode` 包，创建实例并检查 `execute` 的发布、委托能力及本部署的使用权。复用已有 OIS 时优先核对已选可信执行器。首次安装不依赖 `code_exec`、远程装包工具或 Registry。缺少执行器时说明阻塞项和本机修复路径，保留对话和可用的直接工具。
+4. **准备项目和 HOME。** 标准组合在指定的独立 OIC 上安装 Workspace Bundle，由 `workspace` 创建默认项目并申请管理与执行发布，容器内只使用获准挂载。执行器独立于四包 Bundle。RA 通过内嵌 SDK 按授权登记一份逻辑 [RA HOME 文件视图](../reference/home.md#ra-home)，无需开放 `call_agent`。复用已有 OIS 时按选择启用这些能力。
+5. **核对用户可见结果。** 读取实际授权目录，检查初始 Agent、模型、执行器、工作区和各自发布情况。安装记录、服务就绪和目标用户可调用分别报告。缺项可从已确认步骤接续。重跑、扩容或升级沿用原绑定，尊重手工停用、删除和撤权。移除组合时保留外部复用的 OI 与用户资料。[部署验收](../goals/project.md#deployment-tests)
+
+<a id="install-and-use"></a>
+
+## 从安装请求到当前对话第一次调用
+
+只有明确要求“安装并使用”或既有策略覆盖时，才把应用发布、消费授权、Agent 允许范围和发起 Session 选择纳入同一份变更计划。RA 在本地关联安装计划、发起身份、别名及会话，OIS 处理服务与授权，无需承载 RA 的 Session。图中省略传输、执行器及各次回执的中转。
+
+```mermaid
+sequenceDiagram
+    actor U as 用户
+    participant R as RA 与当前 Agent
+    participant S as OIS
+    participant C as canfuu-windows 内置 oic
+    participant B as Browser 实例
+    U->>R: 装 Browser 并打开 GitHub
+    R->>S: 经已选管理成员查重并预览
+    S->>C: plan_install
+    C-->>S: 固定来源、版本、实例和发布意图
+    S-->>R: 计划及发布与消费条件
+    opt 已有授权没有覆盖全部变更
+        R->>U: 合并列出缺项和会话影响
+        U-->>R: 在本人权限内确认
+    end
+    R->>S: 授权齐备后提交原计划
+    S->>C: install_app(plan_id)
+    C->>B: 校验并安装，按需启动
+    B-->>C: 实际登记 create_session 和 open_tab
+    C->>S: 代申请托管发布
+    S-->>R: 分项回执及获准目录变更
+    R->>R: 核对实际来源和批准范围，选入发起会话
+    R->>R: refresh_tools，下一次模型调用采用新修订
+    R->>S: 搜索后经 code_exec 调用 create_session
+    S->>C: 按浏览器成员绑定派发
+    C->>B: 创建临时浏览器会话
+    B-->>C: 浏览器会话 ID
+    C-->>S: 关联原调用
+    S-->>R: 返回浏览器会话 ID
+    R->>S: 用该 ID 调用 open_tab
+    S->>C: 派发至同一设备与实例
+    C->>B: 打开 https://github.com/
+    B-->>C: 标签、HTTP 状态、导航阶段及最终 URL
+    C-->>S: 关联原调用
+    S-->>R: 返回导航结果
+    R-->>U: 按实际结果回复
+```
+
+- **批准的是具体变更。** 同一人拥有全部缺项的决定权时只需确认一次，多方管理则分别满足各方授权。只有被批准的真实 Host、实例和成员匹配才能接入。发布修订尚未可见时按原计划核对，不能重装。范围变化、别名冲突、主动移除或撤权时停止受影响的步骤。
+- **刷新只切换目录。** 变更事件只触发同步。`refresh_tools()` 由 RA 处理，成功后在原 Run 的下一次 ModelCall 使用新目录；原生工具列表保持稳定。审批、重试和在途脚本仍绑定各自的原修订。[刷新契约](../reference/oi-http-workspaces.md#refresh-tools)
+- **从原记录接续。** Run 停止后，迟到的发布或安装结果只用于核对；不能据此自动选入或打开网页。重启后按持久化的计划、请求和目录修订去重。Browser 的 `session_id` 由目标实例返回，禁止把 RA 对话 ID 填进去。[Windows 验收](../goals/oi-http-workspaces.md#windows-bundle)
+
+<a id="storage"></a>
+
+## RA 如何接入 Core 存储
+
+[Core 存储契约](https://github.com/wyw-ai/loom-core/blob/main/docs/spec/storage.md)首版覆盖单机 SQLite 和多实例 PostgreSQL。独立使用 Core 时默认 SQLite。嵌入时宿主可以注入 SQL 连接池和事务适配器。RA 单机接入复用[当前 HOME 的数据库](../../../src/main.rs#L31) `LOOM_HOME/state/loom.db` 和[宿主事务](../../../src/store.rs#L419-L427)，无需再为 Core 配置一份数据库。
+
+- **表和迁移的归属。** RA 管理 Agent、Session、Run、ToolCall 和 Delivery 等业务表及其迁移。Core 管理自己的内部表、版本和迁移。RA 通过 Core 接口读写通用状态，旧 HOME 升级时沿用[原运行记录和进度](#共用-core-时的兼容边界)。
+- **共同提交。** RA 开启本地事务，将同一事务交给 Core。发送时，ToolCall 与待发命令一起保存。收件时，Core 的去重记录与 RA 的业务结果、待发回执一起保存。由 RA 统一提交或回滚，提交后才允许发布或确认传输。OIS 独立完成自己的本地事务。
+- **按逻辑部署共享。** 同一逻辑部署的实例使用同一权威数据库和稳定的 `namespace` 共享 Core 状态，每个实例保留独立身份。RA 与 OIS 即使共用物理数据库也使用不同的 `namespace`，仍通过 Redis Streams 通信。相同的库地址或 Redis 连接都不授予访问另一部署状态的权限。
+- **多实例前提。** RA 跨机接手还要求相关业务状态、租约、插件修订和文件均可由合格实例一致访问，见[共享状态与文件](runtime.md)。Core 提供 PostgreSQL 适配器并不代表 RA 已完成业务库迁移或具备跨机多副本运行能力。
+
+## 配对、登记与撤销
+
+1. RA 保留[输入 URL、配对与同步目录](../reference/oi-http-workspaces.md#connection)的流程。原生配对另确定通信域、双方逻辑端点、受限传输身份与允许的方向。SDK 经本进程 Core 直连所选 OIS 的 Redis Streams。各 OIS 分开保存身份、授权、进度和在途请求。模型、插件脚本与对端 App 均拿不到 Redis 凭据。
+2. **消费和发布分别授权。** 只接入工作区的 RA 不登记任何对外入口。获准开放时，RA 选定入口、允许的调用者和材料范围，通过 SDK 登记稳定通道下的 App、Action 和可选 Event 契约。OIS 核验后按发布配置将其纳入 Service。获准调用某个 Action 不附带订阅其运行事件、读取 Session 或枚举其他 Agent 的权限。无需模拟本地 worker、加载 App 清单或另建接入方类型。
+3. 同一部署的实例启动、扩缩或重连沿用原逻辑身份。登记变更带修订，停用、撤权或删除入口立即阻止相关新调用。OIS 同步可用性和发布状态，RA 在收件时也检查。单个副本离开不应撤销其余健康副本的登记。已受理的请求仍按原绑定核对，旧请求不得交给同名新入口。
+4. [固定来源与路由](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/ois-access.md#routing)按同一套规则处理。Service 的 Action 绑定 `(channel, app, action)`，传输不改变其身份。Windows 的独占连接需要当前持有者。多个 RA 实例如共享同一份权威状态、具备相同处理资格且无需独占资源，可以竞争消费同一订阅。Run 依原租约和版本推进，Session 不固定在收件进程。
+
+**工作区发现。** 工作区契约由 Workspace OIApp 和 RA 工作区插件解释。前者决定项目与服务成员的对应关系，后者按[授权目录和实际来源](../reference/oi-http-workspaces.md#catalog)将服务展示为管理入口或项目候选。SDK 和 OIS 只需处理通用绑定。RA 的单机和多 Pod 部署都从目录发现已有发布，安装和初始化由目标 Host 单独完成。
+
+<a id="outbound"></a>
+
+## 发出调用并继续原 Run
+
+以 `office` 域中的 `project-docs.read_file` 为例。已发现的来源为 `(windows, files-a, read_file)`，资源键为 `channel:windows`。下图省略已完成的 HTTP 发现与配对。
+
+```mermaid
+sequenceDiagram
+    participant R as RA 运行时
+    participant A as OIC SDK 与 RA Core
+    participant X as OIS Redis
+    participant O as OIS 与 Core
+    participant H as Windows OIC 与 App
+    R->>A: 本地事务登记 ToolCall 与待发命令
+    A->>X: req-41，目标 ois-office，附固定绑定
+    X->>O: 定向交给当前持有者
+    O->>O: 复核来源、授权、修订、期限与代次
+    O->>H: WS 调用 call-97 读取 README.md
+    H-->>O: 原连接返回执行结果
+    O->>O: 保存结果与待发回执
+    O-->>X: req-41 的定向回执
+    X-->>A: 交回 ra-a
+    A-->>R: 核实后提交 ToolCall、历史和本地事件
+    R->>R: runtime 检查本轮等待条件
+```
+
+- **发起。** 保持[工作区和 Service 的多选及名称映射](../reference/oi-http-workspaces.md#selection)。RA 复核本轮工具快照、当前授权和审批，在本地事务中保存 ToolCall 的外发状态、稳定请求键和待发命令。SDK 从获准绑定带入预期来源、资源键与绑定修订。等外部结果时，Run 可释放执行名额，SDK 继续处理其他消息。工作区管理页复用同一调用路径，关联操作者的管理请求，无需创建 Run。
+- **归位。** 模型调用标识、RA ToolCall、Core `request_id`、OIS `call_id` 分别关联。按域、可信对端、请求和回执序号核实，拒绝错误来源，忽略重复或倒退的进度，隔离冲突终态。读取文件需要实际结果，受理或传输确认均不能代替文件内容。
+- **续跑。** RA 在收件事务内写原调用、历史及本地运行事件，提交后才确认传输。沿用[等待与回执检查](../../../src/store/work.rs)，`runtime` 消费 `tool.result_received` 及 Run 进入等待时都检查同一批调用。整组条件满足才恢复原 Run 一次。已取消的 Run 可核对迟到结果，不因该结果恢复执行。
+- **故障。** 可证未派发时按原键和期限接续。若可能已执行，向原 OIS 核对。无法确认则保留 `unknown`，不换协议、换实例或新建请求重做。旧 OIS 可在发起前选定兼容 HTTP 路径。原生路径与 HTTP 不能对同一操作各发一次。
+
+<a id="code-mode"></a>
+
+## Code Mode 如何组合本轮工具
+
+[现行实现](../../../src/engine/tools.rs)在 RA 进程内解释模型提交的 Lua。目标由官方 [`code-mode` OIApp](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 提供受限运行环境和程序管理。Core 的 Lua 插件运行库继续服务于宿主扩展点。模型代码无法取得插件上下文、宿主凭据或任意网络、文件访问权。
+
+### 临时执行
+
+1. **固定工具视图。** RA 按[本轮目录](../reference/oi-http-workspaces.md#tool-exposure)解析授权的执行器和候选工具。`search_tools`、`direct` 与 Lua 中的工具名称依据同一份映射。授权快照是上限，当前权限仍须满足。每次 ModelCall 和父委托固定各自的目录修订。获准的新成员可经[主动刷新](../reference/oi-http-workspaces.md#refresh-tools)在下次模型请求使用，未刷新则在下一 Run 装配。不能因为选择了两个 OIS，就自动允许它们共享数据。
+2. **登记外层调用。** 保留模型的 `code_exec({code})`，允许另传结构化 `input`，省略时使用空对象。RA 持久登记外层 ToolCall，经原生调用路径请求已选 `code-mode` 实例的 `execute(code, input)`。委托随受信调用上下文传递，限定父请求、执行实例、可用工具及绑定、期限和调用预算。模型不能在 `input` 中扩大范围。RA 保留执行标识与父调用的对应关系。
+3. **逐项委托。** `tools.call` 和 `tools.parallel` 的每个子请求分别核验。以父调用和稳定子请求标识判重，同键异参拒绝。每项保留独立 ToolCall、实际绑定、审批依据、执行 ID 与回执。等待审批和工具结果期间，程序可以挂起，SDK 继续收包。
+4. **恢复外层。** 子结果先交给等待它的程序。RA 按授权记录可见结果或受限引用。程序汇总后，只有外层工具结果进入对应模型请求的历史。子调用回执和审批结果都不会自行开启新一轮推理。
+
+### 子请求由谁派发
+
+| 条件 | 路径 |
+| --- | --- |
+| 执行器和目标同属一个 OIS，OIS 能等价执行本轮约束、审批及审计 | OIS 校验委托和当前授权，以固定来源走普通 Service 调用。先持久登记子请求，再派发。将可核验的子调用记录及回执按父请求返回，RA 据此关联子 ToolCall，不二次派发。 |
+| 跨 OIS，或需要 RA 判定工作区、确认审批等 | 执行器经自身 OIS 和 OIC SDK 回调原 RA 的受限委托入口。RA 核验父调用仍有效，按父委托固定的目录修订解析名称，复核参数、权限和结果共享范围，登记子 ToolCall。通过目标 OIS 对应的绑定[发起调用](#outbound)，再按原委托返回获准结果。 |
+| 缺少有效委托、无法保证所需约束或不允许执行器接收所需数据 | 拒绝相应操作，告知原因。不得向执行器交出另一个 OIS 的凭据、改用执行器自身的广泛权限或退回 RA 本机执行。 |
+
+例如执行器在 A 域，脚本要读 B 域的 `README.md`。A 只持有本次委托。只有获准将文件内容交给 A，RA 才向 B 发起读取。回传时再次核验可见范围。回调仅处理可验证的在途父请求，不经 `call_agent`，无需开放 Agent 入口，不能凭一个工具名称或 Session ID 发起任意调用。
+
+Run 取消、委托到期或撤权后停止受理相应新子调用。向 OI 请求取消在途工作，按原标识核对实际结果。若某项写入可能成功，保留 `unknown`，禁止重跑包含它的脚本。迟到回执可以补齐记录，不能恢复已取消的 Run。
+
+### 保存并复用程序
+
+模型在取得对应管理 Action 后，可以保存源码、输入输出契约及说明，测试指定修订，再将修订发布为该 App 实例的 Action。是否进入 Service、谁能使用，另由 OIS 授权。RA 复用普通 Service 的搜索、选择和工具命名规则。发布本身不切换运行目录；主动刷新也不改变旧委托。已受理调用按原修订核对，旧绑定失效时不得改派新版本。
+
+以 [`read_pair` 示例](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 为例，第二个 Session 选择并获授 `utilities` 的该成员，保留默认 Service 别名。新 Run 通过 `search_tools` 找到 `utilities_read_pair`，再在 `code_exec` 中调用 `return tools.call("utilities_read_pair", {left = "a.md", right = "b.md"})`。模型只传文件路径。两个读取步骤由已发布程序执行，模型无需取得原脚本或底层文件工具的直接权限。
+
+已发布程序使用独立的受限身份和明确绑定的依赖，不依赖创建者的临时委托、会话别名映射或凭据。其他 Session 可以只获授调用权，源码管理权和依赖的直接调用权需单独授权。RA 记录本次 Action 的调用及程序修订，内部执行明细按可见范围查询。[联验场景](../goals/project.md#code-mode-acceptance)
+
+<a id="inbound"></a>
+
+## 接收一次外部交办
+
+示例中 OIS 将 `one.call_agent` 固定到 `(ra-main, remote-agent, call_agent)`。`ra-main` 是 OIS 的逻辑通道，绑定已配对的 Core 端点 `ra-a`。RA 在该入口绑定 One Agent。调用方提供的业务参数可以只有以下两项，字段为示意。
+
+```json
+{
+  "content": "微信群里出现了启动报错",
+  "occasion_key": ["wechat", "a1", "group", "g1"]
+}
+```
+
+```mermaid
+sequenceDiagram
+    participant W as 规则 App 与独立 OIC
+    participant O as OIS 与 Core
+    participant A as RA Core 与 OIC SDK
+    participant I as RA 入口与 Inbox
+    participant S as Session 与 Run
+    W->>O: WS 请求调用 one.call_agent
+    O->>O: 核验主体与固定来源，关联上下游请求
+    O->>A: Redis 命令交付到 ra-a
+    A->>I: 交给获准的入口
+    I->>I: 复核、去重，提交 Delivery 和待发回执
+    par 完成入口调用
+        I-->>A: 已可靠收件
+        A-->>O: Redis 定向回执
+        O-->>W: WS 返回原请求
+    and 推进内部工作
+        I->>S: 按收件策略接续或新建工作
+    end
+```
+
+1. 微信事实可以同时触发 Today Use 已有的 Action 和独立规则 App。规则命中后经 OIC 调用[已发布的入口](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/ois-access.md#ra-entry)。OIS 保留实际调用主体、原请求、稳定决定标识及获准来源引用。普通事实、目录变化和工具回执均不自行触发新交办。
+2. RA 按可信来源及入口绑定核实租户、目标、材料可见范围与回复依据。调用正文不能指定私有 Session 或覆盖身份。`occasion_key` 只帮助辨认场合。需要追溯来源时，幂等登记获准的来源材料及其引用，无需把全部群消息复制进 RA。
+3. Core 按请求去重。对于同一规则决定的重复提交，RA 再按可信来源、稳定 `decision_id` 和目标范围去重，同键异参拒绝。原子保存收件记录、Delivery、后续可恢复待办和待发回执。**本例的成功条件是已可靠收件**，无需等待模型或 Run 结束。交付最终答复的对象与权限由 RA 另行核验。
+4. 启用 Matter 策略时，已有可信回复关联优先，否则按接收 Agent 与场合复用或创建空闲 Matter，省略场合用该 Agent 的默认范围。同场合并发首次收件只建一份空闲 Matter。忙碌时沿用 Session 收件策略。现行 [Delivery](../../../src/store/delivery.rs) 对无 Session 的 `start_run` 直接新建，按场合选择仍待接入。
+
+## 共用 Core 时的兼容边界
+
+- **本地与跨部署分离。** RA 内部仍可用 SQLite 或私有 Redis 按事件 ID 分发。跨部署按[统一事件协议](https://github.com/wyw-ai/loom-core/blob/main/docs/spec/protocol.md)发送获准正文或可读取的引用，不能直接写入旧 `runtime` 流。WebUI 的单 Run SSE 继续展示输出。对外事实订阅只发布获准投影，私有回执只回原请求。
+- **保留原运行记录。** 升级旧 HOME 时保留事件 ID、`runtime` 与插件订阅身份、已消费及未确认项、待发记录。Dispatch 的历史位置和发件箱发布顺序分别接续。现有 Lua 插件沿用原包、注册名、设置和调用约定。
+- **区分接入能力。** 支持普通 Action 的 OIS 未必支持受限委托。发现执行器时单独核实相关能力。多执行器的选取配置、委托字段和结果共享策略的配置方式留给实现设计。
+
+具体 SDK 签名、插件拆包和对外 Action 清单由实现设计确定。示例没有承诺发布所有 Agent、提供任意 Session 访问或等待最终答复的同步接口。[跨仓验收](../goals/project.md#oi-interop)

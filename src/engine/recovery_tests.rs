@@ -129,6 +129,27 @@ async fn recover_initial_tool_registration(first_child_registered: bool) {
     server.abort();
     assert_eq!(finished["status"], "completed", "{finished}");
     let calls = objects(&app.db.list("u", "tool_call", Some(&run_id)).unwrap());
+    if !first_child_registered && !cfg!(all(debug_assertions, feature = "legacy-fixtures")) {
+        // The old VM was never started. Upgrading an unbound HOME must not
+        // silently execute arbitrary model code inside RA.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["status"], "failed");
+        assert!(
+            calls[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("No authorized OI")
+        );
+        assert!(
+            app.notes
+                .search(&session_id, None, None, 10)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert_eq!(replies.lock().await.len(), 1);
+        return;
+    }
     assert_eq!(calls.len(), 2, "{calls:?}");
     let child = calls.iter().find(|c| c["tool_id"] == "write_note").unwrap();
     assert_eq!(child["parent_id"], parent_id);
@@ -160,7 +181,7 @@ async fn recover_initial_tool_registration(first_child_registered: bool) {
 }
 
 #[tokio::test]
-async fn restart_after_outer_registration_runs_the_first_child_once() {
+async fn restart_after_outer_registration_respects_executor_availability() {
     recover_initial_tool_registration(false).await;
 }
 

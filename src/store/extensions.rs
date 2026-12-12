@@ -62,36 +62,42 @@ impl Store {
     /// Reserve a remote operation before performing any network I/O.
     pub fn begin_external(&self, work: &Work, cid: &str, recovery: Value) -> Result<Value> {
         expect_object(&recovery)?;
-        self.tx(|c| {
-            let run = run_for_lease(c, work)?;
-            let owner = field(&run, "owner")?;
-            let mut call = load(c, owner, "tool_call", cid)?;
-            if call["run_id"] != run["id"] {
-                return Err(StoreError::NotFound);
-            }
-            if let Some(original) = call.get("external_dispatch") {
-                if original != &recovery {
-                    return Err(StoreError::Conflict(
-                        "remote operation already reserved with different parameters".into(),
-                    ));
-                }
-                call["_first_dispatch"] = json!(false);
-                return Ok(call);
-            }
-            if !matches!(
-                call["status"].as_str(),
-                Some("pending" | "approved" | "requested")
-            ) {
+        self.tx(|c| Self::begin_external_in(c, work, cid, recovery))
+    }
+    pub(super) fn begin_external_in(
+        c: &Connection,
+        work: &Work,
+        cid: &str,
+        recovery: Value,
+    ) -> Result<Value> {
+        let run = run_for_lease(c, work)?;
+        let owner = field(&run, "owner")?;
+        let mut call = load(c, owner, "tool_call", cid)?;
+        if call["run_id"] != run["id"] {
+            return Err(StoreError::NotFound);
+        }
+        if let Some(original) = call.get("external_dispatch") {
+            if original != &recovery {
                 return Err(StoreError::Conflict(
-                    "call not eligible for dispatch".into(),
+                    "remote operation already reserved with different parameters".into(),
                 ));
             }
-            call["external_dispatch"] = recovery;
-            call["status"] = json!("dispatched");
-            save(c, "tool_call", &call)?;
-            call["_first_dispatch"] = json!(true);
-            Ok(call)
-        })
+            call["_first_dispatch"] = json!(false);
+            return Ok(call);
+        }
+        if !matches!(
+            call["status"].as_str(),
+            Some("pending" | "approved" | "requested")
+        ) {
+            return Err(StoreError::Conflict(
+                "call not eligible for dispatch".into(),
+            ));
+        }
+        call["external_dispatch"] = recovery;
+        call["status"] = json!("dispatched");
+        save(c, "tool_call", &call)?;
+        call["_first_dispatch"] = json!(true);
+        Ok(call)
     }
     /// The HTTP adapter supplies the authenticated approver and checks its delegated scope.
     pub fn decide_approval(

@@ -460,6 +460,12 @@ impl Catalog {
         if array(&m["agent_templates"]).count() != templates.len() {
             return Err("invalid: template files missing".into());
         }
+        // In a shared HOME record_package already committed the manifest,
+        // templates and Lua together. A pod-local copy could be stale or fail
+        // after that commit and incorrectly report the install as rejected.
+        if crate::database::shared() {
+            return self.record_package(key, ver, m, code, templates);
+        }
         let package = self.record_package(key, ver, m.clone(), code.clone(), templates.clone())?;
         let dir = self.resource(PathBuf::from("packages").join(key).join(ver))?;
         fs::create_dir_all(&dir).map_err(err)?;
@@ -485,7 +491,7 @@ impl Catalog {
         merge(&mut val, patch);
         val["id"] = json!(key);
         self.package_for(&val)?;
-        let p = self.resource(PathBuf::from("plugins").join(key).join("instance.yaml"))?;
+        let p = self.declaration_path(PathBuf::from("plugins").join(key).join("instance.yaml"))?;
         let v = self.save(
             "plugin",
             key,
@@ -525,7 +531,7 @@ impl Catalog {
             o.remove("revision");
         }
         oi_workspace::validate_settings(&pkg, &s)?;
-        let p = self.resource(PathBuf::from("plugins").join(key).join("settings.yaml"))?;
+        let p = self.declaration_path(PathBuf::from("plugins").join(key).join("settings.yaml"))?;
         let v = self.save(
             "settings",
             key,
@@ -690,7 +696,9 @@ impl Catalog {
             ("GET", ["settings", p, "versions", r]) => self.version("settings", id(p)?, r),
             ("PATCH", ["settings", p]) => self.settings_write(p, &body),
             ("POST", ["catalog", "apply"]) => {
-                self.reload()?;
+                if !crate::database::shared() {
+                    self.reload()?;
+                }
                 self.diagnostics()
             }
             ("GET", ["catalog", "diagnostics"]) => self.diagnostics(),
@@ -736,7 +744,7 @@ impl Catalog {
         {
             return Err("invalid: MCP URL".into());
         }
-        let p = self.resource(
+        let p = self.declaration_path(
             PathBuf::from("plugins")
                 .join(i)
                 .join("connections")

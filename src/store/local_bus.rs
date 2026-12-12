@@ -1,11 +1,11 @@
 use super::{Result, Store};
-use rusqlite::{Connection, Params, params};
+use loom_core::db::{Connection, Params, params};
 use uuid::Uuid;
 
 fn entries(c: &Connection, sql: &str, args: impl Params) -> Result<Vec<(i64, String)>> {
     Ok(c.prepare_cached(sql)?
         .query_map(args, |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+        .collect::<loom_core::db::Result<_>>()?)
 }
 
 impl Store {
@@ -20,7 +20,7 @@ impl Store {
         // Idle groups only take a read lock. Repeat the selection inside the
         // write transaction since another process may claim the work first.
         let available = self.read(|c| {
-            let mut check = c.prepare_cached(
+            let check = c.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM outbox WHERE seq >
                     COALESCE((SELECT last_claimed FROM local_bus_groups WHERE consumer=?1),0))
                      OR EXISTS(SELECT 1 FROM local_bus_pending WHERE consumer=?1 AND expires_ms<=?2)",
@@ -56,7 +56,7 @@ impl Store {
 
             let lease = Uuid::new_v4().simple().to_string();
             let expiry = now.saturating_add(lease_ms);
-            let mut pending = c.prepare_cached(
+            let pending = c.prepare_cached(
                 "INSERT INTO local_bus_pending(consumer,seq,lease,expires_ms) VALUES(?1,?2,?3,?4)
                  ON CONFLICT(consumer,seq) DO UPDATE SET lease=excluded.lease,expires_ms=excluded.expires_ms",
             )?;

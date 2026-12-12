@@ -1,15 +1,26 @@
 # OI 接入与工作区管理
 
-管理员在 RA 连接一次 OIS，就能在「工作区管理」看到该连接获准管理的 Host，包括还没有工作区的 Host。选择环境和 App 创建项目后，项目就能出现在有权限的 Agent 和 Session 的选择器里。一个会话可以同时使用同一台机器上的多个项目，也可以跨机器、跨 OIS 配合普通 Service 工作。
+## 从设备接入到直接使用
 
-## 已确认的分工
+**已确认目标，待实现与联验。** OI 独立交付。RA 提供手动安装脚本和 Docker Compose，可组合部署 OI 或接入已有 OIS。默认组合由发行程序准备首个可用的 Code Mode 执行器和本机 Workspace Bundle，RA Server 无须托管这些进程。
 
-- Host 上的官方 `workspace` OIApp 管理项目定义、启停和所选 App。OIC 管理安装包和实例，同一份包可给不同项目启动独立实例。OIS 根据实际登记发布每台 Host 的管理 Service 和每个工作区的聚合执行 Service。项目改名、增减 App、重启和重复连接沿用原身份。
-- RA 的 `internal-tools` 同步一次获授权的 HTTP 目录。官方工作区插件复用它发现管理和执行入口、汇总状态、提交管理操作、装配所选项目。普通 Service 继续按一个 Service 一个 Toolset 提供。管理权限单独授予，管理入口、工作区与普通工具不重复出现。
-- Agent 分别限定工作区和普通 Service 的可用范围与默认多选。Session 创建时分别继承或显式选择，允许空选，后续可独立调整。自动发现增加候选项。修改选择从下一 Run 生效，撤权立即约束新派发。
+- 另一台设备只需安装 OIC，指定 OIS 并确认管理范围。独立 OIC 内置 `oic` 管理 App，OIS 按批准范围自动发布该 Host 的管理 Service。没有 Registry、Shell 或工作区时，获准的 Agent 也能通过它从可信地址安装第一个应用。Registry 按需配在目标机。
+- 用户明确要求安装并使用时，展示一次完整计划。已有授权覆盖时自动执行，否则由有权者确认相应差额。OIC 可按应用声明代申请发布，OIS 核对真实登记、发布权和消费权。RA 按批准范围把实际成员纳入指定 Agent 的可用范围，只自动选入发起 Session，不改默认值、其他会话或其他 Agent。仅安装或发现不能代替使用授权。
+- Agent 调用内置 `refresh_tools()` 后，在同一 Run 的下一次模型调用中检索获准的新工具。原调用、审批和委托仍按原目录核对。用 [Windows 安装 Browser 并打开 GitHub](../../../spec/goals/oi-http-workspaces.md#windows-bundle)验证接入、发布、授权、刷新到使用的完整过程。
+
+## 工作区与普通 Service
+
+管理员在 RA 连接一次 OIS，就能在「工作区管理」看到该连接获准管理的 Host，包括已发布管理入口但还没有项目的 Host。选择环境和 App 创建项目后，项目就能出现在有权限的 Agent 和 Session 的选择器里。一个会话可以同时使用同一台机器上的多个项目，也可以跨机器、跨 OIS 配合普通 Service 工作。
+
+## 已确认的目标分工
+
+- Host 上的官方 `workspace` OIApp 管理项目、请求 OIC 启停各项目实例，并申请每台 Host 一份管理 Service、每个工作区一份聚合执行 Service。OIS 按通用规则核验登记和发布权限。工作区含义由该 App 与 RA 工作区插件约定。项目改名、增减 App、重启和重复连接沿用原身份。
+- RA 的 `internal-tools` 同步获授权的 HTTP 目录。管理和执行调用都经内嵌 OIC SDK 与 Core 发往选定的 OIS，分别保留管理请求和 ToolCall。官方工作区插件复用它发现管理和执行入口、汇总状态、提交管理操作、装配所选项目。普通 Service 继续按一个 Service 一个 Toolset 提供。管理权限单独授予，管理入口、工作区与普通工具不重复出现。
+- 本机和远端使用同一工作区 Bundle。RA 发现符合授权和接入设置的新项目后，将其列为候选。Host 管理、工作区管理与使用项目分别授权。
+- Agent 分别限定工作区和普通 Service 的可用范围与默认多选。Session 创建时分别继承或显式选择，允许空选，后续可独立调整。自动发现增加候选项。更改可在当前 Run 主动刷新，未刷新时由下个 Run 装配。撤权立即约束新派发。
 - 每次调用使用已选工作区或 Service 的稳定别名。同名 Action 在不同实例、目录或权限下保留各自入口。文件、终端和 Skill 在 OI 侧绑定实际项目。RA 记录模型可见名、来源、ToolCall 和 OI 调用号，不接管本地进程或文件操作。
 
-[本轮目标与跨仓验收](../../../spec/goals/oi-http-workspaces.md) · [管理、装配与迁移规范](../../../spec/reference/oi-http-workspaces.md)
+[内嵌 SDK 与独立 OIC 的分工](../../../spec/architecture/oi-integration.md) · [本轮目标与跨仓验收](../../../spec/goals/oi-http-workspaces.md) · [管理、装配与迁移规范](../../../spec/reference/oi-http-workspaces.md)
 
 ## 已有接入
 

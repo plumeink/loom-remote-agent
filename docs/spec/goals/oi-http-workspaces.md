@@ -1,23 +1,43 @@
 # 多 OIS 接入、工作区管理与会话多选
 
-**本轮目标已确认，逐工作区发布、管理界面和多选仍待实现与联验。** 当前版本已支持 HTTP 接入、按 Host 准备固定工作区、Session 单选和按需发现工具。[现有部署与迁移](../reference/oi-http-workspaces.md#legacy-selection) · [项目职责边界](project.md) · [接入与装配规范](../reference/oi-http-workspaces.md)
+本页描述接入和工作区行为。现有 [管理调用](../../../src/catalog/workspace_manager.rs) 与 [Run 多选](../../../src/catalog/run_selection.rs)是接入迁移时的核对依据。[部署与初始化](../architecture/oi-integration.md#deployment)、OIC 内置管理入口、工作区契约迁出 OI 平台和同一 Run 刷新工具均为待实现与联验的目标。[现有部署与迁移](../reference/oi-http-workspaces.md#legacy-selection) · [项目职责边界](project.md) · [接入与装配规范](../reference/oi-http-workspaces.md)
 
 ## 管理员只需接入一次
 
 | 时机 | 预期结果 |
 | --- | --- |
-| 首次打开 RA | 可扫描本机 OIS 并一键连接，也可直接提交 URL。受保护能力在 OIS 授权。可连接多个 OIS，默认连接只影响预选。原生 HTTP 链路可在关闭 MCP 发布的条件下工作。 |
-| 标准安装 | 随装独立 OIC、官方工作区管理 App 和 Filesystem、Shell、Skills。首次配对并获准后自动准备本机默认工作区。重启、增加 worker 和重复同步均不增建，尊重用户后续的停用或删除。 |
-| 新 Host 接入 | 独立的「工作区管理」按 OIS 和 Host 汇总获授权的工作区。空 Host 可以创建第一个项目。已有项目自动出现，无需手填 Service、目录映射或另建连接。 |
+| 部署 | OI 可独立部署。RA 发行包支持脚本手动部署和 Docker Compose 自动部署，既能组合启动所需服务，也能复用已有 OIS。重复初始化不覆盖已配对的连接、已有项目和授权。 |
+| 首次打开 RA | 单机可扫描本机 OIS 并一键连接，也可直接提交 URL。组合部署使用初始化时配置的地址。受保护能力在 OIS 授权。可连接多个 OIS，默认连接只影响预选。关闭 MCP 发布不影响发现和调用。原生配对后，RA 通过内嵌 OIC SDK 与 Core 调用管理和执行 Service，旧版 OIS 保留 HTTP 兼容。 |
+| Host 配对 | 独立 OIC 自带 `oic` 管理 App。配对时一次确认管理范围，按实际授权自动发布该 Host 的管理 Service。未获授权的 Agent 不能调用。无需另装管理应用或配置 Registry。 |
+| 本机工作区 | 单机标准安装随附独立 OIC，通过工作区 Bundle 交给 Workspace OIApp 初始化本机默认项目。Host 获准发布、RA 获准消费后自动发现。重启、增加 worker 和重复同步均不增建，尊重用户后续的停用或删除。 |
+| 新 Host 接入 | 独立的「工作区管理」按 OIS 和 Host 汇总获授权的工作区。有工作区管理入口的空 Host 可以创建第一个项目。自动接入开启时，范围内的已有项目自动出现，无需手填 Service、目录映射或另建连接。 |
 | 管理项目 | 选择 Host、执行环境和 App，可查看详情、修改、启停、重试或删除。能看出哪些 App 已就绪、哪些失败、哪些 Session 正在使用。删除保留项目文件。只授予执行权限的用户或 Agent 无法管理。 |
 | 增减 App | 包可复用，同机多个项目分别运行自己的实例。每个工作区只对应一份聚合执行 Service，增减 App 保持原工作区身份。允许只提供文件读取等部分能力。 |
-| 发现与去重 | 管理入口、工作区执行入口和普通 Service 来自同一份授权目录。自动同步不会让新发现的普通 Service 直接进入对话。反复扫描、跨地址重连、多个 RA 同时接入都不复制资源。 |
+| 发现与去重 | Host 管理、工作区管理、工作区执行入口和普通 Service 来自同一份授权目录。自动同步不会让新发现的普通 Service 直接进入对话。反复扫描、跨地址重连、多个 RA 同时接入都不复制资源。 |
 
 ## Agent 和 Session 都能多选
 
-Agent 分别配置工作区和普通 Service 的可用范围与默认集合。工作区可选全部获授权项、指定项或禁用，普通 Service 显式开放。新 Session 可沿用默认、增减或清空任一集合。一个 Session 可以不选工作区，也可以同时使用多个工作区和多个普通 Service，无须选主工作区。旧 Session 保留自己的选择。
+Agent 分别配置工作区和普通 Service 的可用范围与默认集合。工作区可选全部获授权项、指定项或禁用，普通 Service 显式开放。新 Session 可沿用默认、增减或清空任一集合。一个 Session 可以不选工作区，也可以同时使用多个工作区和多个普通 Service，无须选主工作区。已有 Session 保留自己的选择。用户要求 Agent 安装并使用新 App 时，可按预授权或一次合并确认只把获准成员加入发起 Session。Agent 的默认选择及其他 Session 保持不变。
 
-每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。[选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
+每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_tools()`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
+
+<a id="windows-bundle"></a>
+
+## 跨仓验收 · 在 canfuu-windows 安装 Browser 并打开 GitHub
+
+1. **首次接入。** 分别以脚本接已有 OIS 和 Compose 组合启动验证。让 RA 接入 OIS，准备已获准的 Code Mode 执行器。Windows 安装独立 OIC，配对时确认该 Host 的管理范围。OIS 自动发布内置 `oic` 的获准成员。分别验证两种授权方式。第一种由管理员事先在 RA 指定受信设备范围和管理主体，第二种由有权者在接入时一并确认管理 Agent 与目标会话。另一个未授权的 Agent 看不到装包入口。全程不配置 Registry。
+2. **只用设备管理入口。** 在发起会话中核对获准的管理成员已自动选入，无需手动创建或再勾选 Service。若会话在设备接入前已开始运行，先由 Agent 调用 `refresh_tools()` 更新目录。仅允许设备上线的对照组应在这里停下。Windows 无需预装 Shell、Filesystem 或工作区。
+3. **按地址安装。** 在该 Session 要求 Agent 从给定的可信 HTTPS 发布地址装 Browser 并打开 `https://github.com/`。验收包包含 Windows 版 Chromium 和下述发布声明。安装计划按目标机已批准的配置为 `app_config.browser.state_dir` 准备服务账户可读写的专用绝对目录。通过 [Host 管理 Service](../reference/oi-http-workspaces.md#package-manager) 核对 Windows 主机和已有实例，用 `plan_install` 预览安装、实例、发布与使用范围，再用 `install_app` 执行获准的计划。分别验证预授权完整时无需再问，以及需补授权时有权者一次确认本次变更。
+4. **核准最小范围。** 验收包的 `service.actions` 仅列出 `create_session` 与 `open_tab`。OIC 代为申请，OIS 核实实际登记、发布及消费范围。RA 将这两个成员加入该 Agent 的允许范围，仅在发起 Session 自动选中，确认其他 Session、其他 Agent 和默认选择均未改变。用 `browser` 作为本例的 Service 别名。
+5. **原 Run 验证。** 调用 `refresh_tools()`。从下一次 ModelCall 起，`search_tools` 可找到 `browser_create_session` 和 `browser_open_tab`。经 `code_exec` 先创建临时浏览器会话，再将 Browser 返回的 `session_id` 和 `https://github.com/` 交给 `open_tab`。核对实际 Windows 实例、新标签标识、HTTP 状态、导航阶段及最终 URL，错误页不算成功。这里使用 Browser 的会话标识，与 RA Session 无关，验收无需桌面弹窗。全程不新建 Run，不改原生工具列表，不重复安装。
+
+另测只安装不请求使用、发布未完成、实际成员超出计划、无消费权和用户中途取消。不能擅自选入或调用。对已获准但暂未登记的成员，待原实例就绪后再刷新。重试不得启动第二个实例或重复打开标签。保留脱敏的计划、批准、调用、刷新前后修订及实际页面回执。
+
+<a id="windows-workspace"></a>
+
+### 同一设备可选安装工作区
+
+独立验证工作区。Windows 上运行目标命令 `oic install ./workspace-bundle/bundle.yaml --set root=F:/Loom --set name=canfuu-windows`。核对仅有一个 `workspace-manager`，Filesystem、Shell、Skills 分别就绪。除 Host 管理 Service 外，另有工作区管理和项目执行两份发布。RA 自动同步、自动接入已开启，消费授权与 Agent 范围包含新项目。新建 Session 可直接选 `canfuu-windows`，用相对路径读写落在 `F:/Loom`。核对使用项目本身不会获得管理权。
 
 <a id="mac-ws-01"></a>
 
@@ -37,6 +57,8 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 | 管理与恢复 | 空 Host 创建只读项目，后加 Shell 和 Skills。重复提交或重启不会产生重复实例。部分失败可定位、重试。停用最后一个项目后仍能管理。停用插件或撤权后，专用 Service 不从普通工具入口重新出现。 |
 | 默认与空选 | 同一 Agent 的新 Session 分别省略两项、只清空工作区、只清空 Service、全部清空。四种结果独立正确。修改默认不追改已有 Session。自动接入的新项目仅在授权范围内成为候选。 |
 | 跨来源 | 同一 OIS 的两个地址只产生一份目录项。另一 OIS 的同名项目或同名 Service 保留独立身份。别名冲突可明确解决，原工具名不随选择顺序变化。不同权限不合并。 |
-| 在途操作 | 运行中增删选择，旧 Run 和迟到回执仍指向原来源，下一 Run 使用新集合。撤权后禁止新派发。Host 离线、项目删除或同名重建均不得自动改投，历史和其余可用项目仍可使用。 |
+| 首次接入与隔离 | 重复初始化、重连和切换 RA Pod 不复制项目。关闭自动接入后新项目等待显式选择，授权不含新项目时不可选。仅选中工作区不能调用 Host 管理工具。 |
+| 安装与恢复 | 确认后替换地址所指的包，摘要改变时旧批准失效。安装或发布回执中断时按原请求核对，已完成步骤不重做。未发布、未授权、未选用或执行器不可用时分别报告原因，刷新不补权。未核实导航结果时不得报告已打开。 |
+| 刷新与在途操作 | 后台同步不改 Run。显式刷新与旧工具同批发起，再换 Pod 重试。原调用、审批、在途脚本及迟到回执保持原绑定，下一次模型调用才使用新目录。刷新失败保留原修订，撤权后立即禁止新派发。同名新实例不能顶替旧目标。 |
 
-Mac 联验要求原生安装与真实读写，单独记录实测结论。以下回归用例覆盖现有路径，不能替代新增验收。[RA API](../../../tests/acceptance_internal_tools.py) · [托管工作区](../../../tests/acceptance_managed_workspaces.py) · [双仓联验](../../../tests/oi_managed_e2e.py) · [本机安装](../../../deploy/local-workspace/README.md)
+Windows 与 Mac 联验分别记录实测结论，包括实际打开网页和原生双项目读写。以下回归用例覆盖现有路径，不能替代新增验收。[RA API](../../../tests/acceptance_internal_tools.py) · [托管工作区](../../../tests/acceptance_managed_workspaces.py) · [双仓联验](../../../tests/oi_managed_e2e.py) · [本机安装](../../../deploy/local-workspace/README.md)

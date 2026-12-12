@@ -1,9 +1,11 @@
 //! Versioned HOME resources, agent templates and dispatch-time tool authorization.
 mod bundled;
+mod home;
+mod install;
 pub(crate) mod lua;
 mod mcp;
 mod oi;
-mod oi_http;
+pub(crate) mod oi_http;
 mod oi_workspace;
 mod resources;
 mod run_selection;
@@ -42,6 +44,7 @@ pub use oi_workspace::validate_workspace_selector;
 pub struct Catalog {
     home: Arc<PathBuf>,
     http: reqwest::Client,
+    pub(crate) oi_http: reqwest::Client,
 }
 
 fn string<'a>(v: &'a Value, k: &str) -> R<&'a str> {
@@ -159,13 +162,50 @@ impl Catalog {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(err)?;
+        // A deployment CA belongs only to the OIS client. Never extend trust
+        // for model providers, MCP servers or unrelated user-configured HTTP.
+        let oi_http = if let Some(path) = std::env::var_os("LOOM_OI_CA_FILE") {
+            let bytes = fs::read(path).map_err(err)?;
+            let cert = reqwest::Certificate::from_pem(&bytes).map_err(err)?;
+            reqwest::Client::builder()
+                .add_root_certificate(cert)
+                .timeout(std::time::Duration::from_secs(90))
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(err)?
+        } else {
+            http.clone()
+        };
         let catalog = Self {
             home: Arc::new(home),
             http,
+            oi_http,
         };
         catalog.initialize()?;
-        catalog.seed_official()?;
-        catalog.reload()?;
+        if crate::database::shared() {
+            // A separate transaction holds only this bootstrap row while the
+            // catalog performs its own versioned commits. Crash releases the lock.
+            let db = catalog.db()?;
+            let tx = db.unchecked_transaction().map_err(err)?;
+            tx.execute_batch("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(hashtextextended(current_schema()::text,1))").map_err(err)?;
+            let ready: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deployment_init WHERE step='catalog' AND done=1)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if !ready {
+                catalog.seed_official()?;
+                catalog.reload()?;
+                tx.execute("INSERT INTO deployment_init(step,done) VALUES('catalog',1) ON CONFLICT DO NOTHING",[]).map_err(err)?;
+            }
+            tx.commit().map_err(err)?;
+        } else {
+            catalog.seed_official()?;
+            catalog.reload()?;
+        }
         Ok(catalog)
     }
     pub fn templates_for(&self, owner: &str, admin: bool) -> R<Value> {
@@ -300,11 +340,20 @@ impl Catalog {
         self.validate_agent(&a, Some(&previous))?;
         self.save_agent(key, a, Some(&rev))
     }
+    // Only for revisioned writes via save_locked. The logical path keeps
+    // case-alias checks active on PostgreSQL without consulting a pod's files.
+    fn declaration_path(&self, relative: PathBuf) -> R<PathBuf> {
+        if crate::database::shared() {
+            Ok(relative)
+        } else {
+            safe(&self.home, &relative)
+        }
+    }
+    fn agent_path(&self, key: &str) -> R<PathBuf> {
+        self.declaration_path(PathBuf::from("agents").join(id(key)?).join("agent.yaml"))
+    }
     fn save_agent(&self, key: &str, a: Value, expect: Option<&str>) -> R<Value> {
-        let p = safe(
-            &self.home,
-            &PathBuf::from("agents").join(id(key)?).join("agent.yaml"),
-        )?;
+        let p = self.agent_path(key)?;
         self.save("agent", key, a, expect, Some(&p))
     }
     fn validate_agent(&self, a: &Value, previous: Option<&Value>) -> R<()> {
@@ -383,6 +432,14 @@ impl Catalog {
                 && src["binding"]["host"]
                     .as_str()
                     .is_none_or(|host| !includes(hosts, host))
+            {
+                continue;
+            }
+            if src["source"] == "oi"
+                && let Some(expected) = grants["installed_sources"].get(name)
+                && (src["binding"]["source"] != expected["source"]
+                    || src["binding"]["host"] != expected["host"]
+                    || src["settings_revision"] != expected["settings_revision"])
             {
                 continue;
             }
@@ -523,8 +580,54 @@ impl Catalog {
         } else {
             self.tools_with_pinned_oi(owner, admin, agent_id, &[])?
         };
-        let curr = array(&now)
-            .find(|t| t["id"] == name)
+        self.checked_member(old, &now)
+    }
+
+    /// Rebuild a selection once per authorization scope, never once per action.
+    /// Scope and revision checks are identical to direct dispatch. This cache
+    /// lives only while constructing one delegation and never crosses a call.
+    pub(crate) fn delegation_directory(
+        &self,
+        owner: &str,
+        agent: &str,
+        snapshot: &Value,
+    ) -> R<Vec<Value>> {
+        let agent = self.get_agent(owner, false, agent)?;
+        let mut scopes = BTreeMap::new();
+        let mut live = Vec::new();
+        for old in array(snapshot) {
+            let scope = if old["source"] == "oi" {
+                json!([
+                    old["binding"]["workspace"],
+                    old["toolset"],
+                    old["binding"]["managed"].is_null()
+                ])
+                .to_string()
+            } else {
+                String::new()
+            };
+            let dir = scopes.entry(scope).or_insert_with(|| {
+                if old["source"] == "oi" {
+                    self.recheck_oi(&agent, old)
+                } else {
+                    self.merge_pinned_oi(&agent, &[])
+                }
+            });
+            if let Ok(now) = dir
+                && let Ok(mut t) = self.checked_member(old, now)
+            {
+                // The model refers to this Run's alias, even if the live
+                // presentation has changed since selection.
+                t["model_name"] = old["model_name"].clone();
+                live.push(t);
+            }
+        }
+        Ok(live)
+    }
+
+    fn checked_member(&self, old: &Value, now: &Value) -> R<Value> {
+        let curr = array(now)
+            .find(|t| t["id"] == old["id"])
             .ok_or("forbidden: tool binding revoked")?;
         if (curr["revision"] != old["revision"] && !self.oi_presentation_upgrade(old, curr)?)
             || curr["settings_revision"] != old["settings_revision"]

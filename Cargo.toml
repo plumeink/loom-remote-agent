@@ -4,7 +4,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# Only the old, isolated fixture suite uses these pre-OIS adapters.
+legacy-fixtures = []
+
 [dependencies]
+loom-oic-sdk = {path="vendor/loom-oic-sdk"}
+loom-core = { path = "../loom-core" }
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
@@ -26,5 +32,4 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
-[dev-dependencies]
 tempfile = "3"

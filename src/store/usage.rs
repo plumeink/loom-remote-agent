@@ -181,7 +181,7 @@ fn report(c: &Connection, owner: &str, id: &str, session_scope: bool) -> Result<
     };
     let as_of = chrono::Utc::now().timestamp_micros();
     // Never copy stored message lists or tool payloads into a statistics response.
-    let mut calls = c.prepare_cached(
+    let calls = c.prepare_cached(
         "SELECT seq,json_object('id',id,'run_id',parent,'model',doc->>'model','reason',doc->>'reason',
           'status',doc->>'status','usage',doc->'usage','timing',doc->'timing','ctx_snapshot',doc->'ctx_snapshot',
           'compressed_ranges',doc->'compressed_ranges','compaction_revision',doc->>'compaction_revision',
@@ -352,7 +352,7 @@ impl Store {
             let data = report(&tx, owner, id, true)?;
             let mut totals = data.totals;
             let mut suggestions = Totals::default();
-            let mut query = tx.prepare_cached(
+            let query = tx.prepare_cached(
                 "SELECT doc FROM objects WHERE kind='suggestion_usage' AND owner=?1 AND parent=?2",
             )?;
             let mut samples = query.query(params![owner, id])?;

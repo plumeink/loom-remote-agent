@@ -1,11 +1,12 @@
 use super::*;
+mod delegation;
+pub(crate) mod install;
+mod refresh;
 use crate::catalog::ToolScope;
 use crate::context::NoteReadOptions;
-use mlua::{HookTriggers, Lua, LuaSerdeExt, Table, VmState};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+#[cfg(all(debug_assertions, feature = "legacy-fixtures"))]
+#[path = "../../tests/fixtures/old_executor.rs"]
+mod old_executor;
 
 pub fn wire_name(id: &str) -> String {
     // Preserve ordinary function names. Escape dots and underscores separately to avoid collisions.
@@ -142,9 +143,33 @@ pub async fn top(
     key: &str,
 ) -> Result<(String, Value)> {
     let (id, kind) = match name {
-        "search_tools" if discovery::available(dir) => ("search_tools", "discovery"),
+        "search_tools"
+            if discovery::available(dir) || w.run["refresh_base_call_id"].is_string() =>
+        {
+            ("search_tools", "discovery")
+        }
+        "refresh_tools"
+            if discovery::available(dir) || w.run["refresh_base_call_id"].is_string() =>
+        {
+            ("refresh_tools", "refresh")
+        }
         "code_exec" => ("code_exec", "code"),
-        _ => (native_tool_id(dir, name).unwrap_or(""), "direct"),
+        _ => {
+            let native = native_tool_id(dir, name).or_else(|| {
+                if matches!(
+                    app.db
+                        .executor(w.run["owner"].as_str()?, w.run["agent_id"].as_str()?),
+                    Ok(Some(_))
+                ) {
+                    return None;
+                }
+                dir.iter().find_map(|t| {
+                    let id = t["id"].as_str()?;
+                    (t["source"] == "builtin" && model_name(t, id) == name).then_some(id)
+                })
+            });
+            (native.unwrap_or(""), "direct")
+        }
     };
     let entry = app.db.record_call(
         w,
@@ -156,14 +181,12 @@ pub async fn top(
         result_of(&entry)
     } else if entry["_created"] != true {
         resume(app, w, &entry).await?
+    } else if kind == "refresh" {
+        refresh::execute(app, w, &entry).await?
     } else if kind == "discovery" {
         search(app, w, dir, &entry)?
     } else if id == "code_exec" {
-        let v = match args["code"].as_str() {
-            Some(code) => code_exec(app, w, dir, &cid, code).await,
-            None => Err(anyhow!("code_exec requires Lua code")),
-        };
-        settle(app, w, &entry, v)?
+        delegation::execute(app, w, &entry).await?
     } else if id.is_empty() {
         settle(app, w, &entry, Err(anyhow!("unavailable native tool")))?
     } else {
@@ -172,16 +195,23 @@ pub async fn top(
     Ok((cid, output))
 }
 fn search(app: &App, w: &Work, directory: &[Value], call: &Value) -> Result<Value> {
+    let current = app
+        .db
+        .get(s(&w.run, "owner")?, "session", s(&w.run, "session_id")?)?;
     let value = app
         .catalog
         .run_tools(s(&w.run, "owner")?, false, s(&w.run, "agent_id")?, &w.run)
         .map_err(anyhow::Error::msg)
-        .and_then(|(live, _)| {
-            discovery::search(
-                directory,
-                live.as_array().context("invalid tool directory")?,
-                &call["arguments"],
-            )
+        .and_then(|(mut live, _)| {
+            let tools = live.as_array_mut().context("invalid tool directory")?;
+            if let Some(selected) = current["services"].as_array() {
+                tools.retain(|t| {
+                    t["source"] != "oi"
+                        || t["binding"]["workspace"].is_object()
+                        || selected.contains(&t["toolset"])
+                });
+            }
+            discovery::search(directory, tools, &call["arguments"])
         });
     settle(app, w, call, value)
 }
@@ -189,21 +219,17 @@ pub async fn resume(app: &App, w: &Work, call: &Value) -> Result<Value> {
     if done(call) {
         return Ok(result_of(call));
     }
+    if call["entry"] == "refresh" && call["tool_id"] == "refresh_tools" {
+        return refresh::execute(app, w, call).await;
+    }
     if call["entry"] == "discovery" && call["tool_id"] == "search_tools" {
         return search(app, w, &objects(&call["directory"]), call);
     }
     if call["tool_id"] != "code_exec" {
         return recover_member(app, w, call).await;
     }
-    // The outer program was admitted but had not parked or returned a result.
-    // Its child ordinals address durable calls, including any dispatch already started.
-    if call["status"] == "pending" {
-        let directory = objects(&call["directory"]);
-        let value = match call["arguments"]["code"].as_str() {
-            Some(code) => code_exec(app, w, &directory, s(call, "id")?, code).await,
-            None => Err(anyhow!("code_exec requires Lua code")),
-        };
-        return settle(app, w, call, value);
+    if call["external_dispatch"]["transport"] == "core" {
+        return delegation::execute(app, w, call).await;
     }
     let all = app
         .db
@@ -212,7 +238,12 @@ pub async fn resume(app: &App, w: &Work, call: &Value) -> Result<Value> {
         .into_iter()
         .filter(|c| c["parent_id"] == call["id"])
         .collect::<Vec<_>>();
+    // A legacy parent may already own persisted child calls. Reconcile those
+    // records instead of running the old Lua program again on a new host.
     if children.is_empty() {
+        if call["status"] == "pending" {
+            return delegation::execute(app, w, call).await;
+        }
         return Ok(pending(s(call, "id")?));
     }
     for child in &mut children {
@@ -244,6 +275,9 @@ async fn recover_member(app: &App, w: &Work, call: &Value) -> Result<Value> {
         || (call["status"] == "pending" && call["external_dispatch"].is_null())
     {
         return invoke(app, w, &dir, call).await;
+    }
+    if call["external_dispatch"]["transport"] == "core" {
+        return Ok(pending(cid));
     }
     if call["external_dispatch"].is_object() && call["status"] != "accepted" {
         if !app.db.renew(w, app.cfg.lease_seconds)? {
@@ -322,6 +356,7 @@ fn settle(app: &App, w: &Work, call: &Value, result: Result<Value>) -> Result<Va
                 receipt["oi_call_id"] = v["_meta"]["call_id"].clone();
                 receipt["binding"] = def["binding"].clone();
                 receipt["binding_revision"] = def["revision"].clone();
+                install::receipt(def, &mut v, &mut receipt);
                 if v["isError"] == true {
                     if def["binding"]["transport"] == "http"
                         && v.pointer("/structuredContent/error/code")
@@ -369,7 +404,9 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             if !validator.is_valid(args){bail!("arguments do not match tool schema")}
         }
         if !app.db.renew(w,app.cfg.lease_seconds)?{bail!("run is no longer active")}
-        if (tool["requires_approval"]==true||tool["approval"]=="required") && call["status"]!="approved"{
+        if install::prepare(app,w,&tool,call)?{return Ok(pending(s(call,"id")?))}
+        let host_review=tool["source"]=="oi" && app.catalog.native_config(&tool).map_err(anyhow::Error::msg)?.is_some_and(|ep|ep.requires_approval(&tool));
+        if (host_review||tool["requires_approval"]==true||tool["approval"]=="required") && call["status"]!="approved"{
             app.db.update_call(w,"tool_call",s(call,"id")?,json!({"status":"awaiting_approval"}))?;
             return Ok(pending(s(call,"id")?))
         }
@@ -409,6 +446,11 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                     tracking["binding_revision"] = tool["revision"].clone();
                     tracking["service"] = tool["binding"]["service"].clone();
                 }
+                if tool["source"]=="oi" && let Some(config)=app.catalog.native_config(&tool).map_err(anyhow::Error::msg)?{
+                    let body=crate::catalog::Catalog::invocation(&tool,args,&tracking);
+                    app.db.submit_native(w,cid,&config,tracking,body)?;
+                    return Ok(pending(cid))
+                }
                 if tracked{app.db.begin_external(w,cid,tracking.clone())?;}
                 let scope=ToolScope{owner,agent,directory:&snapshot};
                 let output=app.catalog.execute_tracked(scope,id,args.clone(),&ctx,&tracking).await;
@@ -428,7 +470,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                     Err(e)=>return Err(anyhow!(e))
                 };
                 if tool["source"] == "oi" {
-                    return Ok(out);
+                    return Ok(install::reconcile(app,w,&tool,call,out).await);
                 }
                 let receipt=out.get("structuredContent").unwrap_or(&out);
                 if matches!(receipt["status"].as_str(),Some("accepted"|"pending"|"waiting")) || (tracked && !receipt["job_id"].is_null() && receipt["status"]!="completed"){
@@ -451,131 +493,6 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
         return outcome;
     }
     settle(app, w, call, outcome)
-}
-
-#[derive(Clone)]
-struct Program {
-    app: App,
-    work: Work,
-    dir: Vec<Value>,
-    parent: String,
-    ordinal: Arc<AtomicUsize>,
-}
-impl Program {
-    async fn call(&self, name: String, args: Value) -> Result<Value> {
-        let n = self.ordinal.fetch_add(1, Ordering::Relaxed);
-        if n >= 64 {
-            bail!("program tool-call limit exceeded")
-        }
-        let id = program_tool_id(&self.dir, &name);
-        let entry=self.app.db.record_call(&self.work,"tool_call",json!({"call_key":format!("{}:{n}",self.parent),"parent_id":self.parent,"tool_id":id.unwrap_or(&name),"arguments":args,"entry":"program","directory":self.dir}))?;
-        if done(&entry) {
-            return Ok(result_of(&entry));
-        }
-        if id.is_none() {
-            return settle(
-                &self.app,
-                &self.work,
-                &entry,
-                Err(anyhow!("not available through Code Mode")),
-            );
-        }
-        if entry["_created"] != true {
-            return recover_member(&self.app, &self.work, &entry).await;
-        }
-        invoke(&self.app, &self.work, &self.dir, &entry).await
-    }
-}
-async fn code_exec(app: &App, w: &Work, dir: &[Value], parent: &str, code: &str) -> Result<Value> {
-    if code.len() > 65536 {
-        bail!("program too large")
-    }
-    let lua = Lua::new();
-    lua.set_memory_limit(8 * 1024 * 1024)?;
-    let ticks = AtomicUsize::new(0);
-    lua.set_global_hook(
-        HookTriggers::new().every_nth_instruction(1000),
-        move |_, _| {
-            if ticks.fetch_add(1, Ordering::Relaxed) > 1000 {
-                return Err(mlua::Error::runtime("Lua instruction budget exhausted"));
-            }
-            Ok(VmState::Continue)
-        },
-    )?;
-    let env = lua.create_table()?;
-    let globals = lua.globals();
-    for name in [
-        "ipairs", "pairs", "next", "select", "tonumber", "tostring", "type", "assert", "error",
-        "math", "table", "string", "utf8",
-    ] {
-        env.set(name, globals.get::<mlua::Value>(name)?)?;
-    }
-    let program = Program {
-        app: app.clone(),
-        work: w.clone(),
-        dir: dir.to_vec(),
-        parent: parent.into(),
-        ordinal: Default::default(),
-    };
-    let api = lua.create_table()?;
-    let one = program.clone();
-    api.set(
-        "call",
-        lua.create_async_function(move |lua, (id, params): (String, Option<Table>)| {
-            let pr = one.clone();
-            async move {
-                let args = params
-                    .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
-                    .transpose()?
-                    .unwrap_or(json!({}));
-                let out = pr.call(id, args).await.map_err(mlua::Error::external)?;
-                lua.to_value(&out)
-            }
-        })?,
-    )?;
-    api.set(
-        "parallel",
-        lua.create_async_function(move |lua, list: Table| {
-            let pr = program.clone();
-            async move {
-                let mut jobs = Vec::new();
-                for it in list.sequence_values::<Table>() {
-                    let item = it?;
-                    let id = item.get::<String>("id")?;
-                    let args = item
-                        .get::<Option<Table>>("args")?
-                        .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
-                        .transpose()?
-                        .unwrap_or(json!({}));
-                    jobs.push(pr.call(id, args));
-                }
-                let out = futures_util::future::try_join_all(jobs)
-                    .await
-                    .map_err(mlua::Error::external)?;
-                lua.to_value(&out)
-            }
-        })?,
-    )?;
-    env.set("tools", api)?;
-    env.set("wait_for", lua.create_function(|_, v: mlua::Value| Ok(v))?)?;
-    let value: mlua::Value = lua
-        .load(code)
-        .set_mode(mlua::ChunkMode::Text)
-        .set_environment(env)
-        .eval_async()
-        .await?;
-    let all = app
-        .db
-        .list(s(&w.run, "owner")?, "tool_call", Some(s(&w.run, "id")?))?;
-    let waits = objects(&all)
-        .into_iter()
-        .filter(|c| c["parent_id"] == parent && !done(c))
-        .map(|c| c["id"].clone())
-        .collect::<Vec<_>>();
-    if !waits.is_empty() {
-        return Ok(json!({"waiting_for":waits}));
-    }
-    Ok(lua.from_value(value)?)
 }
 
 #[cfg(test)]

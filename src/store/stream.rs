@@ -65,7 +65,7 @@ impl Store {
         self.read(|c| {
             // Read state and deltas in one SQLite snapshot so a concurrent Run completion
             // can never close the stream ahead of its final committed delta.
-            let mut stmt = c.prepare_cached(
+            let stmt = c.prepare_cached(
                 "SELECT CASE WHEN q.ready=1 THEN 'active' ELSE json_extract(r.doc,'$.status') END,
                         s.seq,s.event,s.model_call_id,s.attempt_id,s.text
                  FROM objects r JOIN workq q ON q.run_id=r.id

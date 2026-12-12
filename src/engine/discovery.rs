@@ -31,6 +31,14 @@ pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
     ))
 }
 
+pub(super) fn refresh_schema() -> Value {
+    function(
+        "refresh_tools",
+        "Refresh authorized, selected OI tools after installation or a scope change. Doesn't grant or select anything. Wait for this result, then use search_tools and code_exec in your next turn.",
+        json!({"type":"object","properties":{},"additionalProperties":false}),
+    )
+}
+
 pub(super) fn schema() -> Value {
     function(
         "search_tools",
@@ -160,12 +168,20 @@ mod tests {
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["mac_read_file", "search_tools", "code_exec"]);
+        assert_eq!(
+            names,
+            [
+                "mac_read_file",
+                "search_tools",
+                "refresh_tools",
+                "code_exec"
+            ]
+        );
         let ordinary_only = schemas(
             &[tool("office.docs.lookup", "documents_lookup", false)],
             false,
         );
-        assert_eq!(ordinary_only.len(), 2);
+        assert_eq!(ordinary_only.len(), 3);
         assert!(
             !json!(ordinary_only)
                 .to_string()

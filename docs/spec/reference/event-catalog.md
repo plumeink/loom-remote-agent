@@ -4,6 +4,8 @@
 
 ## 一条 Event 的三种表示
 
+本节描述 RA 部署内的 Event。跨部署采用 [OIC SDK 与 Core 双向接入](../architecture/oi-integration.md)的目标契约，携带获准的正文或可读引用。外部命令和私有回执须经 RA 验证与关联，再由宿主记录本地事实。
+
 | 位置 | 结构和约束 |
 | --- | --- |
 | 生产者请求 | `POST /api/events` 接收一个 JSON 对象。外部来源可写 `source?:string`、`type?:string`、`source_event_id?:string` 及来源约定的字段。仅有 `{"content":"你好"}` 也合法。要让按类型订阅的模块收到，生产者必须填写双方约定的非空类型。 |
@@ -72,7 +74,7 @@
 | Run worker、Reply worker、Goal、压缩 | worker 从 workq/replyq 领取；Goal 和压缩从推理循环中的同步扩展点进入 | 观察到 `run.started` 不应请求再建 Run，看到 `run.reply_ready` 不应自行再发答复。本基线中 Goal 续跑、CompactionCall、Session 创建、目录更新均可查相应资源或调用记录，无专用 `goal.*`、`context.compaction_ready`、`session.created`、`plugin.enabled` 总线发布契约。 |
 | 对话前端 | 现有 `GET /api/runs/{run_id}/stream` 读取该 Run 的 stream 行 | SSE 帧 `attempt_started/text_delta/attempt_discarded/attempt_finished` 带 `run_id,model_call_id,attempt_id: string`、`provisional:true`，text_delta 另带 `text:string`；帧 ID 为行序号字符串。`run_end` 用 `id:end`，data 只有 `run_id:string,status:completed\|failed\|cancelled`。这是单 Run 的输出流。 |
 
-外部来源自定义类型的业务监听者由相应产品注册。例如 One 通过本期授权 SSE 订阅它需要的观察，使用原 Event 创建定向 Delivery；Chat 使用自己的事件存储和连接管理，通过 Chat 的公开协议交接。两个宿主各自管理自己的 Stream 和消费进度。[总线](../../../src/bus.rs) · [Lua 声明与消费](../../../src/bus/lua_subscriptions.rs) · [Dispatch 扫描](../../../src/store/dispatch.rs) · [Run SSE](../../../src/api/stream.rs)
+外部来源自定义类型的业务监听者由相应产品注册。设备事件由 OIS 管理，规则 App 命中后可调用 [RA 的获准入口](../architecture/oi-integration.md#inbound)。RA 自身的事实可按授权对外发布。Chat 使用自己的事件存储和连接管理，通过 Chat 的公开协议交接。[总线](../../../src/bus.rs) · [Lua 声明与消费](../../../src/bus/lua_subscriptions.rs) · [Dispatch 扫描](../../../src/store/dispatch.rs) · [Run SSE](../../../src/api/stream.rs)
 
 ## 本期拟新增的定时投递事实
 
@@ -102,7 +104,7 @@
 
 ## 本期拟新增的授权订阅 SSE
 
-官方事件订阅插件消费本宿主已提交的具名 Event。先按订阅 owner、实例、Agent/全局作用域、当前场合与字段授权裁剪，再用绑定的规则修订筛选。订阅启停、更新和删除是配置操作；向外输出的是每条持久命中。One 的观察协调器和控制台可各自通过 `GET /api/event-subscriptions/{subscription_id}/stream` 读取自己的授权视图。机器校验以 data 对象为输入。[订阅命中 JSON Schema](subscription-match.v1.schema.json)
+此 SSE 入口仅供外部客户端读取授权视图，与 RA 单 Run 输出流、OIS 原生调用及其定向回执各自独立。官方事件订阅插件消费本宿主已提交的具名 Event。先按订阅 owner、实例、Agent/全局作用域、当前场合与字段授权裁剪，再用绑定的规则修订筛选。订阅启停、更新和删除是配置操作；向外输出的是每条持久命中。外部观察客户端和控制台可各自通过 `GET /api/event-subscriptions/{subscription_id}/stream` 读取自己的授权视图。机器校验以 data 对象为输入。[订阅命中 JSON Schema](subscription-match.v1.schema.json)
 
 | 帧字段 | 类型及定义 |
 | --- | --- |
@@ -119,4 +121,4 @@ data: {"schema_version":1,"subscription_id":"sub_ops","subscription_revision":"r
 
 ```
 
-宿主把匹配结果及过滤进度持久化后才 ACK 内部投递。One 用 `(subscription_id,match_id)` 去重，并与业务处理结果一起提交已处理 cursor。重连以 `Last-Event-ID` 读取该 cursor 之后的数据。多条规则可各自命中同一 Event。建立流前核对身份及授权（HTTP 401/403）；跨订阅的 cursor 返回 400、`code:"invalid_cursor"`。已过保留期返回 410，JSON 体为 `{code:"cursor_expired",subscription_id:string,earliest_available_cursor?:string}`；可选 cursor 标明仍留存的边界。客户端记录缺口并按获准历史补查，不把该边界记作已处理。补发前同样复查当前权限，撤权后停止输出对应受限数据。未配置任何订阅时 Remote Agent 仍可运行。游标重放、读到 SSE、成功发起 Delivery、Run 完成是四种不同的确认。[One 的事件中心设计](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/event-center.md)
+宿主把匹配结果及过滤进度持久化后才 ACK 内部投递。客户端用 `(subscription_id,match_id)` 去重，并与业务处理结果一起提交已处理 cursor。重连以 `Last-Event-ID` 读取该 cursor 之后的数据。多条规则可各自命中同一 Event。建立流前核对身份及授权（HTTP 401/403）；跨订阅的 cursor 返回 400、`code:"invalid_cursor"`。已过保留期返回 410，JSON 体为 `{code:"cursor_expired",subscription_id:string,earliest_available_cursor?:string}`；可选 cursor 标明仍留存的边界。客户端记录缺口并按获准历史补查，不把该边界记作已处理。补发前同样复查当前权限，撤权后停止输出对应受限数据。未配置任何订阅时 Remote Agent 仍可运行。游标重放、读到 SSE、成功发起 Delivery、Run 完成是四种不同的确认。[One 的事件中心设计](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/event-center.md)

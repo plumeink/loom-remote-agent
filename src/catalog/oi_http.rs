@@ -15,18 +15,21 @@ impl Catalog {
     ) -> R<(RequestBuilder, bool)> {
         let base = origin(string(settings, "base_url")?).map_err(err)?;
         let instance = string(settings, "ois_instance_id")?;
-        let token = paired_token(&self.home, &base.origin().ascii_serialization(), instance)
-            .map_err(err)?
-            .or_else(|| local_workspace_token(&base, instance));
+        let token =
+            crate::store::native::static_token(instance, &base.origin().ascii_serialization())?.or(
+                paired_token(&self.home, &base.origin().ascii_serialization(), instance)
+                    .map_err(err)?
+                    .or_else(|| local_workspace_token(&base, instance)),
+            );
         let mut request = self
-            .http
+            .oi_http
             .request(method, base.join(path).map_err(err)?)
             .header("Loom-Expected-Instance", instance);
         if let Some(token) = token {
             if !secure_token_transport(&base) {
                 return Err("forbidden: paired OIS requires HTTPS or loopback".into());
             }
-            verify_identity(&self.http, &base, instance)
+            verify_identity(&self.oi_http, &base, instance)
                 .await
                 .map_err(err)?;
             request = request.bearer_auth(token);
@@ -35,7 +38,10 @@ impl Catalog {
         Ok((request, false))
     }
 
-    pub(super) async fn oi_http_services(&self, settings: &Value) -> R<(Vec<Value>, Vec<Value>)> {
+    pub(super) async fn oi_http_services(
+        &self,
+        settings: &Value,
+    ) -> R<(Vec<Value>, Vec<Value>, Option<Value>)> {
         let (req, authenticated) = self
             .oi_request(settings, Method::GET, "/api/v1/consumer/services")
             .await?;
@@ -43,6 +49,7 @@ impl Catalog {
         let mut services = Vec::new();
         let mut issues = Vec::new();
         let mut revision = None;
+        let mut native = None;
         let mut cursor: Option<String> = None;
         let mut seen = BTreeSet::new();
         // Resolve one immutable authorized view, including every page, before
@@ -67,6 +74,19 @@ impl Catalog {
             {
                 return Err("conflict: OIS catalog identity changed".into());
             }
+            if data["core_available"] == true && authenticated && cursor.is_none() {
+                let (request, _) = self
+                    .oi_request(settings, Method::GET, "/api/v1/consumer/core")
+                    .await?;
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|_| "core bootstrap unavailable")?;
+                if !response.status().is_success() {
+                    return Err("core bootstrap denied".into());
+                }
+                native = Some(response_json(response).await?);
+            }
             if let Some(ref rev) = revision {
                 if data["revision"] != *rev {
                     return Err("conflict: OIS catalog changed during pagination".into());
@@ -90,7 +110,12 @@ impl Catalog {
             }
             services.extend(items);
             if data["next_cursor"].is_null() {
-                return Ok((services, issues));
+                // Validate the bootstrap now, but only activate it together
+                // with the catalog revision after the stale-refresh check.
+                let binding = native
+                    .map(|b| crate::store::native::prepare_binding(b, &services))
+                    .transpose()?;
+                return Ok((services, issues, binding));
             }
             let next = string(&data, "next_cursor")?;
             let rev = string(&data, "revision")?;
@@ -116,19 +141,26 @@ impl Catalog {
     ) -> R<Value> {
         let settings = self.oi_settings(tool)?;
         let binding = &tool["binding"];
-        let mut body = json!({"service":binding["service"],"action":binding["member"],
-            "expected_source":binding["source"],"arguments":args});
-        if let Some(managed) = binding.get("managed").or_else(|| binding.get("execution")) {
-            body["workspace"] =
-                json!({"workspace_ref":managed["workspace_ref"],"revision":managed["revision"]});
-        }
-        if binding["manager"] == true {
-            body["idempotency_key"] = tracking["idempotency_key"].clone();
+        let body = Self::invocation(tool, args, tracking);
+        if let Some(config) = self.native_config(tool)? {
+            reauthorize()?;
+            return self
+                .request_native(
+                    &config,
+                    &body,
+                    string(tracking, "idempotency_key")?,
+                    binding.get("routing_key"),
+                )
+                .await;
         }
         let (request, authenticated) = self
             .oi_request(&settings, Method::POST, "/api/v1/exec")
             .await?;
-        if !authenticated && (body.get("workspace").is_some() || binding["manager"] == true) {
+        if !authenticated
+            && (body.get("workspace").is_some()
+                || binding["manager"] == true
+                || binding["host_manager"] == true)
+        {
             return Err("forbidden: workspace calls require a paired OIS".into());
         }
         let request = request
@@ -160,7 +192,7 @@ async fn response_json(mut response: Response) -> R<Value> {
 
 // Use the same OI result shape for model history, Code Mode, and image attachments.
 // Only an explicit format marker promotes business JSON into native content blocks.
-fn receipt(status: StatusCode, mut data: Value) -> R<Value> {
+pub(crate) fn receipt(status: StatusCode, mut data: Value) -> R<Value> {
     let call_id = data
         .get("call_id")
         .and_then(Value::as_str)
@@ -202,4 +234,62 @@ fn receipt(status: StatusCode, mut data: Value) -> R<Value> {
         out["_meta"] = json!({"call_id":id});
     }
     Ok(out)
+}
+
+impl Catalog {
+    pub(crate) fn native_config(&self, tool: &Value) -> R<Option<crate::store::native::Endpoint>> {
+        Ok(self.native_target(tool)?.map(|(_, endpoint)| endpoint))
+    }
+    pub(crate) fn native_target(
+        &self,
+        tool: &Value,
+    ) -> R<Option<(String, crate::store::native::Endpoint)>> {
+        if tool["binding"]["transport"] != "http" {
+            return Ok(None);
+        }
+        let settings = self.oi_settings(tool)?;
+        let instance = string(&settings, "ois_instance_id")?;
+        Ok(crate::store::native::find(&self.db()?, instance)?.map(|ep| (instance.to_string(), ep)))
+    }
+    async fn request_native(
+        &self,
+        config: &crate::store::native::Endpoint,
+        body: &Value,
+        key: &str,
+        route: Option<&Value>,
+    ) -> R<Value> {
+        use crate::store::native::{lookup, standalone};
+        let request = standalone(self.db()?, config, body, key, route).map_err(err)?;
+        for _ in 0..900 {
+            if let Some(reply) = lookup(&self.db()?, config, &request).map_err(err)?
+                && reply.final_status()
+            {
+                return receipt(
+                    if reply["status"] == "succeeded" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    reply["payload"].clone(),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Err("external outcome unknown: OIS core".into())
+    }
+    pub(crate) fn invocation(tool: &Value, args: &Value, tracking: &Value) -> Value {
+        let binding = &tool["binding"];
+        let mut body = json!({"service":binding["service"],"action":binding["member"],
+            "expected_source":binding["source"],"arguments":args});
+        if binding["expected_revision"].is_string() {
+            body["expected_revision"] = binding["expected_revision"].clone();
+        } else if let Some(managed) = binding.get("managed").or_else(|| binding.get("execution")) {
+            body["workspace"] =
+                json!({"workspace_ref":managed["workspace_ref"],"revision":managed["revision"]});
+        }
+        if binding["manager"] == true {
+            body["idempotency_key"] = tracking["idempotency_key"].clone();
+        }
+        body
+    }
 }

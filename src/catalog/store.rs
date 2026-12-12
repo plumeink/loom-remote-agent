@@ -1,5 +1,5 @@
 use super::{Catalog, R};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use loom_core::db::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -87,7 +87,7 @@ pub(super) fn write(p: &Path, data: &[u8]) -> R<()> {
 }
 impl Catalog {
     pub(super) fn db(&self) -> R<Connection> {
-        let db = Connection::open(self.home.join("state/loom.db")).map_err(err)?;
+        let db = crate::database::open(self.home.join("state/loom.db")).map_err(err)?;
         db.busy_timeout(Duration::from_secs(15)).map_err(err)?;
         Ok(db)
     }
@@ -122,7 +122,7 @@ impl Catalog {
     }
     pub(super) fn all(&self, kind: &str) -> R<Vec<Value>> {
         let db = self.db()?;
-        let mut stmt=db.prepare("SELECT v.document FROM catalog_current c JOIN catalog_versions v USING(kind,id,rev) WHERE c.kind=?1 ORDER BY c.id").map_err(err)?;
+        let stmt=db.prepare("SELECT v.document FROM catalog_current c JOIN catalog_versions v USING(kind,id,rev) WHERE c.kind=?1 ORDER BY c.id").map_err(err)?;
         let rows = stmt
             .query_map([kind], |r| r.get::<_, String>(0))
             .map_err(err)?;
@@ -172,6 +172,21 @@ impl Catalog {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
+        let value = Self::save_locked(&tx, kind, key, expect, file, document)?;
+        tx.commit().map_err(err)?;
+        Ok(value)
+    }
+
+    // A confirmed install and the initiating Session's selection share
+    // the lease holder's transaction, including the Agent revision check.
+    pub(super) fn save_locked(
+        tx: &Connection,
+        kind: &str,
+        key: &str,
+        expect: Option<&str>,
+        file: Option<(&Path, Option<&Value>)>,
+        document: impl FnOnce() -> R<Value>,
+    ) -> R<Value> {
         if file.is_some() {
             let alias:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM catalog_current WHERE kind=?1 AND lower(id)=lower(?2) AND id<>?2)",params![kind,key],|r|r.get(0)).map_err(err)?;
             if alias {
@@ -206,14 +221,16 @@ impl Catalog {
         .map_err(err)?;
         tx.execute("INSERT INTO catalog_current VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET rev=excluded.rev",params![kind,key,rev]).map_err(err)?;
         if kind == "agent" {
-            crate::store::record_agent_prompt(&tx, &value).map_err(err)?;
+            crate::store::record_agent_prompt(tx, &value).map_err(err)?;
         }
         tx.execute(
             "DELETE FROM catalog_diagnostics WHERE kind=?1 AND id=?2",
             params![kind, key],
         )
         .map_err(err)?;
-        if let Some((p, yaml)) = file {
+        if let Some((p, yaml)) = file
+            && !crate::database::shared()
+        {
             write(
                 p,
                 serde_yaml::to_string(yaml.unwrap_or(&value))
@@ -221,7 +238,6 @@ impl Catalog {
                     .as_bytes(),
             )?;
         }
-        tx.commit().map_err(err)?;
         Ok(value)
     }
     pub(super) fn diagnose(&self, kind: &str, key: &str, error: &str, pending: &Value) -> R<()> {
@@ -236,7 +252,7 @@ impl Catalog {
     }
     pub(super) fn diagnostics(&self) -> R<Value> {
         let db = self.db()?;
-        let mut st = db
+        let st = db
             .prepare("SELECT details FROM catalog_diagnostics ORDER BY kind,id")
             .map_err(err)?;
         let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;

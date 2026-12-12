@@ -1,12 +1,14 @@
 # Loom Remote Agent
 
-Loom Remote Agent 的项目目标是管理 Agent 和上下文，所有工具调用统一通过 OI 接入与执行。具体设备、应用和工作区的绑定归 OI。[项目目标、职责边界与迁移差距](docs/spec/goals/project.md)
+Loom Remote Agent 的项目目标是管理 Agent 和上下文，RA 保留管理自身资源和上下文的内置工具，外部工具和执行环境统一通过 OI 接入。具体设备、应用和工作区的绑定归 OI。[项目目标、职责边界与迁移差距](docs/spec/goals/project.md) · [目标架构：内嵌 OIC SDK 双向接入 OIS](docs/spec/architecture/oi-integration.md)
 
 服务以 Session 保存连续对话，以 Run 承接一次交办。HTTP 客户端可以创建 Agent、提交消息、查询模型与工具调用，重连后读回原结果。[首版范围与验收标准](docs/spec/goals/v1.md) · [按用户身份验收](docs/acceptance/README.md)
 
+完整部署见[组合启动与复用已有 OIS](deploy/README.md)，包含 Docker Compose、平台发行脚本和首次登录。跨仓库的 [Core、OI 与 Remote Agent 联验](docs/acceptance/core-oi.md) 覆盖旧 HOME、设备重连、权限、浏览器和多副本接手。
+
 ## 本机运行
 
-准备稳定版 Rust 和 C 编译器。本机模式使用内置的 SQLite 事件总线，服务默认监听 `127.0.0.1:7331`，在当前目录的 `.loom` 持久化数据。以下 PowerShell 示例使用当前环境中的 `LOOM_TEST_TOKEN` 和 `DEEPSEEK_API_KEY`。
+把 `loom-core` 放在本仓库的同级目录。准备稳定版 Rust 和 C 编译器。本机模式使用内置的 SQLite 事件总线，服务默认监听 `127.0.0.1:7331`，在当前目录的 `.loom` 持久化数据。以下 PowerShell 示例使用当前环境中的 `LOOM_TEST_TOKEN` 和 `DEEPSEEK_API_KEY`。
 
 ```powershell
 $env:LOOM_AUTH_JSON = @{ ($env:LOOM_TEST_TOKEN) = @{ owner = 'local' } } | ConvertTo-Json -Compress
@@ -18,6 +20,7 @@ cargo run --locked
 | 部署方式 | 如何配置 |
 | --- | --- |
 | 单机，本地事件总线 | 新安装直接启动即可。API 和多个 worker 可分进程运行，各进程使用同一个本机 `LOOM_HOME`。显式设置 `LOOM_EVENT_BUS=local` 也可固定使用此模式，已有 Redis 环境变量会被忽略。 |
+| 多副本 | 所有副本设置相同的 `LOOM_DATABASE_URL`、`LOOM_NAMESPACE`、Redis 地址和 Stream，以及同一套登录、模型和 OI 配置。不同逻辑部署分配不同的命名空间与 Stream。启动时从共享 PostgreSQL 读取当前资源。 |
 | Redis Streams | 设置 `LOOM_EVENT_BUS=redis`，连接 Redis 6.2+。默认地址为 `redis://127.0.0.1:6379/`，可用 `LOOM_REDIS_URL` 和 `LOOM_REDIS_STREAM` 指定地址与 Stream。 |
 
 升级时，如果未设置 `LOOM_EVENT_BUS`，已有的非空 `LOOM_REDIS_URL` 或 `LOOM_REDIS_STREAM` 会继续选择 Redis。曾依赖默认 localhost Redis 且未设过这两个变量的部署，升级前可设置 `LOOM_EVENT_BUS=redis` 保留原行为。通过 `GET /health` 的 `event_bus` 字段查看当前进程选择的后端。切换时统一调整 API 和所有 worker，沿用原 HOME。新选用的总线可能重放历史事件，各订阅按原事件 ID 识别已提交的处理结果。[分发、恢复与切换](docs/spec/architecture/runtime.md#event-distribution)
@@ -77,6 +80,8 @@ Lua 插件在 `loom.register_tool({...})` 的同一张工具声明表中设置 `
 
 ### 接入 Loom OI
 
+原生配对后，HTTP 用于发现、配对和目录。工具调用和工作区管理通过内嵌 OIC SDK 与 Core 的定向命令和回执传输。旧的 HTTP 连接可继续使用。已发出的原生请求不会因超时改走 HTTP。需要运行 Lua 程序时，在获准的 OIC 上部署 Code Mode，执行器的权限、Service 清单和宿主内置工具分别控制。已有直连 MCP 工具需要通过 OIS Service 接入。
+
 管理员登录后，工作台会查找 **RA 所在机器** 的 OIS，发现后点「一键连接」。其他地址从「OI 连接 → 连接 Loom OI」输入 URL。公开的 Service 可以直接发现。受保护的 Service 由 OIS 管理员在 OIS 授权页核对验证码、选择范围。连接完成后，点普通 Service 的「连接到 Agent」绑定工具集。旧连接沿用原配置。自定义本机端口可为 RA 设置 `LOOM_OI_LOCAL_URL`。[连接、发现及授权接口](docs/spec/reference/oi-http-workspaces.md#首次接入与多个-ois)
 
 ### 通过 API 发送消息
@@ -122,6 +127,8 @@ Run 在受理事务中把同一 Agent 当前的基础事件固定为 `Run.system
 
 单个 HTTP JSON 请求体上限为 12 MiB。文本工具结果默认超过 8 KiB 就写入 HOME 下的 Note，可用 `LOOM_NOTE_THRESHOLD` 调整。模型调用 `read_note` 默认取前 100 行、最多 8 KiB，可用 `next_cursor` 续页。已知关键词时用 `grep` 在正文里定位，每页默认 10 处命中。显式请求全文（`full: true`）或精确行区间受 `LOOM_NOTE_READ_BUDGET` 限制，默认 64 KiB。[Note 工具契约](docs/spec/reference/contracts.md#notes)
 
+下述 CI 接口用于旧任务回执。原生 OI 调用只接受来自原对端的 Core 回执。
+
 CI 通过 `POST /api/tool-calls/{id}/results` 提交回执，使用来源凭据并携带 `Idempotency-Key`。同一租户有多个 CI 来源时，在 `LOOM_AUTH_JSON` 的来源身份上设置 `source: true` 和 `source_id`，并在对应的 MCP 连接或导入的工具上设置相同的 `receipt_source`。宿主在派发时固定该绑定，其他来源即使知道调用 ID 和作业号也无法完成等待。无来源名称的凭据适用于采用租户级回执权限的旧连接。
 
 输入框推荐可用 `PATCH /api/settings/composer-suggestions` 配置采样。以身份的 `owner` 和 `subject` 为索引，后者默认取 `owner`。例如下列设置允许审查员取用私有材料，每分钟最多采样三次，独立的请求超时为两秒。
@@ -132,12 +139,12 @@ CI 通过 `POST /api/tool-calls/{id}/results` 提交回执，使用来源凭据�
 
 ## 验证
 
-准备 Python 3.11+ 和 Node.js 20+。以下命令运行 Rust 测试和默认本地总线的第一期验收，启动本机 API 与 worker，调用真实 DeepSeek，并在 CI、模型和下游交付夹具上注入故障。每次运行使用新的证据目录。若使用自定义 Cargo target 目录，以 `LOOM_TEST_BIN` 指向编译得到的可执行文件。
+准备 Python 3.11+ 和 Node.js 20+。以下命令构建默认版本并运行本地测试。若使用自定义 Cargo target 目录，以 `LOOM_TEST_BIN` 指向编译得到的可执行文件。运行跨仓库、历史夹具及真实设备验收时按[联验手册](docs/acceptance/core-oi.md)选择对应的二进制文件和存储。
 
 ```powershell
 cargo build --locked
 cargo test --locked
-python tests/run_acceptance.py --evidence-dir "$env:TEMP/loom-acceptance-$(New-Guid)"
+python tests/acceptance_bus.py -v
 ```
 
 单独验证事件分发可运行 `python tests/acceptance_bus.py -v`，使用本机模型夹具。要覆盖 Redis 专项故障，启动专用的 Redis 6.2+，将 `LOOM_TEST_REDIS_URL` 设为其连接地址，再运行同一脚本和 `cargo test --locked -- --include-ignored`。未配置测试 Redis 时，验收报告将 Redis 专项标为跳过。

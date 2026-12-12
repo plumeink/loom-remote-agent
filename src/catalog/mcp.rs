@@ -1,6 +1,6 @@
 use super::resources::scoped;
 use super::*;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use loom_core::db::{OptionalExtension, TransactionBehavior, params};
 
 pub(super) struct Peer<'a> {
     catalog: &'a Catalog,
@@ -171,6 +171,12 @@ fn decode_reply(id: &Value, v: Value) -> R<Value> {
 }
 impl Catalog {
     pub(super) async fn peer<'a>(&'a self, c: &'a Value) -> R<Peer<'a>> {
+        if !cfg!(all(debug_assertions, feature = "legacy-fixtures")) {
+            return Err(
+                "Direct MCP connections are retired. Publish the actions through an OIS Service."
+                    .into(),
+            );
+        }
         let version = c["protocol_version"]
             .as_str()
             .unwrap_or("2025-11-25")

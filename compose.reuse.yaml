@@ -1,0 +1,24 @@
+name: loom-remote-agent-reuse
+services:
+  ra:
+    image: loom-remote-agent:reuse
+    build:
+      context: ${LOOM_CONTEXT:-..}
+      dockerfile: ${LOOM_DOCKERFILE:-loom-remote-agent/deploy/Dockerfile}
+      args:
+        REUSE_OI: "yes"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 40s
+    command: [--role, ra, --reuse-oi, --state, /var/loom, --bundle, /opt/loom, --bind, "0.0.0.0:7331"]
+    ports: ["127.0.0.1:${LOOM_WEB_PORT:-7331}:7331"]
+    env_file: ["${LOOM_REUSE_ENV:-.loom/paired/ra.env}"]
+    volumes:
+      - ra-state:/var/loom/ra
+      - "${LOOM_REUSE_CA:-.loom/paired/ca}:/run/loom-ca:ro"
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7331/health',timeout=2)"]
+      interval: 4s
+      retries: 30
+volumes:
+  ra-state:

@@ -760,7 +760,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     link.href = verification.href;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    copy.append(node('p', '', '在 OIS 授权页输入验证码。授权工作区后，当前账户的 Agent 可以在新建会话时选择已就绪的主机。'),
+    copy.append(node('p', '', '在 OIS 授权页输入验证码，分别确认工作区、设备管理和新应用的使用范围。远程安装需要设备管理授权，配对后还需为指定 Agent 勾选管理操作。'),
       node('code', 'oi-user-code', pairing.user_code), link);
     if (['127.0.0.1', '[::1]', 'localhost'].includes(verification.hostname) &&
         !['127.0.0.1', '[::1]', 'localhost'].includes(location.hostname)) {
@@ -976,6 +976,21 @@ window.createLoomDesk = function createLoomDesk(client) {
           card.append(node('p', 'oi-notice', client.projectLabel(project) +
             (settings.auto_workspaces ? ' · 新建会话时可选' : ' · 自动接入已关闭')));
         }
+        cards.append(card);
+        continue;
+      }
+      if (service.kind === 'host-manager') {
+        card.append(node('p', 'oi-notice', '设备管理 · ' + (service.host || service.service) +
+          '。在 Agent 设置里逐项授权，使用时仅在需要的会话中勾选。'));
+        const target = node('select');
+        target.setAttribute('aria-label', '设备管理授权对象');
+        agents.forEach(a => target.add(new Option(a.name || a.id, a.id, false, a.id === client.currentAgent())));
+        const configure = button('配置管理范围', () => configureAgent(target.value, {
+          initial:'workspaces', signal:reader.signal,
+          onSaved:() => open('plugins', instance.id, {replace:true}),
+        }));
+        configure.disabled = !agents.length;
+        card.append(controls(target, configure));
         cards.append(card);
         continue;
       }
@@ -1645,11 +1660,24 @@ window.createLoomDesk = function createLoomDesk(client) {
           })
           .filter(Boolean)
       : [];
+    const review = c.install_review;
+    const proposed = review?.instances?.filter(i => i.service).map(i =>
+      i.name + ' → ' + i.service.name + ' · ' + i.service.actions.join('、')).join('\n');
+    const artifacts = review?.packages?.map(p =>
+      [p.name + ' ' + p.version, p.source, 'SHA-256 ' + p.sha256].filter(Boolean).join('\n')).join('\n');
+    const impact = review?.needs_admin ?
+      '安装并核实发布后，仅将列出的操作授予此 Agent，并选入发起会话。其他会话与默认设置不变。' :
+      '安装后，仅在当前已授权的范围内接入已发布的操作。';
     function approval(allow) {
       const op = client.uid();
       edit(
-        allow ? '批准工具调用' : '拒绝工具调用',
-        [field('arguments', '本次调用参数', c.arguments || {}, 'json', { disabled: true })],
+        review ? (allow ? '确认安装与授权' : '拒绝安装') : (allow ? '批准工具调用' : '拒绝工具调用'),
+        [...(review ? [
+          field('host', '目标设备', review.host + ' · ' + review.instance, 'text', {disabled:true}),
+          field('packages', '安装包与摘要', artifacts, 'textarea', {disabled:true}),
+          field('scope', '使用范围', review.agent_id + ' / ' + review.session_id, 'text', {disabled:true}),
+          field('actions', '发布的操作', [proposed, review.tool_names?.join('、')].filter(Boolean).join('\n') || '仅安装包', 'textarea', {disabled:true, hint:impact}),
+        ] : []), field('arguments', '本次调用参数', c.arguments || {}, 'json', { disabled: true })],
         async () => {
           await call(
             'tool-calls/' + eid(id) + '/approval',
@@ -1676,16 +1704,24 @@ window.createLoomDesk = function createLoomDesk(client) {
         ['App', binding.source?.app],
         ['Action', binding.source?.action],
         ['绑定修订', c.binding_revision],
+        ['目标设备', review?.host],
+        ['安装包', artifacts],
+        ['发布的操作', proposed],
+        ['工具名称', review?.tool_names?.join('、')],
+        ['授权给', review?.agent_id],
+        ['发起会话', review?.session_id],
+        ['接入结果', c.install_access?.state === 'selected' ? '已选入发起会话' : c.install_access?.reason],
+        ['审批人', review?.needs_admin ? '管理员' : undefined],
         ['作业', c.job_id],
       ]),
       controls(
         c.run_id && link('运行记录', 'runs', c.run_id),
         c.session_id && link('会话详情', 'session', c.session_id),
       ),
-      identity.approve &&
+      (review?.needs_admin ? identity.admin : identity.approve) &&
         ['awaiting_approval', 'pending_approval'].includes(c.status) &&
         controls(
-          button('批准', () => approval(true), 'desk-button primary'),
+          button(review?.needs_admin ? '批准安装与授权' : '批准', () => approval(true), 'desk-button primary'),
           button('拒绝', () => approval(false)),
         ),
       identity.source &&

@@ -621,7 +621,8 @@ async fn route(
             Ok(v)
         }
         ("POST", ["tool-calls", cid, "approval"]) => {
-            if !who.approve {
+            let needs_admin = db.get(o, "tool_call", cid)?["install_review"]["needs_admin"] == true;
+            if (needs_admin && !who.admin) || (!needs_admin && !who.approve) {
                 return Err(deny());
             }
             let allow = body["allow"]

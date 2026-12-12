@@ -168,18 +168,31 @@ impl NoteStore {
         description: &str,
         body: &str,
     ) -> io::Result<NoteMeta> {
-        let dir = self.directory(session, true)?;
+        component(session)?;
         let id = component(id)?;
         if description.trim().is_empty() || description.len() > 4096 {
             return Err(invalid("Note description is empty or too long"));
         }
-        let target = dir.join(format!("{id}.md"));
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
         let meta = Header {
             description: description.to_owned(),
             created_at: now,
             line_count: body.lines().count(),
         };
+        if crate::database::shared() {
+            let db = crate::database::cluster()?;
+            let saved=db.query_row("INSERT INTO shared_notes(session_id,id,description,created_at,line_count,body) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(session_id,id) DO UPDATE SET id=excluded.id WHERE shared_notes.body=excluded.body AND shared_notes.description=excluded.description RETURNING created_at",
+                loom_core::db::params![session,id,description,meta.created_at,meta.line_count,body],|r|r.get(0)).map_err(io::Error::other)?;
+            return Ok(NoteMeta {
+                note_ref: format!("note:{session}:{id}"),
+                description: description.into(),
+                created_at: saved,
+                line_count: meta.line_count,
+            });
+        }
+        let dir = self.directory(session, true)?;
+        let target = dir.join(format!("{id}.md"));
         let tmp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
         let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         let result = (|| {
@@ -255,29 +268,39 @@ impl NoteStore {
         if limit == 0 {
             return Err(invalid("Note page size must be positive"));
         }
-        let dir = match self.directory(session, false) {
-            Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && cursor.is_none() => {
-                return Ok(NotePage {
-                    items: vec![],
-                    next_cursor: None,
-                });
-            }
-            Err(e) => return Err(e),
-        };
         let mut items = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
+        if crate::database::shared() {
+            component(session)?;
+            let db = crate::database::cluster()?;
+            for item in db.prepare("SELECT id,description,created_at,line_count FROM shared_notes WHERE session_id=?").map_err(io::Error::other)?
+                .query_map([session],|row|Ok(NoteMeta{note_ref:format!("note:{session}:{}",row.get::<_,String>(0)?),description:row.get(1)?,created_at:row.get(2)?,line_count:row.get(3)?})).map_err(io::Error::other)?{
+                let item=item.map_err(io::Error::other)?;
+                if item.description.contains(keyword.unwrap_or("")){items.push(item)}
             }
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| invalid("invalid Note filename"))?;
-            let meta = self.metadata(session, component(id)?, &path)?;
-            if meta.description.contains(keyword.unwrap_or("")) {
-                items.push(meta);
+        } else {
+            let dir = match self.directory(session, false) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && cursor.is_none() => {
+                    return Ok(NotePage {
+                        items: vec![],
+                        next_cursor: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                    continue;
+                }
+                let id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid("invalid Note filename"))?;
+                let meta = self.metadata(session, component(id)?, &path)?;
+                if meta.description.contains(keyword.unwrap_or("")) {
+                    items.push(meta);
+                }
             }
         }
         items.sort_unstable_by(|a, b| {
@@ -308,7 +331,7 @@ impl NoteStore {
         session: &str,
         note_ref: &str,
     ) -> io::Result<(BufReader<File>, Header, u64)> {
-        let dir = self.directory(session, false)?;
+        component(session)?;
         let prefix = format!("note:{session}:");
         let id = note_ref.strip_prefix(&prefix).ok_or_else(|| {
             io::Error::new(
@@ -316,6 +339,15 @@ impl NoteStore {
                 "Note is outside this Session",
             )
         })?;
+        if crate::database::shared() {
+            let (meta,body)=crate::database::cluster()?.query_row("SELECT description,created_at,line_count,body FROM shared_notes WHERE session_id=? AND id=?",[session,component(id)?],
+                |row|Ok((Header{description:row.get(0)?,created_at:row.get(1)?,line_count:row.get(2)?},row.get::<_,String>(3)?))).map_err(io::Error::other)?;
+            let mut file = tempfile::tempfile()?;
+            file.write_all(body.as_bytes())?;
+            file.rewind()?;
+            return Ok((BufReader::new(file), meta, body.len() as u64));
+        }
+        let dir = self.directory(session, false)?;
         let path = dir.join(format!("{}.md", component(id)?));
         check_type(&path, false)?;
         let mut reader = BufReader::new(File::open(path)?);

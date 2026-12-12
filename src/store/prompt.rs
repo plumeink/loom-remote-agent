@@ -5,6 +5,14 @@ pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
 // Both the catalog writer and Run admission use these tables on the same database.
 pub(crate) fn initialize_shared_schema(c: &Connection) -> Result<()> {
     c.execute_batch("
+        CREATE TABLE IF NOT EXISTS oi_active(request_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,peer TEXT NOT NULL,next_check INTEGER NOT NULL,cancellation INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS oi_active_run ON oi_active(run_id);
+        CREATE INDEX IF NOT EXISTS oi_active_due ON oi_active(peer,next_check);
+        CREATE TABLE IF NOT EXISTS oi_delegates(seq INTEGER PRIMARY KEY,parent_id TEXT NOT NULL,child_id TEXT NOT NULL,body TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,UNIQUE(parent_id,child_id));
+        CREATE TABLE IF NOT EXISTS oi_occasions(owner TEXT NOT NULL,scope TEXT NOT NULL,sid TEXT NOT NULL,PRIMARY KEY(owner,scope));
+        CREATE TABLE IF NOT EXISTS oi_core_links(instance TEXT PRIMARY KEY,config TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS oi_executor_grants(plugin TEXT PRIMARY KEY,instance TEXT NOT NULL UNIQUE,
+            plugin_rev TEXT NOT NULL,settings_rev TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS objects(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,id TEXT NOT NULL,
             owner TEXT NOT NULL,parent TEXT,doc TEXT NOT NULL,UNIQUE(kind,id));
         CREATE INDEX IF NOT EXISTS objects_scope ON objects(owner,kind,parent,seq);

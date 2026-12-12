@@ -316,6 +316,12 @@ fn apply_delivery(
                     run["status"] = json!("cancelled");
                     run["finished_us"] = json!(chrono::Utc::now().timestamp_micros());
                     run["stop_reason"] = json!("cancelled by user");
+                    // Advance control work in this transaction. The transport runs
+                    // outside it, including if the cancelling replica exits.
+                    c.execute(
+                        "UPDATE oi_active SET cancellation=1,next_check=0 WHERE run_id=?",
+                        [rid],
+                    )?;
                     clear_lease(c, rid, false)?;
                     if let Some(reply_id) = run["reply_id"].as_str() {
                         c.execute("UPDATE replyq SET ready=0 WHERE reply_id=?", [reply_id])?;

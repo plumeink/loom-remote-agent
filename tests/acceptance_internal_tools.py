@@ -337,7 +337,7 @@ class InternalTools(unittest.TestCase):
             assert_project(invoke(sessions[0], "mac_exec_command", {"cmd": "pwd"}), "project-one")
             self.assertEqual(
                 {tool["function"]["name"] for tool in peer.models[0]["tools"]},
-                {"mac_" + action for action in actions} | {"search_tools", "code_exec"},
+                {"mac_" + action for action in actions} | {"search_tools", "refresh_tools", "code_exec"},
             )
             self.assertNotIn("docs_lookup", json.dumps(peer.models[0]["tools"]))
 
@@ -465,7 +465,7 @@ class InternalTools(unittest.TestCase):
             )
             self.assertEqual(call["result"]["content"][0]["data"], peer.image)
             first, after_search, second = peer.models
-            self.assertEqual({t["function"]["name"] for t in first["tools"]}, {"search_tools", "code_exec"})
+            self.assertEqual({t["function"]["name"] for t in first["tools"]}, {"search_tools", "refresh_tools", "code_exec"})
             self.assertNotIn("view_on_a", json.dumps(first["tools"]))
             self.assertEqual(first["tools"], after_search["tools"])
             self.assertEqual(second["messages"][-2]["tool_call_id"], "tc-code_exec")
