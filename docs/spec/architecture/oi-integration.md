@@ -1,8 +1,8 @@
 # RA 通过 OIC SDK 双向接入 OIS
 
-**目标架构，待实现与联验。** RA 通过同一套 OIS 协议消费 Service，并按授权把自身能力作为 App 登记给 OIS。调用者只选择 Service 和成员。RA 自己决定由哪个 Agent、Session 和 Run 接手。
+RA 通过同一套 OIS 协议消费 Service，并按授权把自身能力作为 App 登记给 OIS。调用者通过 Service 和成员指定获准的操作。RA 核验目标并处理资源变更、Agent 交办或指定会话投递。
 
-现行 [OI HTTP 适配器](../../../src/catalog/oi_http.rs)通过 HTTP 发现和执行，当前[工作区管理页](../../../src/catalog/workspace_manager.rs)也直接发 HTTP 请求。下图描述迁移后的两条路径，图中连接表示模块间的数据流。
+[OI HTTP 适配器](../../../src/catalog/oi_http.rs)与[原生 SDK 入口](../../../src/store/native.rs)保留各自兼容范围。下图表示目标数据流，资源管理细节见[统一管理入口](#ra-management)。
 
 ```mermaid
 flowchart TB
@@ -15,10 +15,14 @@ flowchart TB
         R["本进程 Loom Core"]
         UI <-->|对话与输出| Run
         Run <-->|工具请求与结果| T
-        T <--> B["RA 内置工具 · 目录、历史、Note、Goal"]
+        T <--> B["RA 内置工具 · 自我管理、目录、历史、Note、Goal"]
+        B -->|当前 Agent| V["RA 资源管理"]
+        UI -->|管理| V
         T <-->|消费 Service| SDK
         UI <-->|工作区管理| SDK
-        SDK <-->|登记能力与接收调用| I
+        SDK <--> A["remote-agent App"]
+        A <-->|管理操作| V
+        A <-->|交办与会话消息| I
         I -->|Delivery| Run
         SDK <--> R
     end
@@ -71,7 +75,7 @@ flowchart TB
 1. **确定部署和资源归属。** 记录新建与复用的资源。RA、OIS 和 Redis 默认在互通网络中；可共用基础设施，各自保留状态、身份和命名空间。创建或连接后端、迁移并检查就绪。集群按逻辑部署协调一次初始化，不能由每个 Pod 重置配置。
 2. **建立连接。** OIS 可用后，独立 OIC 按批准范围登记 Host 与内置管理成员。允许远程管理时，RA 另按[接入策略或明确选择](../reference/oi-http-workspaces.md#package-manager)把对应成员提供给获准的管理 Agent 与会话。RA 后台通过 HTTP 发现并配对，核对 OIS 实例、原生通信域和受限身份，经 Core 核验请求和回执。目录可达和实际可调用分别检查。未给管理授权时不得自行扩大范围。
 3. **先准备执行器。** 完整组合用 OIC 本机安装逻辑读取随发行物提供的 `code-mode` 包，创建实例并检查 `execute` 的发布、委托能力及本部署的使用权。复用已有 OIS 时优先核对已选可信执行器。首次安装不依赖 `code_exec`、远程装包工具或 Registry。缺少执行器时说明阻塞项和本机修复路径，保留对话和可用的直接工具。
-4. **准备项目和 HOME。** 标准组合在指定的独立 OIC 上安装 Workspace Bundle，由 `workspace` 创建默认项目并申请管理与执行发布，容器内只使用获准挂载。执行器独立于四包 Bundle。RA 通过内嵌 SDK 按授权登记一份逻辑 [RA HOME 文件视图](../reference/home.md#ra-home)，无需开放 `call_agent`。复用已有 OIS 时按选择启用这些能力。
+4. **准备项目和 HOME。** 标准组合在指定的独立 OIC 上安装 Workspace Bundle，由 `workspace` 创建默认项目并申请管理与执行发布，容器内只使用获准挂载。执行器独立于四包 Bundle。需要文件维护时，RA 通过内嵌 SDK 按授权登记一份逻辑 [RA HOME 文件视图](../reference/home.md#ra-home)。文件视图与管理 Service 分别开放，均不作为自我管理的前置条件。复用已有 OIS 时按选择启用这些能力。
 5. **核对用户可见结果。** 读取实际授权目录，检查初始 Agent、模型、执行器、工作区和各自发布情况。安装记录、服务就绪和目标用户可调用分别报告。缺项可从已确认步骤接续。重跑、扩容或升级沿用原绑定，尊重手工停用、删除和撤权。移除组合时保留外部复用的 OI 与用户资料。[部署验收](../goals/project.md#deployment-tests)
 
 <a id="install-and-use"></a>
@@ -103,7 +107,7 @@ sequenceDiagram
     C->>S: 代申请托管发布
     S-->>R: 分项回执及获准目录变更
     R->>R: 核对实际来源和批准范围，选入发起会话
-    R->>R: refresh_tools，下一次模型调用采用新修订
+    R->>R: refresh_context（tools），下一次模型调用采用新修订
     R->>S: 搜索后经 code_exec 调用 create_session
     S->>C: 按浏览器成员绑定派发
     C->>B: 创建临时浏览器会话
@@ -120,7 +124,7 @@ sequenceDiagram
 ```
 
 - **批准的是具体变更。** 同一人拥有全部缺项的决定权时只需确认一次，多方管理则分别满足各方授权。只有被批准的真实 Host、实例和成员匹配才能接入。发布修订尚未可见时按原计划核对，不能重装。范围变化、别名冲突、主动移除或撤权时停止受影响的步骤。
-- **刷新只切换目录。** 变更事件只触发同步。`refresh_tools()` 由 RA 处理，成功后在原 Run 的下一次 ModelCall 使用新目录；原生工具列表保持稳定。审批、重试和在途脚本仍绑定各自的原修订。[刷新契约](../reference/oi-http-workspaces.md#refresh-tools)
+- **单独刷新工具。** 变更事件只触发同步。`refresh_context({"scopes":["tools"]})` 由 RA 处理，成功后在原 Run 的下一次 ModelCall 使用新目录；原生工具列表保持稳定。审批、重试和在途脚本仍绑定各自的原修订。[刷新契约](../reference/oi-http-workspaces.md#refresh-tools)
 - **从原记录接续。** Run 停止后，迟到的发布或安装结果只用于核对；不能据此自动选入或打开网页。重启后按持久化的计划、请求和目录修订去重。Browser 的 `session_id` 由目标实例返回，禁止把 RA 对话 ID 填进去。[Windows 验收](../goals/oi-http-workspaces.md#windows-bundle)
 
 <a id="storage"></a>
@@ -133,6 +137,8 @@ sequenceDiagram
 - **共同提交。** RA 开启本地事务，将同一事务交给 Core。发送时，ToolCall 与待发命令一起保存。收件时，Core 的去重记录与 RA 的业务结果、待发回执一起保存。由 RA 统一提交或回滚，提交后才允许发布或确认传输。OIS 独立完成自己的本地事务。
 - **按逻辑部署共享。** 同一逻辑部署的实例使用同一权威数据库和稳定的 `namespace` 共享 Core 状态，每个实例保留独立身份。RA 与 OIS 即使共用物理数据库也使用不同的 `namespace`，仍通过 Redis Streams 通信。相同的库地址或 Redis 连接都不授予访问另一部署状态的权限。
 - **多实例前提。** RA 跨机接手还要求相关业务状态、租约、插件修订和文件均可由合格实例一致访问，见[共享状态与文件](runtime.md)。Core 提供 PostgreSQL 适配器并不代表 RA 已完成业务库迁移或具备跨机多副本运行能力。
+
+<a id="registration"></a>
 
 ## 配对、登记与撤销
 
@@ -207,11 +213,39 @@ Run 取消、委托到期或撤权后停止受理相应新子调用。向 OI 请
 
 已发布程序使用独立的受限身份和明确绑定的依赖，不依赖创建者的临时委托、会话别名映射或凭据。其他 Session 可以只获授调用权，源码管理权和依赖的直接调用权需单独授权。RA 记录本次 Action 的调用及程序修订，内部执行明细按可见范围查询。[联验场景](../goals/project.md#code-mode-acceptance)
 
+<a id="ra-management"></a>
+
+## 自己的配置和对外管理怎样复用同一份资源
+
+```mermaid
+flowchart LR
+    A["Agent · 当前 Run"] -->|修改自身定义| S["loom.self"]
+    A -->|管理获准目标| O["OIS · Service 授权与路由"]
+    O -->|固定来源与受信调用者| M["RA 内嵌 OIC SDK · remote-agent"]
+    S --> V["RA 资源管理 · 身份、字段、修订"]
+    M -->|定义与配置| V
+    M -->|交办、投递与控制| D["RA 收件与运行控制"]
+    U["用户 · WebUI / API"] --> V
+    F["维护脚本"] -->|单独授权| O
+    O --> H["RA 内嵌 OIC SDK · ra-home"]
+    H -->|解析 YAML 差异| V
+    V --> P[("同一逻辑 HOME · 修订与审计")]
+    P -->|采用生效修订| R["Session / Run / ModelCall"]
+    D --> R
+```
+
+1. **当前 Agent。** RA 从受信的 Run 上下文绑定唯一目标。`loom.self` 在宿主内读写自己的定义。查询当前选择、试算上下文和刷新工具不需要发布自身。自我管理直接使用 RA 的资源校验与提交逻辑。
+2. **其他资源。** 部署方只登记允许开放的 [`remote-agent` 成员](../reference/agent-management.md#actions)。OIS 按 Service 核验实际来源与调用者，RA 按受信委托核验对象、归属和字段。即使管理方和目标在同一套 RA，Agent 也沿普通 Service 路径管理其他 Agent。查询和配置变更直接回执，不创建会话或触发推理。
+3. **工具装配。** RA 按当前身份提供自身操作，获准的管理 Service 使用原有多选、发现和调用流程。常规对话不加载文件维护入口。RA HOME 文件视图按维护者显式授权单独提供，项目工作区不参与运行配置同步。无需为每个 Agent 部署 OIC 或重复发布 Service。
+4. **身份与一致性。** OI 传递原请求及受信主体，RA 根据部署、归属和资源 ID 判断是否为自身。不同副本共享同一逻辑来源与处理状态。按[统一写入规则](../reference/agent-management.md#revisions)提交变更和通知，回执丢失时沿原请求查询或重投。共享配置只提交一次，无需在工具、文件和 Pod 间复制。
+
+[接入与验收](../goals/agent-management.md) · [文件写入冲突](../reference/home.md#ra-home) · [登记与撤销](#registration)
+
 <a id="inbound"></a>
 
 ## 接收一次外部交办
 
-示例中 OIS 将 `one.call_agent` 固定到 `(ra-main, remote-agent, call_agent)`。`ra-main` 是 OIS 的逻辑通道，绑定已配对的 Core 端点 `ra-a`。RA 在该入口绑定 One Agent。调用方提供的业务参数可以只有以下两项，字段为示意。
+示例中 OIS 将 `one.call_agent` 固定到 `(ra-main, remote-agent, call_agent)`。`ra-main` 是 OIS 的逻辑通道，绑定已配对的 Core 端点 `ra-a`。RA 在该入口绑定 One Agent，调用方只传内容与可选的场合标识。若另行发布受限动态入口，调用方须显式传入获准的 `agent_id`。两种入口均不接受 `session_id`，向已知会话发消息使用 `send_message`。下例为固定入口。
 
 ```json
 {

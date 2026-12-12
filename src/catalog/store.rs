@@ -98,8 +98,26 @@ impl Catalog {
             .map_err(err)?;
         crate::store::initialize_shared_schema(&tx).map_err(err)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS catalog_diagnostics(kind TEXT,id TEXT,details TEXT,PRIMARY KEY(kind,id));
+        CREATE TABLE IF NOT EXISTS agent_edits(seq INTEGER PRIMARY KEY,agent TEXT NOT NULL,rev TEXT NOT NULL,details TEXT NOT NULL, UNIQUE(agent,rev));
+        CREATE TABLE IF NOT EXISTS self_receipts(agent TEXT NOT NULL,request_id TEXT NOT NULL,digest TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(agent,request_id));
+        CREATE TABLE IF NOT EXISTS agent_retired(agent TEXT PRIMARY KEY,details TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS oi_last_sync(instance TEXT PRIMARY KEY, succeeded_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS catalog_refresh(id TEXT PRIMARY KEY,generation INTEGER NOT NULL);").map_err(err)?;
+        // Existing HOME installations already have a current revision, but no edit log.
+        let rows=tx.prepare("SELECT id,rev FROM catalog_current a WHERE kind='agent' AND NOT EXISTS(SELECT 1 FROM agent_edits e WHERE e.agent=a.id AND e.rev=a.rev)").map_err(err)?
+            .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)?;
+        for row in rows {
+            let (key, rev) = row.map_err(err)?;
+            tx.execute(
+                "INSERT INTO agent_edits(agent,rev,details) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                params![
+                    key,
+                    rev,
+                    json!({"revision":rev,"source":"prior"}).to_string()
+                ],
+            )
+            .map_err(err)?;
+        }
         crate::store::backfill_agent_prompts(&tx).map_err(err)?;
         tx.commit().map_err(err)
     }
@@ -155,6 +173,7 @@ impl Catalog {
                 value["owner"] = json!("admin");
             }
             let previous = self.get("agent", key).ok();
+            let value = super::management::normalized(value)?;
             self.validate_agent(&value, previous.as_ref())?;
             Ok(value)
         })
@@ -187,6 +206,48 @@ impl Catalog {
         file: Option<(&Path, Option<&Value>)>,
         document: impl FnOnce() -> R<Value>,
     ) -> R<Value> {
+        Self::apply_locked(tx, kind, key, expect, file, document, Value::Null)
+    }
+
+    pub(super) fn save_agent_locked(
+        tx: &Connection,
+        key: &str,
+        expect: Option<&str>,
+        file: &Path,
+        agent: Value,
+        audit: Value,
+    ) -> R<Value> {
+        Self::apply_locked(
+            tx,
+            "agent",
+            key,
+            expect,
+            Some((file, None)),
+            || Ok(agent),
+            audit,
+        )
+    }
+
+    fn apply_locked(
+        tx: &Connection,
+        kind: &str,
+        key: &str,
+        expect: Option<&str>,
+        file: Option<(&Path, Option<&Value>)>,
+        document: impl FnOnce() -> R<Value>,
+        audit: Value,
+    ) -> R<Value> {
+        if kind == "agent"
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_retired WHERE lower(agent)=lower(?))",
+                    [key],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(err)?
+        {
+            return Err("conflict: Agent ID retired".into());
+        }
         if file.is_some() {
             let alias:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM catalog_current WHERE kind=?1 AND lower(id)=lower(?2) AND id<>?2)",params![kind,key],|r|r.get(0)).map_err(err)?;
             if alias {
@@ -212,16 +273,43 @@ impl Catalog {
             .ok_or("invalid: expected resource object")?;
         m.remove("revision");
         m.remove("expected_revision");
-        let rev = sha(&value);
+        let mut rev = sha(&value);
+        if kind == "agent"
+            && let Some(prior) = &old
+        {
+            let previous: String = tx
+                .query_row(
+                    "SELECT document FROM catalog_versions WHERE kind='agent' AND id=? AND rev=?",
+                    params![key, prior],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            let mut before: Value = serde_json::from_str(&previous).map_err(err)?;
+            before.as_object_mut().unwrap().remove("revision");
+            // A restore is a new change even if this content has existed before.
+            rev = if before == value {
+                prior.clone()
+            } else {
+                sha(&json!([prior, rev]))
+            };
+        }
         value["revision"] = json!(rev);
         tx.execute(
             "INSERT OR IGNORE INTO catalog_versions VALUES(?1,?2,?3,?4)",
             params![kind, key, rev, value.to_string()],
         )
         .map_err(err)?;
-        tx.execute("INSERT INTO catalog_current VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET rev=excluded.rev",params![kind,key,rev]).map_err(err)?;
+        let count=match expect {
+            Some("")=>tx.execute("INSERT INTO catalog_current VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO NOTHING",params![kind,key,rev]),
+            Some(previous)=>tx.execute("UPDATE catalog_current SET rev=?1 WHERE kind=?2 AND id=?3 AND rev=?4",params![rev,kind,key,previous]),
+            None=>tx.execute("INSERT INTO catalog_current VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET rev=excluded.rev",params![kind,key,rev])
+        }.map_err(err)?;
+        if count != 1 {
+            return Err("conflict: stale resource revision".into());
+        }
         if kind == "agent" {
             crate::store::record_agent_prompt(tx, &value).map_err(err)?;
+            super::management::record_edit(tx, &value, old.as_deref(), audit)?;
         }
         tx.execute(
             "DELETE FROM catalog_diagnostics WHERE kind=?1 AND id=?2",

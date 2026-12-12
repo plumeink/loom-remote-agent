@@ -29,6 +29,18 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
     if (hint) label.append(node('small', '', hint));
     return label;
   }
+  function option(parent, name, title, checked, hint, value = '') {
+    const row = node('label', 'agent-tool-option');
+    const copy = node('span', 'agent-tool-copy');
+    const control = input(name, value);
+    control.type = 'checkbox';
+    control.checked = checked;
+    control.setAttribute('aria-label', title);
+    copy.append(node('strong', '', title), node('small', '', hint));
+    row.append(control, copy);
+    parent.append(row);
+    return control;
+  }
 
   function profile() {
     const box = node('div', 'appearance-layout');
@@ -60,10 +72,17 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
 
   function prompt() {
     const box = node('div', 'as-prompt');
-    const text = input('system_prompt', agent.system_prompt ?? '', 'textarea');
+    // Only legacy definitions store owner text in system_prompt. New definitions
+    // expose the composed text there for compatibility.
+    const instructions = agent.instructions || {owner:agent.system_prompt};
+    const text = input('system_prompt', instructions.owner ?? '', 'textarea');
+    const self = input('self_prompt', instructions.self ?? '', 'textarea');
+    const originalSelf = self.value;
     const original = text.value;
-    let inherited = agent.system_prompt == null;
-    text.setAttribute('aria-label', '系统提示词');
+    let inherited = instructions.owner == null;
+    text.setAttribute('aria-label', '所有者指令');
+    self.setAttribute('aria-label', 'Agent 自写指令');
+    self.placeholder = '记录这个 Agent 自己总结的工作方法。';
     const bar = node('div', 'as-prompt-bar');
     const status = node('span');
     function clear(useDefault) {
@@ -77,15 +96,19 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
       reset.disabled = inherited;
       blank.disabled = !inherited && !text.value;
       status.textContent = inherited ? '使用宿主默认提示词' :
-        text.value ? '自定义 · ' + Array.from(text.value).length + ' 字' : '已留空，不使用基础提示词';
-      text.placeholder = inherited ? '输入内容即可自定义系统提示词。' : '留空将不使用基础提示词。';
+        text.value ? '自定义 · ' + Array.from(text.value).length + ' 字' : '所有者指令已留空';
+      text.placeholder = inherited ? '输入内容即可自定义所有者指令。' : '留空将不使用所有者指令。';
     };
     text.addEventListener('input', () => { inherited = false; update(); });
     update();
     const actions = node('div', 'as-prompt-actions');
     actions.append(blank, reset);
     bar.append(status, actions);
-    box.append(bar, text, node('small', '', '保存后从下一次运行生效。'));
+    const refresh = option(box, 'refresh_instructions', '同步到进行中的运行', true,
+      '保留历史消息，下次调用模型时追加新指令。取消勾选后，仅对新运行生效。');
+    box.append(node('h4', '', '所有者指令'), bar, text, node('small', '', 'Agent 无权自行修改此部分。'),
+      node('h4', '', 'Agent 自写指令'), self,
+      node('small', '', '可在「自我管理」中允许 Agent 维护这部分内容。'));
     if (actor.owner === agent.owner) {
       const history = node('details', 'as-history');
       history.append(node('summary', '', '查看提示词历史'));
@@ -105,12 +128,21 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
           select.setAttribute('aria-label', '提示词版本');
           versions.forEach((e, i) => select.add(new Option(time(e.created_at) + (i ? ' · ' + i + ' 次修改前' : ' · 最近一次'), String(i))));
           const preview = node('pre');
-          const show = () => { preview.textContent = versions[select.selectedIndex].content || '（空提示词）'; };
+          const show = () => {
+            const version = versions[select.selectedIndex];
+            preview.textContent = version.instructions ?
+              '所有者指令\n' + (version.instructions.owner ?? '（宿主默认）') +
+                '\n\nAgent 自写指令\n' + (version.instructions.self || '（空）') :
+              version.content || '（空提示词）';
+          };
           select.addEventListener('change', show);
           show();
           const restore = button('载入编辑框', () => {
-            text.value = versions[select.selectedIndex].content;
-            inherited = false;
+            const version = versions[select.selectedIndex];
+            const parts = version.instructions || {owner:version.content};
+            text.value = parts.owner ?? '';
+            self.value = parts.self ?? '';
+            inherited = parts.owner == null;
             update();
             history.open = false;
             text.focus();
@@ -125,8 +157,53 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
       box.append(history);
     }
     return {element:box, apply(patch) {
-      if (inherited !== (agent.system_prompt == null) || text.value !== original)
-        patch.system_prompt = inherited ? null : text.value;
+      const changes = {};
+      if (inherited !== (instructions.owner == null) || text.value !== original)
+        changes.owner = inherited ? null : text.value;
+      if (self.value !== originalSelf) changes.self = self.value;
+      if (!Object.keys(changes).length) return;
+      patch.instructions = changes;
+      if (refresh.checked) patch.refresh_context = {scopes:['instructions']};
+    }};
+  }
+
+  function selfManagement() {
+    const box = node('div', 'as-self');
+    const policy = agent.self_management || {};
+    const defaults = [
+      ['instructions.self', '自写指令', '记录工作方法，可通过 refresh_context 刷新当前运行的指令。'],
+      ['description', '描述', '更新自己的用途说明。'],
+      ['tools', '工具和工具集', '只能选用已获授权的工具。'],
+      ['default_workspaces', '默认工作区', '仅影响新会话。'],
+      ['default_services', '默认 Service', '仅影响新会话。'],
+      ['extensions', 'Agent 级插件配置', '仅限插件允许此 Agent 修改的配置。'],
+    ];
+    const extra = [
+      ['name', '名称'], ['avatar', '头像'], ['model', '模型'], ['inference', '推理参数'],
+    ];
+    const useDefaults = !policy.fields || (!policy.enabled && !policy.fields.length);
+    const original = new Set(useDefaults ? defaults.map(([id]) => id) : policy.fields);
+    const enabled = option(box, 'self_management.enabled', '允许 Agent 修改自己的配置', policy.enabled === true,
+      '关闭后仍可查看自己。所有者指令、授权范围和本页设置始终由你控制。');
+    const choices = [];
+    const fieldsBox = node('div');
+    for (const [title, fields] of [['可修改的内容', defaults], ['额外开放', extra]]) {
+      const group = node('div', 'agent-tools-group');
+      group.append(node('h4', '', title));
+      for (const [id, name, hint] of fields)
+        choices.push(option(group, 'self_management.' + id, name, original.has(id), hint, id));
+      fieldsBox.append(group);
+    }
+    const sync = () => { fieldsBox.hidden = !enabled.checked; };
+    enabled.addEventListener('change', sync);
+    sync();
+    box.append(fieldsBox, node('small', 'as-id', '当前修订 · ' + agent.revision));
+    return {element:box, apply(patch) {
+      const fields = choices.filter(item => item.checked).map(item => item.value);
+      if (enabled.checked === (policy.enabled === true) &&
+          choices.every(item => item.checked === original.has(item.value))) return;
+      if (enabled.checked && !fields.length) throw Error('请至少选择一个可修改的字段，或关闭自我修改。');
+      patch.self_management = {enabled:enabled.checked, fields};
     }};
   }
 
@@ -226,6 +303,7 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
   }
   tab('profile', '基本信息', '资料', 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21v-2c0-6 16-6 16 0v2', profile);
   tab('prompt', '系统提示词', '提示词', 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2M8 9h8m-8 4h5', prompt);
+  tab('self', '自我管理', '自管', 'M12 3 4 6v5c0 5 4 8 8 10 4-2 8-5 8-10V6zM8.5 12l2.5 2.5 5-5', selfManagement);
   tab('model', '模型与运行', '模型', 'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10', model);
   tab('tools', '工具管理', '工具', 'M4 6h7m5 0h4M4 18h3m5 0h8M16 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M12 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0',
     () => window.LoomAgentTools({agent, admin:actor.admin, read, goToWorkspaces:() => show('workspaces')}));
@@ -245,7 +323,7 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
   return {element, read() {
     const patch = {};
     // Apply Service membership first. Individual bindings then amend the same list.
-    for (const id of ['profile', 'prompt', 'model', 'workspaces', 'tools']) {
+    for (const id of ['profile', 'prompt', 'self', 'model', 'workspaces', 'tools']) {
       try { tabs.get(id).control?.apply(patch); }
       catch (error) { show(id); throw error; }
     }

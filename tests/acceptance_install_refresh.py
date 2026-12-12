@@ -60,7 +60,8 @@ class InstallPeer(ManagedPeer):
             self.server.models.append(body)
             message = {"role": "assistant"}
             if index < len(self.server.steps):
-                name, args = self.server.steps[index]
+                step = self.server.steps[index]
+                name, args = step() if callable(step) else step
                 message["tool_calls"] = [
                     {
                         "id": f"step-{index}",
@@ -98,6 +99,8 @@ class InstallPeer(ManagedPeer):
             result = {"session_id": "temporary-browser-session"}
         elif body["action"] == "open_tab":
             result = {"url": GITHUB, "tab_id": "tab-1"}
+        elif body["action"] == "read_file_home":
+            result = {"text": "home file"}
         else:
             return self.reply({}, 422)
         self.reply({"call_id": f"oi-{len(self.server.calls)}", "result": result})
@@ -112,7 +115,7 @@ class InstallRefresh(unittest.TestCase):
         peer.steps = [
             script(PLAN_REQUEST),
             script(INSTALL),
-            ("refresh_tools", {}),
+            ("refresh_context", {}),
             ("search_tools", {"query": "browser"}),
             script(BROWSE),
         ]
@@ -200,7 +203,7 @@ class InstallRefresh(unittest.TestCase):
                     c.get("error"),
                     c.get("install_access"),
                     c.get("result")
-                    if c["tool_id"] in ("refresh_tools", "search_tools")
+                    if c["tool_id"] in ("refresh_context", "search_tools")
                     else None,
                 )
                 for c in calls
@@ -212,6 +215,8 @@ class InstallRefresh(unittest.TestCase):
         )
         self.assertIn("tab-1", self.peer.models[-1]["messages"][-1]["content"])
         self.assertGreater(run["tool_directory_revision"], 0)
+        installed = next(c for c in calls if c["tool_id"].endswith(".install_app"))
+        self.assertEqual(installed["install_access"]["next"], "refresh_context")
         self.assertTrue(
             all(m["tools"] == self.peer.models[0]["tools"] for m in self.peer.models)
         )
@@ -229,7 +234,75 @@ class InstallRefresh(unittest.TestCase):
             self.browser, self.app.api("GET", "sessions/" + self.sid)["services"]
         )
 
+    def test_first_and_last_oi_selection_keep_native_schemas_and_search(self):
+        def select(services):
+            self.app.api("PATCH", "sessions/" + self.other, {"services": services})
+            return "refresh_context", {"scopes": ["tools"]}
+
+        find = ("search_tools", {"query": "plan_install"})
+        self.peer.steps = [
+            find, lambda: select([self.manager]), find, lambda: select([]), find
+        ]
+        rid = self.app.send(self.other, "refresh the first selected service")["run_id"]
+        run = self.app.wait(rid, timeout=15)
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        before, refresh, after, remove, empty = self.app.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual(before["result"]["items"], [])
+        self.assertEqual(refresh["status"], "completed", refresh.get("error"))
+        self.assertEqual(after["result"]["items"][0]["id"], self.manager + ".plan_install")
+        self.assertEqual(remove["status"], "completed", remove.get("error"))
+        self.assertEqual(empty["result"]["items"], [])
+        self.assertEqual(run["tool_directory_revision"], 2)
+        initial = self.peer.models[0]["tools"]
+        names = {t["function"]["name"] for t in initial}
+        self.assertTrue({"refresh_context", "search_tools"} <= names)
+        self.assertNotIn("refresh_tools", names)
+        self.assertTrue(all(m["tools"] == initial for m in self.peer.models))
+
+    def test_reselect_workspace_preserves_only_still_authorized_direct_tools(self):
+        home = {"instance": self.instance, "workspace_ref": "home"}
+        sid = self.app.api(
+            "POST", "sessions", {"agent_id": "primary", "workspace": home}
+        )["id"]
+        read = ("local_read_file", {"path": "file.txt"})
+
+        def select(workspaces):
+            self.app.api("PATCH", "sessions/" + sid, {"workspaces": workspaces})
+            return "refresh_context", {"scopes": ["tools"]}
+
+        def restrict():
+            self.app.api(
+                "PATCH", "agents/primary", {"workspace_code_mode_only": True}, "admin-token"
+            )
+            return read
+
+        self.peer.steps = [
+            lambda: select([]), read,
+            lambda: select([home]), read,
+            restrict,  # Enforce live revocation even before the next refresh.
+            lambda: select([]), lambda: select([home]), read,
+            ("search_tools", {"query": "local_read_file"}),
+        ]
+        rid = self.app.send(sid, "reselect the workspace")["run_id"]
+        run = self.app.wait(rid, timeout=15)
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        calls = self.app.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual(
+            [c["status"] for c in calls],
+            [
+                "completed", "failed", "completed", "completed", "failed",
+                "completed", "completed", "failed", "completed",
+            ],
+            [(c["tool_id"], c.get("error")) for c in calls],
+        )
+        self.assertEqual([c["action"] for c in self.peer.calls], ["read_file_home"])
+        self.assertFalse(calls[-1]["result"]["items"][0]["direct"])
+        initial = self.peer.models[0]["tools"]
+        self.assertIn("local_read_file", {t["function"]["name"] for t in initial})
+        self.assertTrue(all(m["tools"] == initial for m in self.peer.models))
+
     def test_pre_authorized_install_does_not_expand_user_access(self):
+        self.peer.steps[2] = ("refresh_context", {"scopes": ["tools"]})
         grants = {
             "toolsets": [self.manager],
             "tools": [self.browser + "." + k for k in ACTION_NAMES],
@@ -238,6 +311,9 @@ class InstallRefresh(unittest.TestCase):
         rid = self.app.send(self.sid, "install Browser")["run_id"]
         run = self.app.wait(rid, ("waiting", "failed", "completed"), timeout=15)
         self.assertEqual(run["status"], "completed", run.get("error"))
+        calls = self.app.api("GET", f"runs/{rid}/tool-calls")
+        refresh = next(c for c in calls if c["tool_id"] == "refresh_context")
+        self.assertEqual(refresh["result"]["scopes"], ["tools"])
         self.assertEqual(
             [r["action"] for r in self.peer.calls],
             ["plan_install", "install_app", "create_session", "open_tab"],

@@ -28,9 +28,11 @@ impl Catalog {
             return Err("forbidden: outside resource scope".into());
         }
         let old = self.get_agent(owner, false, key)?;
+        let mut visible = old.clone();
+        management::redact(&mut visible);
         if action == "read_file" {
             return Ok(
-                json!({"content":serde_yaml::to_string(&old).map_err(err)?,"revision":old["revision"],"path":path}),
+                json!({"content":serde_yaml::to_string(&visible).map_err(err)?,"revision":old["revision"],"path":path}),
             );
         }
         if action != "write_file" {
@@ -40,29 +42,62 @@ impl Catalog {
         if old["revision"] != expected {
             return Err("conflict: stale revision".into());
         }
-        let mut doc: Value = serde_yaml::from_str(string(args, "content")?).map_err(err)?;
-        for field in [
-            "id",
-            "kind",
-            "template",
-            "owner",
-            "grants",
-            "allowed_workspaces",
-            "workspace_policy",
-        ] {
-            if doc[field] != old[field] {
-                return Err(format!("forbidden: protected {field}"));
+        let doc: Value = serde_yaml::from_str(string(args, "content")?).map_err(err)?;
+        let object = doc
+            .as_object()
+            .ok_or("invalid: expected agent definition")?;
+        let mut patch = json!({});
+        // A full-file submission must preserve every protected or redacted field.
+        for field in visible
+            .as_object()
+            .unwrap()
+            .keys()
+            .chain(object.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            if doc.get(field) == visible.get(field) {
+                continue;
+            }
+            if !object.contains_key(field) || old.get(field) != visible.get(field) {
+                return Err(format!("forbidden: cannot remove or replace {field}"));
+            }
+            if field == "instructions" {
+                let mut check = old["instructions"].clone();
+                check["self"] = doc["instructions"]["self"].clone();
+                if doc["instructions"] != check {
+                    return Err("forbidden: protected owner instructions".into());
+                }
+                patch["instructions"] = json!({"self":check["self"]});
+            } else {
+                patch[field] = doc[field].clone();
             }
         }
-        if !doc.is_object() {
-            return Err("invalid: expected agent definition".into());
+        if patch == json!({}) {
+            return Ok(json!({"path":path,"revision":expected}));
         }
-        self.validate_agent(&doc, Some(&old))?;
-        doc.as_object_mut().unwrap().remove("revision");
-        let p = self.agent_path(key)?;
-        let result = Self::save_locked(c, "agent", key, Some(expected), Some((&p, None)), || {
-            Ok(doc)
-        })?;
+        let fields: Vec<_> = entry
+            .get("fields")
+            .map(|v| array(v).filter_map(Value::as_str).collect())
+            .unwrap_or_else(|| {
+                vec![
+                    "name",
+                    "description",
+                    "instructions.self",
+                    "tools",
+                    "default_workspaces",
+                    "default_services",
+                    "extensions",
+                ]
+            });
+        let next = self.limited_patch(&old, &patch, &fields, false)?;
+        let result = Self::save_agent_locked(
+            c,
+            key,
+            Some(expected),
+            &self.agent_path(key)?,
+            next,
+            json!({"source":"ra-home","principal":entry["principal"],"fields":management::receipt(&old,&patch)["effective"]}),
+        )?;
         Ok(json!({"path":path,"revision":result["revision"]}))
     }
 }

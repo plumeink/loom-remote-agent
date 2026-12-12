@@ -3,7 +3,7 @@ use loom_core::db::TransactionBehavior;
 
 const WEBUI_MANIFEST: &str = include_str!("bundled/webui/plugin.yaml");
 const WEBUI_ENTRYPOINT: &str = include_str!("bundled/webui/plugin.lua");
-const WEBUI_VERSION: &str = "1.14.1";
+const WEBUI_VERSION: &str = "1.15.0";
 const WEBUI_1_2_ASSETS: &[&str] = &[
     "index.html",
     "app.css",
@@ -348,7 +348,7 @@ impl Catalog {
                 json!([WEBUI_1_9_ASSETS, WEBUI_1_10_ADDITIONS].concat()),
             ),
             Some(version @ ("1.11.0" | "1.12.0")) => (version, json!(WEBUI_1_11_ASSETS)),
-            Some(version @ ("1.13.0" | "1.14.0")) => (version, webui_1_13_assets()),
+            Some(version @ ("1.13.0" | "1.14.0" | "1.14.1")) => (version, webui_1_13_assets()),
             _ => return Ok(()),
         };
         let legacy = self.home.join("packages/webui").join(version);
@@ -538,6 +538,7 @@ mod tests {
     #[test]
     fn official_webui_upgrade_preserves_disabled_instances_and_owner_scope() {
         for (version, assets) in [
+            ("1.14.1", webui_1_13_assets()),
             ("1.14.0", webui_1_13_assets()),
             ("1.13.0", webui_1_13_assets()),
             ("1.12.0", json!(WEBUI_1_11_ASSETS)),
@@ -679,13 +680,16 @@ mod tests {
             ("1.13.0", Some("plugin.lua")),
             ("1.13.0", None),
             ("1.14.0", None),
+            ("1.14.1", Some("plugin.yaml")),
+            ("1.14.1", Some("plugin.lua")),
+            ("1.14.1", None),
         ] {
             let home = tempfile::tempdir().unwrap();
             let legacy = home.path().join("packages/webui").join(version);
             let mut manifest: Value = serde_yaml::from_str(WEBUI_MANIFEST).unwrap();
             manifest["version"] = json!(version);
             manifest["webui"]["assets"] = match version {
-                "1.13.0" | "1.14.0" => webui_1_13_assets(),
+                "1.13.0" | "1.14.0" | "1.14.1" => webui_1_13_assets(),
                 "1.11.0" | "1.12.0" => json!(WEBUI_1_11_ASSETS),
                 "1.10.0" => json!([WEBUI_1_9_ASSETS, WEBUI_1_10_ADDITIONS].concat()),
                 _ => json!(WEBUI_1_9_ASSETS),

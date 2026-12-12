@@ -3,6 +3,7 @@ Only model output is synthetic. Set LOOM_REDIS_URL and optionally LOOM_DATABASE_
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -32,6 +33,45 @@ def scenario(bundle, root):
     os.environ["LOOM_MODEL_ROUTES"] = json.dumps(
         {"fixture": {"model": "test", "base_url": source}}
     )
+    release = {
+        "package": "proof-tools",
+        "version": "1",
+        "code": "return function(loom) end",
+    }
+    digest = hashlib.sha256(
+        json.dumps(release, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    policy = root / "management.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "caller_agents": ["manager"],
+                "agents": ["research", "assistant"],
+                "actions": [
+                    "create_agent",
+                    "get_agent",
+                    "list_agents",
+                    "update_agent",
+                    "list_sessions",
+                    "get_run",
+                    "list_events",
+                    "list_runs",
+                    "install_plugin",
+                    "get_plugin",
+                    "update_plugin",
+                ],
+                "packages": ["proof-tools"],
+                "plugins": ["proof-tools"],
+                "source_digests": {"proof-tools": {"1": digest}},
+                "fields": ["description", "enabled"],
+                "allow_created_agents": True,
+                "read_fields": ["description"],
+                "delegate": {
+                    "self_management": {"enabled": True, "fields": ["description"]}
+                },
+            }
+        )
+    )
     args = argparse.Namespace(
         state=root,
         workspace=root / "projects",
@@ -40,6 +80,8 @@ def scenario(bundle, root):
         ois_port=free_port(),
         role="native",
         reuse_oi=False,
+        ra_management=policy,
+        ra_home=True,
     )
     base = "http://" + args.bind + "/api/"
 
@@ -61,7 +103,7 @@ def scenario(bundle, root):
         except HTTPError as exc:
             raise AssertionError((path, exc.code, exc.read()[:256])) from exc
 
-    def invoke(session, action, args):
+    def run_calls(session, action, args):
         event = api("events", {"content": "use " + json.dumps([action, args])})
         run_id = api(
             "events/" + event["id"] + "/deliveries",
@@ -77,18 +119,190 @@ def scenario(bundle, root):
         outcome = eventually(terminal, timeout=65)
         calls = api("runs/" + run_id + "/tool-calls")
         assert outcome["status"] == "completed", outcome.get("error")
+        return calls
+
+    def invoke(session, action, args):
+        calls = run_calls(session, action, args)
         assert all(c["status"] == "completed" for c in calls), [
             (c["tool_id"], c.get("error")) for c in calls
         ]
         assert calls[-1]["external_dispatch"]["transport"] == "core"
         return calls[-1]["result"]["structuredContent"]
 
+    def replica(stack):
+        # Independent process and HOME, same deployment, peer and backend.
+        if not os.getenv("LOOM_DATABASE_URL"):
+            return base
+        state = root / "ra"
+        env = {**os.environ, **json.loads((state / "env.json").read_text())}
+        env["LOOM_HOME"] = str(root / "replica-home")
+        env["OI_LINK_REDIS"] = os.getenv("LOOM_PEER_REDIS_URL", env["LOOM_REDIS_URL"])
+        bind = "127.0.0.1:" + str(free_port())
+        deploy.client(stack, state, bundle, env, bind, False)
+        return "http://" + bind + "/api/"
+
+    def management(peer, project_sid):
+        def visible():
+            services = api("catalog/toolsets")
+            assert not any(s.get("service") == "ra-home" for s in services)
+            return next(
+                (
+                    s
+                    for s in services
+                    if s.get("service") == "remote-agent" and s.get("ready")
+                ),
+                None,
+            )
+
+        service = eventually(visible)
+        ts = service["id"]
+        assert sorted(service["members"]) == [
+            ts + "." + a for a in sorted(json.loads(policy.read_text())["actions"])
+        ]
+        api("agents", {"id": "research", "name": "Research", "description": "before"})
+        revision = api("agents/research")["revision"]
+
+        def manager(aid):
+            api(
+                "agents",
+                {
+                    "id": aid,
+                    "tools": [{"toolset": ts}],
+                    "grants": {"toolsets": [ts]},
+                    "default_services": [],
+                },
+            )
+            return api(
+                "sessions", {"agent_id": aid, "services": [ts], "workspaces": []}
+            )["id"]
+
+        sid = manager("manager")
+
+        def check_replica(path):
+            return deploy.api(peer, path, (root / "ra/admin-token").read_text())
+
+        found = run_calls(sid, "search_tools", {"query": "remote-agent_list_agents"})
+        assert "remote-agent_list_agents" in str(found[0]["result"]), found[0].get(
+            "error"
+        )
+        assert any(
+            c["tool_id"] == ts + ".list_agents" and "research" in str(c.get("result"))
+            for c in found
+        ), [(c["tool_id"], c.get("error")) for c in found]
+        assert all(
+            not t["function"]["name"].startswith("remote-agent_")
+            for t in model.models[-1]["tools"]
+        )
+
+        def call(session, action, extra=""):
+            code = f"return tools.call('remote-agent_{action}', {{agent_id='research'{extra}}})"
+            calls = run_calls(session, "code_exec", {"code": code})
+            assert calls[0]["external_dispatch"]["transport"] == "core"
+            return calls
+
+        calls = call(sid, "get_agent")
+        assert "Research" not in str(calls[0].get("result"))
+        assert "before" in str(calls[0].get("result")) and revision in str(
+            calls[0]["result"]
+        ), [(c["tool_id"], c.get("error"), str(c.get("result"))[:260]) for c in calls]
+        edit = f",expected_revision='{revision}',patch={{description='after'}}"
+        call(manager("unauthorized"), "update_agent", edit)
+        call(
+            sid,
+            "update_agent",
+            f",expected_revision='{revision}',patch={{name='denied'}}",
+        )
+        assert api("agents/research")["revision"] == revision
+        calls = call(sid, "update_agent", edit)
+        research = api("agents/research")
+        assert (
+            research["description"] == "after" and research["revision"] != revision
+        ), [(c["tool_id"], c.get("error"), str(c.get("result"))[:260]) for c in calls]
+        created = run_calls(
+            sid,
+            "code_exec",
+            {
+                "code": "return tools.call('remote-agent_create_agent', {name='Fresh',spec={description='Assigned'}})"
+            },
+        )
+        fresh = next((a for a in api("agents") if a["name"] == "Fresh"), None)
+        assert fresh and fresh["id"] in str(created[0]["result"]), [
+            (c["tool_id"], c.get("error")) for c in created
+        ]
+        assert api("agents/" + fresh["id"])["self_management"] == {
+            "enabled": True,
+            "fields": ["description"],
+        }
+        read = run_calls(
+            sid,
+            "code_exec",
+            {
+                "code": f"return tools.call('remote-agent_get_agent', {{agent_id='{fresh['id']}'}})"
+            },
+        )
+        assert "Assigned" in str(read[0]["result"])
+        assert check_replica("agents/research")["revision"] == research["revision"]
+        assert check_replica("agents/" + fresh["id"])["name"] == "Fresh"
+        rid = next(
+            r["id"] for r in check_replica("runs") if r["session_id"] == project_sid
+        )
+        for action, selection, expected in (
+            ("list_sessions", "agent_id='assistant'", project_sid),
+            ("list_runs", f"session_id='{project_sid}'", rid),
+            ("list_events", f"run_id='{rid}'", rid),
+            ("get_run", f"run_id='{rid}'", project_sid),
+        ):
+            code = f"return tools.call('remote-agent_{action}', {{{selection}}})"
+            calls = run_calls(sid, "code_exec", {"code": code})
+            assert expected in str(calls[0].get("result")), [
+                (c["tool_id"], c.get("error"), str(c.get("result"))[:260])
+                for c in calls
+            ]
+        # Only the pinned source may be installed. A separate, revisioned
+        # update is needed to enable the new instance.
+        source_table = ",".join(f"{k}={v!r}" for k, v in release.items())
+        install = (
+            "return tools.call('remote-agent_install_plugin', {package='proof-tools',version='1',source={"
+            + source_table
+            + "}})"
+        )
+        run_calls(
+            sid,
+            "code_exec",
+            {"code": install.replace("function(loom)", "function(other)")},
+        )
+        assert not any(p["id"] == "proof-tools" for p in check_replica("plugins"))
+        result = run_calls(sid, "code_exec", {"code": install})
+        assert "proof-tools" in str(result[0].get("result")), [
+            (c["tool_id"], c.get("error")) for c in result
+        ]
+        plugin = check_replica("plugins/proof-tools")
+        assert plugin["enabled"] is False
+        enable = (
+            "return tools.call('remote-agent_update_plugin', {instance_id='proof-tools',patch={enabled=true},expected_revision='"
+            + plugin["revision"]
+            + "'})"
+        )
+        result = run_calls(sid, "code_exec", {"code": enable})
+        assert check_replica("plugins/proof-tools")["enabled"] is True, [
+            (c["tool_id"], c.get("error"), str(c.get("result"))[:180]) for c in result
+        ]
+        if peer != base:
+            print(
+                "Agent changes and Session/Run/Event reads verified with two server processes on PostgreSQL",
+                flush=True,
+            )
+        print(
+            "Scoped Remote Agent Service discovery, Code Mode call and caller/field restrictions verified",
+            flush=True,
+        )
+
     def home(action, **kwargs):
         env = json.loads((root / "ra/env.json").read_text())
         data = deploy.api(
             env["LOOM_OI_LOCAL_URL"],
             "/api/v1/exec",
-            env["OI_ACCESS"],
+            (root / "ois/home-token").read_text(),
             {
                 "service": "ra-home",
                 "action": action,
@@ -118,6 +332,8 @@ def scenario(bundle, root):
         secondary.state = other
         secondary.bind = "127.0.0.1:" + str(free_port())
         secondary.reuse_oi = True
+        secondary.ra_home = False
+        secondary.ra_management = None
         with patch.dict(os.environ, overrides), ExitStack() as reuse:
             # Isolated RA should use its own SQLite event queue when its
             # operator supplies only the external OIS pairing.
@@ -271,6 +487,7 @@ def scenario(bundle, root):
                 "Withdrawal and restart preserved project IDs, choices and files",
                 flush=True,
             )
+            management(replica(stack), parallel["id"])
     finally:
         model.shutdown()
         model.server_close()

@@ -6,7 +6,13 @@
 
 - 另一台设备只需安装 OIC，指定 OIS 并确认管理范围。独立 OIC 内置 `oic` 管理 App，OIS 按批准范围自动发布该 Host 的管理 Service。没有 Registry、Shell 或工作区时，获准的 Agent 也能通过它从可信地址安装第一个应用。Registry 按需配在目标机。
 - 用户明确要求安装并使用时，展示一次完整计划。已有授权覆盖时自动执行，否则由有权者确认相应差额。OIC 可按应用声明代申请发布，OIS 核对真实登记、发布权和消费权。RA 按批准范围把实际成员纳入指定 Agent 的可用范围，只自动选入发起 Session，不改默认值、其他会话或其他 Agent。仅安装或发现不能代替使用授权。
-- Agent 调用内置 `refresh_tools()` 后，在同一 Run 的下一次模型调用中检索获准的新工具。原调用、审批和委托仍按原目录核对。用 [Windows 安装 Browser 并打开 GitHub](../../../spec/goals/oi-http-workspaces.md#windows-bundle)验证接入、发布、授权、刷新到使用的完整过程。
+- Agent 调用内置 `refresh_context({"scopes":["tools"]})` 后，在同一 Run 的下一次模型调用中检索获准的新工具。原调用、审批和委托仍按原目录核对。用 [Windows 安装 Browser 并打开 GitHub](../../../spec/goals/oi-http-workspaces.md#windows-bundle)验证接入、发布、授权、刷新到使用的完整过程。
+
+## 让 Agent 管理 RA
+
+Agent 查看或调整自己的配置使用 RA 内置 `loom.self`。需要管理其他 Agent、会话、运行或插件时，选用 RA 已通过 OI 发布的 `remote-agent` Service。沿用普通 Service 的权限、默认选择和按需发现机制。只要交办能力时可以单独开放 `call_agent`。
+
+项目工作区继续管理代码与文件。`ra-home` 只为明确按文件维护配置的场景提供受限视图，和 WebUI、管理工具共用同一份修订。默认不把它装配给模型。改自己的配置不依赖工作区、OIS 或 Shell。[接入与验收](../../../spec/goals/agent-management.md)
 
 ## 工作区与普通 Service
 

@@ -9,6 +9,8 @@ pub(crate) fn initialize_shared_schema(c: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS oi_active_run ON oi_active(run_id);
         CREATE INDEX IF NOT EXISTS oi_active_due ON oi_active(peer,next_check);
         CREATE TABLE IF NOT EXISTS oi_delegates(seq INTEGER PRIMARY KEY,parent_id TEXT NOT NULL,child_id TEXT NOT NULL,body TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,UNIQUE(parent_id,child_id));
+        CREATE TABLE IF NOT EXISTS oi_management_grants(owner TEXT NOT NULL,scope TEXT NOT NULL,agent TEXT NOT NULL,PRIMARY KEY(owner,scope,agent));
+        CREATE TABLE IF NOT EXISTS oi_refresh_tasks(instance TEXT PRIMARY KEY,token TEXT NOT NULL,ready_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS oi_occasions(owner TEXT NOT NULL,scope TEXT NOT NULL,sid TEXT NOT NULL,PRIMARY KEY(owner,scope));
         CREATE TABLE IF NOT EXISTS oi_core_links(instance TEXT PRIMARY KEY,config TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS oi_executor_grants(plugin TEXT PRIMARY KEY,instance TEXT NOT NULL UNIQUE,
@@ -17,12 +19,16 @@ pub(crate) fn initialize_shared_schema(c: &Connection) -> Result<()> {
             owner TEXT NOT NULL,parent TEXT,doc TEXT NOT NULL,UNIQUE(kind,id));
         CREATE INDEX IF NOT EXISTS objects_scope ON objects(owner,kind,parent,seq);
         CREATE INDEX IF NOT EXISTS runs_by_system_prompt ON objects(owner,json_extract(doc,'$.system_prompt_event_id'),seq) WHERE kind='run';
+        CREATE INDEX IF NOT EXISTS calls_by_instruction ON objects(owner,json_extract(doc,'$.instruction_event_id'),parent) WHERE kind='model_call' AND json_extract(doc,'$.instruction_event_id') IS NOT NULL;
         CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY,event_id TEXT NOT NULL UNIQUE,
             published INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS catalog_current(kind TEXT NOT NULL,id TEXT NOT NULL,rev TEXT NOT NULL,PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS catalog_versions(kind TEXT NOT NULL,id TEXT NOT NULL,rev TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(kind,id,rev));
         CREATE TABLE IF NOT EXISTS agent_prompt_heads(owner TEXT NOT NULL,agent_id TEXT NOT NULL,event_id TEXT NOT NULL,
-            PRIMARY KEY(owner,agent_id));")?;
+            PRIMARY KEY(owner,agent_id));
+        CREATE TABLE IF NOT EXISTS run_instruction_refresh(
+            owner TEXT NOT NULL,run_id TEXT NOT NULL,event_id TEXT NOT NULL,position INTEGER,
+            PRIMARY KEY(owner,run_id));")?;
     Ok(())
 }
 
@@ -50,7 +56,7 @@ pub(crate) fn record_agent_prompt(c: &Connection, agent: &Value) -> Result<()> {
         owner,
         "agent.system_prompt_updated",
         json!({
-            "agent_id":agent_id, "agent_revision":agent["revision"], "content":content,
+            "agent_id":agent_id, "agent_revision":agent["revision"], "content":content, "instructions":agent["instructions"],
             "previous_event_id":previous.map(|(id,_)| id)
         }),
     )?;
@@ -110,12 +116,33 @@ pub(super) fn bind_model_prompt(c: &Connection, run: &Value, call: &mut Value) -
     let Some(messages) = call["messages"].as_array() else {
         return Ok(());
     };
+    let update = messages
+        .iter()
+        .find(|m| m["role"] == "system" && m["source"] == "instruction_refresh");
+    let instruction_id = if let Some(update) = update {
+        let id = field(update, "source_event_id")?;
+        // Only pin the anchor after the exact request was committed. During
+        // progress sampling an outstanding provider tool pair may still be open.
+        if call["reason"] != "progress"
+            && let Some(position) = update["position"].as_i64()
+        {
+            c.execute("UPDATE run_instruction_refresh SET position=? WHERE owner=? AND run_id=? AND event_id=? AND position IS NULL",
+                params![position,owner,rid,id])?;
+        }
+        Some(json!(id))
+    } else {
+        None
+    };
     // The builder omits the system role when the effective prompt is empty.
     let content = messages
         .iter()
-        .find(|m| m["role"] == "system")
+        .find(|m| m["role"] == "system" && m["source"] != "instruction_refresh")
         .and_then(|m| m["content"].as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
+    if let Some(id) = instruction_id {
+        call["instruction_event_id"] = id;
+    }
     let last: Option<String> = c
         .query_row(
             "SELECT json_extract(doc,'$.system_prompt_event_id') FROM objects
@@ -127,7 +154,7 @@ pub(super) fn bind_model_prompt(c: &Connection, run: &Value, call: &mut Value) -
         .flatten();
     let previous_id = last.as_deref().or(run["system_prompt_event_id"].as_str());
     if let Some(previous) = previous_id
-        && load(c, owner, "event", previous)?["content"].as_str() == Some(content)
+        && load(c, owner, "event", previous)?["content"].as_str() == Some(content.as_str())
     {
         call["system_prompt_event_id"] = json!(previous);
         return Ok(());
@@ -157,8 +184,10 @@ impl Store {
             let runs = match derived_run {
                 Some(id) => vec![load(c, owner, "run", &id)?],
                 None => fetch_many(c, "SELECT doc FROM objects WHERE owner=? AND kind='run'
-                         AND json_extract(doc,'$.system_prompt_event_id')=? ORDER BY seq",
-                         params![owner, event_id])?,
+                         AND (json_extract(doc,'$.system_prompt_event_id')=? OR id IN
+                         (SELECT parent FROM objects WHERE owner=? AND kind='model_call'
+                         AND json_extract(doc,'$.instruction_event_id')=?)) ORDER BY seq",
+                         params![owner,event_id,owner,event_id])?,
             };
             Ok(Value::Array(runs))
         })

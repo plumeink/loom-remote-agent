@@ -35,12 +35,13 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 
 ### RA 内置工具与 OI 执行的边界
 
-**目标契约，待实现。** 按操作实际管理的对象划分职责。`direct` 和 Code Mode 描述模型怎样发起调用，不能决定调用在哪里执行或扩大权限。
+按操作实际管理的对象划分职责。`direct` 和 Code Mode 描述模型怎样发起调用，不能决定调用在哪里执行或扩大权限。
 
 | 操作 | 执行与授权 |
 | --- | --- |
-| 管理 RA 的 Agent、Session、上下文、Note、Goal 和插件资源 | RA 按当前身份、资源范围及工具绑定提供内置能力。只操作 RA 自身资源时无需 OIS。插件管理权不附带对宿主文件和进程的访问权。 |
-| `search_tools` 与 [`refresh_tools()`](oi-http-workspaces.md#refresh-tools) | 前者检索本轮目录，后者无参数，由 RA 复核当前 Session 已批准的范围并返回刷新结果。刷新成功后原 Run 从下一次 ModelCall 使用新目录。新增的普通成员通过搜索和 Code Mode 使用，保持原 `direct` 列表稳定。刷新不能替代配对、选用 Service 或审批。[在途调用规则](../architecture/runtime.md#run-tool-refresh) |
+| 当前 Agent 的定义、上下文、会话历史、Note 和 Goal | RA 按当前身份和授权提供内置能力。[`loom.self`](agent-management.md#self) 只作用于当前 Agent，维护自身无需连接 OIS。 |
+| 管理其他 Agent、指定会话、运行与共享资源 | Agent 使用按需发布的 [`remote-agent` Service](agent-management.md#actions)。WebUI/API 与内置工具复用 RA 的资源校验。插件管理权不附带宿主文件和进程访问权。 |
+| `search_tools` 与 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) | 前者检索本轮目录，后者按[刷新范围](agent-management.md#refresh-context)工作。只刷新工具时，由 RA 复核当前 Session 已批准的范围并返回刷新结果。刷新成功后原 Run 从下一次 ModelCall 使用新目录。新增的普通成员通过搜索和 Code Mode 使用，保持原 `direct` 列表稳定。刷新不能替代配对、选用 Service 或审批。[在途调用规则](../architecture/runtime.md#run-tool-refresh) |
 | 文件工具、Shell、外部 MCP 与模型提交的程序 | RA 按原 ToolCall 记录授权及绑定，经 OI 交给目标实现。即便 `code_exec` 是模型的直接入口，程序仍由 [Code Mode OIApp](../architecture/oi-integration.md#code-mode) 执行。若目标是 RA HOME，文件调用也经过 OIS，由 RA 自己提供受限文件契约。 |
 
 ### 首版插件与工具接入约定
@@ -55,7 +56,7 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 | 外部操作恢复 | 工具适配器声明首次受理回执丢失后，外部服务支持哪些查询或幂等重试方式。宿主对原生和 Code Mode 调用使用同一套[恢复规则](#外部工具的恢复能力)。 |
 | MCP 与自定义 Lua | MCP 插件按连接发现并登记远端操作，独立及随包 Lua 工具按来源登记处理函数。[工具来源契约](tool-sources.md) |
 | OI Service 接入 | 目标契约按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [旧版单选契约](oi-http-workspaces.md#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md) |
-| 系统指令 | Agent 持有基础 system prompt。工具、工具集及其他插件可注册、刷新、撤出 section。Session 创建时形成初始指令，后续每次模型调用前核对变化 |
+| 系统指令 | Run 受理时绑定 Agent 的所有者指令和自写指令。工具、工具集及其他插件可注册、刷新、撤出 section，后续每次模型调用前核对 section 的变化 |
 | 压缩和分支 | 官方能力覆盖上下文压缩和 `branch`。压缩需要保留对所覆盖历史的追溯；分支从指定历史位置产生独立 Session，可引用原 Event。父 Run 中已经派发的工具及其迟到结果仍按原调用关联 |
 
 Tool 和 Toolset 的具体登记字段、Code Mode 脚本语言、扩展点名称、官方组件的独立分包均可在实现设计中细化。分支切点与压缩复用可对照[归档中的分支契约](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#session-branch)和[压缩流程](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#context-compaction)。
@@ -122,18 +123,18 @@ Tool 和 Toolset 的具体登记字段、Code Mode 脚本语言、扩展点名�
 
 ## Agent 操作 harness
 
-普通模板（`standard`）的日常查询、创造者模板（`creator`）的获准自管理及真实调用验证属于首版要求。模板内的工具绑定由宿主核验权限。下表同时列出其他资源操作和 Run 内按需开启工具的候选方案。模板相关的工具名、Toolset 名、键名和具体 HTTP 路由仍可细化。
+当前 Agent 操作本身和经 OI 管理 RA 的工具清单、权限及迁移以[管理契约](agent-management.md)为准。日常工具与扩展开发独立组合。
 
-| 能力 | 候选入口 | 应能演示的行为 |
+| 能力 | 入口 | 应能演示的行为 |
 | --- | --- | --- |
-| 普通模板的日常工具 | `agents.get`、`sessions.history()`、`events.search(scope: current_agent_inbox)` 和三个 Note 工具 | 查自身定义、读当前 Session 已获准的历史、查直接投给当前 Agent 的事件，并能按权限写、搜、读当前 Session 的 Note。查询身份和作用域由宿主绑定，历史复用上下文条目读取。[Note 契约](#notes) |
-| 创造者模板的自管理 | 在日常工具上增加下列自检、文档和插件管理工具，以及 `agents.update`、`settings.get/update`、`context.preview` | 在获准范围提交含 manifest 和 Lua 的插件新版本并启停，修改自身指令与工具绑定，读写获准的实例设置，试算上下文。真实工具调用仍经过派发时的授权检查。 |
-| 查实例和读指南 | `harness.inspect`、`harness.docs` | 先查当前版本可见的工具或扩展点，再按引用读匹配的示例。官方和第三方插件可在 manifest 登记随包文档，安装时建索引，查阅文档独立于是否已开启该工具集 |
-| 按需开启工具（候选） | `tool_access.activate`，Agent 绑定上的 `activation` | Agent 声明可常开或按需开的 Tool/Toolset，获准的临时开启只作用于本 Run。此候选能力独立于刷新，`refresh_tools()` 不开启未选工具集。 |
-| 管理和验证扩展 | `plugins.get/install/set_enabled`、`context.preview` | 读回插件源码与版本，修订、安装到获准范围并停用。可拿历史样本只读试算组装结果，再通过正式运行记录核实实际出站输入。安装包本身不会扩大调用权限 |
-| 会话、设置与 Note | `sessions.create/branch`、`agents.get/update`、`settings.get/update`、`write_note`、`search_notes`、`read_note` | 创建独立 Session 后可选择是否交办。授权的 Agent 可写笔记、按描述检索，或从工具结果的引用读回原文。[Note 契约](#notes) |
+| 日常查询 | `sessions.history()`、`events.search(scope: current_agent_inbox)`、`write_note`、`search_notes`、`read_note` | 从调用上下文绑定身份，回看当前会话历史或直接收件，并按权限使用 [Note](#notes)。 |
+| 当前 Agent | `loom.self` | 查看自己，按字段授权调整配置、预览、恢复与刷新。 |
+| RA 管理 | `remote-agent` 的获准 Service 成员 | 按操作和目标独立授权，允许只交办、只查询或开放限定的修改。 |
+| 查实例和读指南 | `harness.inspect`、`harness.docs` | 查询可见版本和匹配的扩展指南。查阅文档独立于安装和启用权限。 |
+| 开发与验证扩展 | 授权的插件开发工具与实例管理操作 | 提交获准的版本，通过真实调用核对实际执行的插件、版本及结果。旧绑定见[迁移规则](agent-management.md#migration)。 |
+| 按需开启工具（候选） | `tool_access.activate`、绑定上的 `activation` | 临时开启只作用于本 Run。`refresh_context({"scopes":["tools"]})` 不开启未选工具集。 |
 
-首版示例中，用户要求创造者给自己添加提取 CI 错误码的工具。创造者先查实例和匹配版本的开发文档，提交并启用插件版本，再绑定到自身。确认工具进入目录后，对已有 Note 实际提取 `E421`，以 ToolCall 核对执行版本及结果。停用后立即禁止新派发。[模板配置](home.md#agent-templates) · [真实工具调用验收](../goals/v1.md#agent-template-acceptance)
+[模板配置](home.md#agent-templates) · [真实工具调用验收](../goals/v1.md#agent-template-acceptance)
 
 ## 完整评审索引
 

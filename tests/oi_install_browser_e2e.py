@@ -76,7 +76,7 @@ class Fixture(BaseHTTPRequestHandler):
                     },
                 )
         elif n == 3:
-            step = ("refresh_tools", {})
+            step = ("refresh_context", {"scopes": ["tools"]})
         elif n == 4:
             step = ("search_tools", {"query": "browser"})
         elif n == 5 and "browser_open_tab" in content:
@@ -437,7 +437,7 @@ def run(args, folder, stack):
     )
     if args.native:
         dispatched = [
-            c for c in calls() if c["tool_id"] not in ("refresh_tools", "search_tools")
+            c for c in calls() if c["tool_id"] not in ("refresh_context", "search_tools")
         ]
         assert all(c["external_dispatch"]["transport"] == "core" for c in dispatched)
         installs = [c for c in dispatched if c["tool_id"].endswith(".install_app")]

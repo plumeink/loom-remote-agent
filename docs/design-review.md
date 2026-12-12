@@ -13,7 +13,7 @@
 | 问题 | 入口 |
 | --- | --- |
 | 有哪些领域对象，怎么关联？ | [领域模型](#domain) |
-| 普通 Agent 能查哪些资料？创造者如何给自己添加工具并验证？ | [Agent 模板与配置](spec/reference/home.md#agent-templates) · [真实调用验收](spec/goals/v1.md#agent-template-acceptance) |
+| Agent 能查看或修改自己的哪些字段？怎样管理其他 Agent？ | [Agent 管理目标](spec/goals/agent-management.md) · [自我管理与 OI 管理契约](spec/reference/agent-management.md) · [模板与配置](spec/reference/home.md#agent-templates) |
 | 客户端和插件能调用哪些 HTTP 接口？ | [REST API](#rest) |
 | 官方提供哪些插件或能力，每个包和实例什么样？ | [官方能力清单](#official) · [逐插件文件布局与配置](#packages) |
 | 开发者在哪一步扩展宿主？ | [扩展点](#extensions) |
@@ -127,7 +127,7 @@
 | 接入契约已有设计，交付形态待定 | `mcp`、`skills` | 连接 MCP Server 并导入工具。按需展示 Skill 简介和正文。 |
 | 官方实现分工候选 | `dispatch`、`http-source`、`timer-source` | 管理投递安排和求值、适配外部请求、提供时间触发。Rust 宿主负责持久入箱及推进。 |
 | 结果预览插件候选 | `tool-results` | 选择工具结果的上下文预览。文本 Note 的持久化由宿主负责。 |
-| 创造者自管理能力已定，分包候选 | `harness-admin` | 提供实例自检、随包文档和获准的管理工具，支持创造者为自己增加工具并实际调用。 |
+| 旧分包候选 | `harness-admin` | 保留实例自检与随包文档的分包示例。自我管理归 RA，Agent 管理其他 Agent 或共享配置须经获授的 OI Service。 |
 
 Agent 定义、Run 状态机、存储、权限、模型执行器、工具分派器与回执路由均有宿主职责。独立 HOME Tool 可以由工具管理插件装载。Task 与用量统计是演示扩展机制的例子，Webhook 是可扩展的来源示例，独立判断目标是否正确的 outcome 插件暂缓。[官方能力归档](goal-shaping/archive/loom-agent/2026-11-23-initial/overview.md#official-plugins) · [插件与宿主边界](spec/architecture/runtime.md#rust-宿主与-lua-插件)
 
@@ -171,10 +171,11 @@ Agent 定义、Run 状态机、存储、权限、模型执行器、工具分派�
 | Dispatch | `dispatch.submit`、`dispatch.list`、`dispatch.get`、`dispatch.update`、`dispatch.deliveries` | 提交、列出、读或改安排，包括暂停、恢复和取消，查看实际投递。 |
 | Dispatch | `dispatch.preview`、`dispatch.evaluations` | 只读试算投递规则，查正式触发用的规则版本及结果。 |
 | 来源管理 | `dispatch.sources.types`、`dispatch.sources.list`、`dispatch.sources.get`、`dispatch.sources.create`、`dispatch.sources.update` | 发现可配置的来源类型，管理获准的来源实例。 |
-| 自管理与文档 | `harness.inspect`、`harness.docs` | 查看当前实例真正可用的能力、版本与契约，按主题或引用读取匹配版本的文档。 |
+| 实例与文档 | `harness.inspect`、`harness.docs` | 查看当前实例真正可用的能力、版本与契约，按主题或引用读取匹配版本的文档。 |
 | 会话、分支与事件 | `sessions.create`、`sessions.branch`、`sessions.history()`、`events.search` | 创建空会话、派生子 Session、读当前 Session 的获准历史或查询事件。宿主将 `current_agent_inbox` 绑定到直接投给当前 Agent 的收件记录。 |
-| Agent 与配置 | `agents.get`、`agents.update`、`settings.get`、`settings.update` | 复用资源服务，维护获准字段与配置值。 |
-| 插件管理 | `plugins.get`、`plugins.install`、`plugins.set_enabled` | 查包及源码、安装版本、对目标启停。可归入 `plugins.authoring` 工具集。 |
+| RA 自我管理（目标） | `self.get`、`self.capabilities`、`self.history`、`self.update`、`self.restore`、`context.preview`、`refresh_context` | 宿主从调用上下文确定当前 Agent。按字段核验修改与恢复权限，按需[刷新当前 Run 的指令、工具和 Skill 索引](spec/reference/agent-management.md#refresh-context)。 |
+| 通过 OI 管理 RA（目标） | `remote-agent` OIApp 发布的 Service | 管理其他 Agent 或共享配置时，按获授的操作和目标资源调用，沿 OI 调用号与 RA 修订核对结果。 |
+| 插件管理（旧接口候选） | `plugins.get`、`plugins.install`、`plugins.set_enabled` | 旧稿的工具名仅供对照。开发和管理插件需要独立授权。 |
 | 上下文构建 | `context.preview` | 对已有获准材料试算组装结果，既不调用模型也不重执行业务工具。 |
 | Session Note | `search_notes`、`read_note`、`write_note` | 按简介的字面关键词查当前 Session 中获准的 Note，按引用读全文或指定行，或以简介和正文新建一条。沿用现有 Toolset、授权与 Code Mode 调用机制。[参数与返回约定](spec/reference/contracts.md#notes) |
 | Goal | 模型显式提交目标完成标记，名称待定 | 关联当前 Run 和完成证据，宿主仍检查必要结果、取消与交付条件。 |
@@ -237,7 +238,7 @@ Agent 定义、Run 状态机、存储、权限、模型执行器、工具分派�
 | 上下文压缩 | 在构建选材后按预算进入。可订阅 `branch.created`、`branch.updated` 预计算 | 摘要服务于明确的历史范围。辅助模型结果回原构建，保留未决调用及判断所需证据。 |
 | `branch` | 由显式创建分支请求调用 | 固定来源切点，派生独立 Session，通过宿主登记创建事实。 |
 | Code Mode、默认模型调用 | 工具分派器按绑定调用 Code Mode。模型执行器按绑定调用提供方 | 一次执行有一个结果负责人。Code Mode 子工具各有调用标识，分别把结果返回给程序。 |
-| 结果预览、插件自管理、文档与上下文预览 | 结果预览插件为候选。创造者通过获准的资源与工具入口自管理、查文档和预演构建。文档索引可随包安装或升级登记 | 结果展示插件可使用宿主记录的 Note 引用。读写 Note、预演构建和管理资源均按各自的调用定向处理。 |
+| 结果预览、文档与上下文预览 | 结果预览插件为候选。Agent 可查获准文档和预演当前会话的上下文。文档索引可随包安装或升级登记 | 结果展示插件可使用宿主记录的 Note 引用。读写 Note、预演构建和管理资源均按各自的调用定向处理。 |
 | 官方 Goal（可选） | 宿主在交付前取得续跑建议，事件或扩展点的具体名称待评审 | Goal 跟进本 Run 的目标和进度，模型根据证据显式标记完成。宿主在必须等待时释放 worker，取消生效或约定预算耗尽时停止主动续跑。 |
 | 输入框推荐（可选 Lua 插件） | 应用在回复已展示后按需调用推荐接口 | 插件提供推荐判断和提示，宿主只读采样指定会话版本。Goal 续跑、工具回执和压缩完成都不会主动触发推荐。 |
 
@@ -334,7 +335,7 @@ tools:
 
 示例假设连接 `ci` 导入了远端 `get_report`。这里采用的完整 ID 拼法属于提案。Agent 应引用注册表实际返回的稳定 ID。若要将一整组工具按需绑定，已有候选形态是 `{toolset: plugins.authoring, activation: on_demand}`。Agent 绑定不能扩大当前调用者的权限。Goal 属于某一项显式启用的交办。
 
-也可以从普通模板创建 Agent，取得查询自身定义、当前 Session 历史、直接投给自身的事件及读写 Session Note 的日常工具。创造者模板在相同日常能力上增加获准的自管理工具。例如用户要求“给你自己加一个提取 CI 错误码的工具”，创造者可以阅读当前版本文档，提交含 manifest 和 Lua 的新版本，在获准范围启用并绑定给自己。下一轮从目录实际调用工具读取 Note 并提取 `E421`，从 ToolCall 核实执行版本和结果。停用后，下一轮目录撤下该入口。[模板 YAML 与权限](spec/reference/home.md#agent-templates) · [创造者验收](spec/goals/v1.md#agent-template-acceptance)
+按[Agent 管理目标](spec/goals/agent-management.md)，任意模板创建的 Agent 默认可自查，所有者可按字段允许它修改自己的配置。已有 `creator` 实例和会话保留，模板名不决定授权。若用户要求“给你自己加一个提取 CI 错误码的工具”，须另行授予插件开发、启停与相应工具选择权限。使用原 Note 实际提取 `E421`，从 ToolCall 核实执行版本和结果。停用后禁止新派发。[模板 YAML 与权限](spec/reference/home.md#agent-templates) · [实调验收](acceptance/agent-and-tools.md)
 
 ### 一个独立工具的定义与实现
 
@@ -540,7 +541,7 @@ packages/                                  # 每行的 1.0.0 是示例包版本
 | `http-source`，HTTP 接入分包候选 | `lua/ingress.lua` | 可受理外部提交并交给 Dispatch。服务使用宿主开放的路由与凭据，来源插件另有自定义配置时注册其资源。Webhook 属于未来来源示例。 | `{max_body_bytes: 1048576}` |
 | `timer-source`，定时触发分包候选 | `lua/timer.lua` | 调度读取安排的时间表达式，按一次到期发生标识交给 Dispatch。实例可设缺省时区，每个安排仍可显式指定。 | `{default_timezone: Asia/Shanghai}` |
 | `tool-results`，结果预览候选 | `lua/preview.lua` | 宿主接纳结果时，按字节阈值将大文本保存一次为 Session Note。该实例只选择本轮模型看到的预览，可附原 Note 引用。 | `{preview_chars: 1600}` |
-| `harness-admin`，自管理与文档分包候选 | `lua/inspect.lua`、`lua/docs.lua`、`docs/index.md` | 通过已有资源服务查询或管理。文档按包版本登记，索引可重建。预览读取授权快照，本身不产生运行事实。 | `{}` |
+| `harness-admin`，旧分包候选 | `lua/inspect.lua`、`lua/docs.lua`、`docs/index.md` | 文档按包版本登记，索引可重建。预览读取授权快照，本身不产生运行事实。 | `{}` |
 
 任务插件和用量统计插件在归档中是扩展示例，可由第三方依同一格式编写。`LuaPluginProvider` 属于 Rust 宿主。用户附件、ToolCall 原文、Run 状态和已提交的 ModelCall 输入也由宿主按标识管理。
 

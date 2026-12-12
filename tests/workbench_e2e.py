@@ -67,6 +67,31 @@ def model(payload):
         result = answer("再检查一次记录")
         result["usage"] = {"prompt_tokens":24, "completion_tokens":6, "total_tokens":30}
         return result
+    if last_user == "审批笔记测试":
+        marker = "核验审批后的新指令"
+        if any(m["role"] == "tool" for m in messages):
+            assert text.index(marker) > text.index(last_user), "expected appended instruction refresh"
+        else:
+            assert marker not in text, "unexpected prompt before approval"
+    if last_user == "核对下一轮指令":
+        instructions = "\n".join(m["content"] for m in messages if m["role"] == "system")
+        valid = "只核对发布事项" in instructions and "先核验实际版本" in instructions
+        return answer("两部分指令均已生效" if valid else "未收到预期指令")
+    if last_user in ("修改自己的描述为「聊天已更新描述」", "请把先核验实际版本写到自己的指令中"):
+        tools = {t["function"]["name"] for t in payload["tools"]}
+        assert {"self_dget", "self_dupdate"}.issubset(tools), tools
+        start = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        replies = [m["content"] for m in messages[start:] if m["role"] == "tool"]
+        if not replies:
+            return tool("self_dget", {})
+        if len(replies) == 1:
+            definition = json.loads(replies[0])
+            return tool("self_dupdate", {
+                "expected_revision": definition["revision"],
+                "patch": {"description": "聊天已更新描述"} if "描述" in last_user else
+                         {"instructions": {"self": "先核验实际版本"}},
+            })
+        return answer("完成")
     if not any(m["role"] == "tool" for m in messages):
         if "审批笔记测试" in text or last_user == "核对生产发布的审计记录":
             name = next(
@@ -77,16 +102,6 @@ def model(payload):
             return tool(name, {})
         if "目标验收" in text:
             return tool("goal_complete", {"evidence": "完成目标验收"})
-        if "修改自己的描述" in text:
-            return tool(
-                "code_exec",
-                {
-                    "code": (
-                        "return tools.call('agents.update', "
-                        "{id='author',patch={description='聊天已更新描述'}})"
-                    )
-                },
-            )
     return answer("收到图片" if "image_url" in text else "完成")
 
 
@@ -149,10 +164,9 @@ def run():
                 "agents",
                 {
                     "id": "author",
-                    "name": "创造者",
+                    "name": "编辑助手",
                     "model": "fixture",
-                    "template": {"id": "creator", "source": "loom"},
-                    "grants": {"operations": ["agents.update"]},
+                    "template": {"id": "standard", "source": "loom"},
                 },
                 token="admin-token",
             )

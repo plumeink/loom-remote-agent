@@ -87,7 +87,8 @@ impl Catalog {
         for (name, group) in [
             ("loom.daily", DAILY),
             ("plugins.authoring", AUTHOR),
-            ("loom.self_management", SELF),
+            ("loom.self", SELF),
+            ("plugins.settings", SETTINGS),
         ] {
             if kind == "toolset" {
                 values.push(json!({"id":name,"members":group,"source":"builtin","editable":false}));

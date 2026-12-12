@@ -62,7 +62,7 @@
 | 确认 | 计划列明目标 Host、来源、平台、版本、产物摘要、实例、待发布成员及拟授权的调用身份。RA 同时展示受影响的 Agent、Session 和工具别名。已有授权覆盖时直接执行。否则由有权者一次确认本次所需变更，各方仍独立核验。缺少授权时报告未满足的条件。 |
 | 安装与启动 | 调用 `install_app(plan_id)`。安装并使用的计划已包含创建或复用实例、启动与申请发布，逐项核对结果即可。只装包时不启动，后续可按需调用 `create_instance`、`start_instance`。计划、产物或授权范围改变时重新核对，旧批准不能用于不同内容。结果不明时按原请求查进度，重试复用已完成步骤。 |
 | 发布 | 清单可用 `service.name` 和 `service.actions` 声明拟发布的成员。OIC 代为申请，OIS 核验已登记的真实实例、成员和发布权限后托管 Service。清单本身不授予权限。普通发布及动态登记路径继续可用。 |
-| 在当前会话使用 | 针对“安装并使用”的明确请求，按预授权或本次确认，OIS 授予相应消费范围，RA 将获准成员加入该 Agent 的允许范围，仅自动选入发起 Session。不得改变默认选择或其他 Session。单纯安装、发布或发现不会自动选中。随后由 Agent 调用 [`refresh_tools()`](#refresh-tools)。 |
+| 在当前会话使用 | 针对“安装并使用”的明确请求，按预授权或本次确认，OIS 授予相应消费范围，RA 将获准成员加入该 Agent 的允许范围，仅自动选入发起 Session。不得改变默认选择或其他 Session。单纯安装、发布或发现不会自动选中。随后由 Agent 调用 [`refresh_context({"scopes":["tools"]})`](#refresh-tools)。 |
 
 安装和实例契约由 `loom-oi/docs/spec/reference/packages.md` 维护。[Windows 安装 Browser 验收](../goals/oi-http-workspaces.md#windows-bundle)
 
@@ -89,7 +89,9 @@
 
 ## 在当前 Run 刷新工具
 
-`refresh_tools()` 是 RA 的内置工具。它只更新当前 Run 的可用工具目录，不申请授权、不替用户选择 Service 或工作区，也不提交 HOME 配置。后台自动同步只更新候选目录。
+[`self.update`](agent-management.md#fields) 修改默认选择时，已有 Session 的选择保持原值。`remote-agent` 的 `refresh_catalog` 只更新 RA 候选目录。项目工作区不包含 RA 配置，`ra-home` 作为独立的[文件维护入口](home.md#ra-home)按需使用。
+
+[`refresh_context`](agent-management.md#refresh-context) 的 `tools` 范围只更新当前 Run 的可用工具目录，不申请授权、不替用户选择 Service 或工作区，也不提交 HOME 配置。后台自动同步只更新候选目录。
 
 1. **核对范围。** 重新读取已配对 OIS 的有效发布，将当前消费授权、Agent 允许范围、Session 已选项与可用成员取交集。仅有安装权、未获使用权或未选用均不能激活。按下文的来源规则去重，有冲突时报告并保留原名，不把同名成员改指其他实例。
 2. **在模型调用之间切换。** RA 按原调用标识在同一事务保存新目录修订和刷新回执，返回修订及新增、失效和受阻项。重复请求复用原回执，迟到的刷新不得覆盖较新的结果。下一次 ModelCall 起使用新修订，无需开启新 Run。没有变化时复用原修订。读取不全或刷新失败时保留原目录，已知撤权立即生效，无法核实当前权限时拒绝派发。
@@ -112,7 +114,7 @@
 | 所选工作区的标准能力 | `{workspace_alias}_{action}`。获授且可用的标准成员默认进入 `tools[]`，也能用 `tools.call('loom-one_read_file', {path='README.md'})` 调用。可设置为仅 Code Mode。 |
 | 所选工作区的扩展 App | 沿用工作区别名，默认只在 `search_tools` 中按需发现，经 `code_exec` 调用。 |
 | 已选普通 Service、另授的管理成员 | `{service}_{action}`。例如 `search_tools({"query":"workbench_lookup"})` 后通过 `code_exec` 执行 `return tools.call('workbench_lookup', {query='启动报错'})`。Lua 也接受可用的逻辑 ID `office.workbench.lookup`。 |
-| 发现与编排 | RA 内置 `search_tools` 和 `refresh_tools`，可在同一 Run 重新发现已授权、已选用的工具。目标架构下，`code_exec` 绑定获准的 `code-mode` 执行入口。搜索结果以工具回执进入上下文，不改变本轮 `tools[]`。Goal 等其他机制按自身规则提供入口。 |
+| 发现与编排 | RA 内置 `search_tools` 和 `refresh_context`，可在同一 Run 重新发现已授权、已选用的工具。目标架构下，`code_exec` 绑定获准的 `code-mode` 执行入口。搜索结果以工具回执进入上下文，不改变本轮 `tools[]`。Goal 等其他机制按自身规则提供入口。 |
 
 标准成员包括文件操作 `list_directory`、`find_files`、`search_content`、`read_file`、`write_file`、`edit_file`、`view_image`，终端操作 `exec_command`、`write_stdin` 和 `list_skills`、`read_skill`。配齐时每个工作区有 11 个标准成员。只读项目或只装其他兼容 App 的项目同样可以选用。按实际授权和调用模式装配，不能为缺失成员生成占位工具。
 
@@ -187,7 +189,7 @@ OI 可独立运行。RA 发行层可通过脚本手动部署，也可用 Docker 
 
 1. Agent 配置绑定相应 Toolset 或单项并授予权限，可设置 `default_workspace: {"instance":"office","workspace_ref":"loom-one"}`。
 2. `GET /api/agents/{id}/workspaces` 列出该 Agent 可用的选择。`POST /api/sessions` 的 `workspace` 及 `PATCH /api/sessions/{id}` 的同名字段接受这两个标识。显式传 `null` 清除工作区。旧版 WebUI 在对话侧栏切换项目，输入框的工具提示通过 `GET /api/agents/{id}/tools?instance=office&workspace_ref=loom-one` 取得所选项目的实际工具名。新版 WebUI 在聊天输入框下方更改本会话的工作区与服务。
-3. 旧版受理 Run 时固定 Session 的选择。模型请求和上下文预览都带一行受信的 Host 和项目提示。首次常规推理固定本次 Run 的 OI 工具目录，后续推理和重启恢复沿用该映射，搜索和派发继续核对实时授权。其他来源沿用各自的装配规则，例如创造者在 Run 中新安装并获授的 Lua 工具可在下一轮使用。切换 Workspace 从下一次 Run 生效。ToolCall 保存实际使用的成员、来源和回执。
+3. 旧版受理 Run 时固定 Session 的选择。模型请求和上下文预览都带一行受信的 Host 和项目提示。首次常规推理固定本次 Run 的 OI 工具目录，后续推理和重启恢复沿用该映射，搜索和派发继续核对实时授权。其他来源沿用各自的装配规则，例如获授权的 Agent 在 Run 中新安装并获授的 Lua 工具可在下一轮使用。切换 Workspace 从下一次 Run 生效。ToolCall 保存实际使用的成员、来源和回执。
 
 ### 升级时保留的行为
 

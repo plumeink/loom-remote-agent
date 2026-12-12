@@ -378,14 +378,14 @@ fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
             members.push(json!({"id":tool["id"],"description":tool["description"],"parameters":tool["input_schema"]}));
         }
     }
-    let has_oi = discovery::available(catalog);
-    if has_oi {
+    let discoverable = discovery::enabled(catalog);
+    if discoverable {
         tools.push(discovery::schema());
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
         let mut description = "Run a Lua program. Use return tools.call('name', {key=value}), or return tools.parallel({{id='name',args={}}}). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Parallel results are ordered and may individually contain error. Check them before reporting success. Return values become the tool result.".to_owned();
-        if has_oi {
+        if discoverable {
             description.push_str(" Use search_tools to discover additional OI Service operations and their signatures.");
         }
         if !members.is_empty() {
@@ -431,9 +431,9 @@ fn select_context(
     app: &App,
     owner: &str,
     agent_id: &str,
-    history: Vec<Value>,
+    history: &[Value],
     run_id: Option<&str>,
-) -> Result<Vec<Value>> {
+) -> Result<Option<Vec<Value>>> {
     let Some(selected) = app
         .catalog
         .apply_hook(
@@ -444,7 +444,7 @@ fn select_context(
         )
         .map_err(anyhow::Error::msg)?
     else {
-        return Ok(history);
+        return Ok(None);
     };
     let messages = selected
         .as_array()
@@ -468,7 +468,7 @@ fn select_context(
         })
         .collect();
     if pairs.is_empty() {
-        return Ok(messages.clone());
+        return Ok(Some(messages.clone()));
     }
     let mut restored = Vec::with_capacity(messages.len());
     let mut seen = std::collections::HashSet::new();
@@ -485,7 +485,7 @@ fn select_context(
             restored.push(message.clone());
         }
     }
-    Ok(restored)
+    Ok(Some(restored))
 }
 fn sections_for(
     app: &App,
@@ -514,25 +514,60 @@ fn sections_for(
     Ok(sections)
 }
 pub fn preview(app: &App, owner: &str, sid: &str, agent_id: &str) -> Result<Value> {
-    let agent = app
+    preview_change(app, owner, sid, agent_id, None)
+}
+fn preview_change(
+    app: &App,
+    owner: &str,
+    sid: &str,
+    agent_id: &str,
+    patch: Option<&Value>,
+) -> Result<Value> {
+    let mut agent = app
         .catalog
         .get_agent(owner, false, agent_id)
         .map_err(anyhow::Error::msg)?;
     let session = app.db.get(owner, "session", sid)?;
-    let (directory, diagnostic) = app
-        .catalog
-        .run_tools(owner, false, agent_id, &session)
-        .map_err(anyhow::Error::msg)?;
+    let mut diff = None;
+    let (directory, diagnostic) = if let Some(patch) = patch {
+        let (before, _) = app
+            .catalog
+            .run_tools(owner, false, agent_id, &session)
+            .map_err(anyhow::Error::msg)?;
+        let old_instructions = agent["instructions"].clone();
+        agent = app
+            .catalog
+            .proposed_self(&agent, patch)
+            .map_err(anyhow::Error::msg)?;
+        let after = app
+            .catalog
+            .preview_selection(&agent, Some(&session), &json!({}))
+            .map_err(anyhow::Error::msg)?;
+        let ids = |dir: &Value| {
+            objects(dir)
+                .into_iter()
+                .filter_map(|t| t["id"].as_str().map(String::from))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let (was, now) = (ids(&before), ids(&after));
+        diff = Some(
+            json!({"instructions_changed":old_instructions!=agent["instructions"],"added":now.difference(&was).collect::<Vec<_>>(),"removed":was.difference(&now).collect::<Vec<_>>()}),
+        );
+        (after, None)
+    } else {
+        app.catalog
+            .run_tools(owner, false, agent_id, &session)
+            .map_err(anyhow::Error::msg)?
+    };
     let directory = objects(&directory);
-    let conversation = select_context(
-        app,
-        owner,
-        agent_id,
-        chat_history(&app.db.history(owner, sid)?),
-        None,
-    )?;
+    let history = chat_history(&app.db.history(owner, sid)?);
+    let conversation = select_context(app, owner, agent_id, &history, None)?.unwrap_or(history);
     let sections = sections_for(app, owner, agent_id, &directory, &session["workspace"])?;
     let mut preview = json!({"messages":context::build_messages(agent["system_prompt"].as_str().unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT),&sections,&conversation,None,false),"tools":executable_schemas(app,owner,agent_id,&directory,false)});
+    if let Some(patch) = patch {
+        preview["change"] = crate::catalog::change_receipt(&agent, patch);
+        preview["diff"] = json!(diff);
+    }
     if let Some(reason) = diagnostic {
         preview["workspace_diagnostic"] = json!(reason);
     }
@@ -570,10 +605,12 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let mut transcript = objects(&run["transcript"]);
     let progress = run["progress_requested"] == true;
     let mut received = Vec::new();
+    let mut resumed_refresh = false;
     // Finish an explicitly parked asynchronous tool batch before requesting another model turn.
     if !progress && let Some(pending) = run["pending_batch"].as_array() {
         for pair in pending {
             let call = app.db.get(owner, "tool_call", s(pair, "id")?)?;
+            resumed_refresh |= call["entry"] == "refresh";
             let result = tools::resume(app, w, &call).await?;
             if let Some(wait) = result.get("waiting_for") {
                 app.db.finish(w, "waiting", json!({"waiting_for":wait}))?;
@@ -604,32 +641,37 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         app.db.finish(w, "waiting", json!({"progress_message":"正在等待已发起的工具返回结果。收到回执后会用最后一轮汇报进展和卡点。"}))?;
         return Ok(());
     }
-    let previous = if run["oi_bindings"].is_array() {
-        None
+    // A refresh can commit on resume after asynchronous Skill discovery.
+    // Use the committed pins and revision for this model request and its tools.
+    let resumed;
+    let w = if resumed_refresh {
+        resumed = Work {
+            run: app.db.get(owner, "run", rid)?,
+            token: w.token.clone(),
+        };
+        &resumed
     } else {
-        app.db.run_tool_directory(owner, rid)?
+        w
     };
-    let (directory, workspace_diagnostic) = match previous {
-        Some(pinned) => app
-            .catalog
-            .tools_with_pinned_oi(owner, false, agent_id, &pinned)
-            .map(|directory| (directory, None)),
-        None => app.catalog.run_tools(owner, false, agent_id, run),
-    }
-    .map_err(anyhow::Error::msg)?;
-    let mut directory = objects(&directory);
-    // Refreshed tools are discoverable immediately. Keep the native OI schema and
-    // workspace hint from before the first refresh so previous prompts remain reusable.
-    let baseline = run["refresh_base_call_id"]
-        .as_str()
-        .map(|id| {
-            let first = app.db.get(owner, "tool_call", id)?;
-            app.catalog
-                .tools_with_pinned_oi(owner, false, agent_id, &objects(&first["directory"]))
-                .map(|tools| objects(&tools))
-                .map_err(anyhow::Error::msg)
-        })
-        .transpose()?;
+    let run = &w.run;
+    // Keep the first native schemas and tool names for this Run. Dispatch still
+    // checks live grants and revisions. Only an explicit refresh can replace OI pins.
+    let baseline = app.db.run_tool_directory(owner, rid)?;
+    let (mut directory, workspace_diagnostic) = match baseline.as_ref() {
+        Some(first) if !run["refresh_base_call_id"].is_string() => (first.clone(), None),
+        first => {
+            let (live, reason) = app
+                .catalog
+                .run_tools(owner, false, agent_id, run)
+                .map_err(anyhow::Error::msg)?;
+            let mut tools = objects(&live);
+            if let Some(first) = first {
+                tools.retain(|t| t["source"] == "oi");
+                tools.extend(first.iter().filter(|t| t["source"] != "oi").cloned());
+            }
+            (tools, reason)
+        }
+    };
     let prompt_directory = baseline.as_deref().unwrap_or(&directory);
     let schema = if progress || final_round {
         vec![]
@@ -693,6 +735,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             }
         }
     }
+    let turn_start = conversation.len();
     let mut offset = 0;
     for input in inputs.iter().skip(1) {
         let position = input["id"]
@@ -705,7 +748,22 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         offset = position;
     }
     conversation.extend_from_slice(&transcript[offset..]);
-    conversation = select_context(app, owner, agent_id, conversation, Some(rid))?;
+    let turn_len = conversation.len() - turn_start;
+    let refresh = app.db.instruction_refresh(owner, rid)?;
+    // The anchor is relative to this Run, independent of the frozen prefix.
+    // If a context plugin shortened or reordered the tail, fall back to its
+    // end rather than inserting in the middle of an assistant/tool pair.
+    let selected = select_context(app, owner, agent_id, &conversation, Some(rid))?;
+    let anchor = refresh
+        .as_ref()
+        .and_then(|(_, pos)| *pos)
+        .filter(|_| !progress)
+        .and_then(|pos| conversation.get(turn_start + pos as usize..))
+        .and_then(|tail| {
+            let visible = selected.as_ref().unwrap_or(&conversation);
+            visible.ends_with(tail).then(|| visible.len() - tail.len())
+        });
+    let mut conversation = selected.unwrap_or(conversation);
     for receipt in received {
         if let Some(item) = conversation
             .iter_mut()
@@ -726,6 +784,15 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             };
             conversation.push(json!({"role":"user","source":"tool_evidence","context_protected":true,"content":content}));
         }
+    }
+    if let Some((event, _)) = refresh {
+        let at = anchor.unwrap_or(conversation.len());
+        let content = format!(
+            "Host instruction update. From now on replace only the Agent's original instructions with the following complete text (empty means cleared). Keep all other host rules, permissions and active goal constraints.\n\n{}",
+            s(&event, "content")?
+        );
+        conversation.insert(at,json!({"role":"system","source":"instruction_refresh",
+            "source_event_id":event["id"],"context_protected":true,"position":turn_len,"content":content}));
     }
     let prompt_event;
     let system = if let Some(id) = run["system_prompt_event_id"].as_str() {
@@ -844,7 +911,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             let used_bytes = view
                 .as_ref()
                 .map_or(before_bytes, |v| context::input_bytes(&v.messages));
-            let mut req = json!({"call_key":key,"model":name,"provider_model":provider.model,"reason":reason,"messages":effective,
+            let mut req = json!({"call_key":key,"model":name,"provider_model":provider.model,"reason":reason,"messages":effective,"inference":agent["inference"],
                 "ctx_snapshot":{"limit_bytes":limit,"used_bytes":used_bytes,"before_bytes":(!covered.is_empty()).then_some(before_bytes)},
                 "compressed_ranges":covered,"compressed_events":covered_events,"compaction_call_ids":checkpoint_ids,
                 "compaction_revision":view.as_ref().map(|v| &v.revision),"tools":schema,"tool_directory":offered_directory,"goal_policy":policy,"status":"pending"});

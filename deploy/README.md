@@ -47,6 +47,42 @@ python scripts/deploy.py --bundle release --state .loom/deployment --workspace .
 
 脚本在回环地址启动 OIS、OIC 和 RA，使用独立的工作目录和安装记录。`--ois-port` 与 `--bind` 可调整监听地址。首次建好后从 `.loom/deployment/ra/admin-token` 读取管理凭据。按 Ctrl+C 停止脚本本次启动的进程。重跑时使用相同目录、端口、授权和后端，切换部署应选择单独的状态目录。请将状态目录放在仅自己可读写的位置，特别是在 Windows 的共享磁盘上。
 
+## 可选的 Agent 管理与文件维护
+
+全新联合部署默认不发布 `remote-agent` 和 `ra-home`。Agent 维护自身使用 RA 内置的 `loom.self`，不需要给它开放管理 Service。要让一个 Agent 操作其他 Agent，首次启动时可把以下策略保存为 `management.json`。示例只允许 ID 为 `assistant` 的调用者读取 `research` 并修改其简介。
+
+```json
+{
+  "caller_agents": ["assistant"],
+  "agents": ["research"],
+  "actions": ["get_agent", "update_agent"],
+  "read_fields": ["name", "description"],
+  "fields": ["description"]
+}
+```
+
+手动部署时提供策略文件。Compose 部署改用 `LOOM_RA_MANAGEMENT` 传入 JSON 原文。两种方式任选其一。
+
+```sh
+python scripts/deploy.py --bundle release --state .loom/deployment --workspace .loom/projects --ra-management management.json
+```
+
+```sh
+LOOM_RA_MANAGEMENT="$(cat management.json)" docker compose up -d --build
+```
+
+1. 启动脚本将获准的成员逐个绑定到 RA 的 SDK 通道 `ra-main` 和 OIS 的普通 Service。签名密钥只在已配置的两端使用。启用主体透传的 peer 不参与消费端密钥自动分发。
+2. 在 WebUI 创建目标 `research`，使用真实的 Agent ID。给 `assistant` 授权并绑定 `remote-agent`，为新会话选中该 Service。发布策略、Agent 授权和 Session 选择都需要满足。名称、模板和知道工具名都不授予权限。
+3. 让 `assistant` 用 `search_tools` 查找 `remote-agent_get_agent`，经 Code Mode 读取 `research` 的修订。修改简介时调用 `remote-agent_update_agent`，带上 `agent_id`、`expected_revision` 和 `patch.description`。从 WebUI 读回结果，确认没有改动其他字段。代码无需携带调用者身份。
+4. `actions` 和 `caller_agents` 必须显式列出。按需指定 `agents`、可读字段 `read_fields`、可修改字段 `fields`、`plugins`、`packages`、`models`。允许创建后继续管理由同一调用者创建的 Agent，还需开启 `allow_created_agents` 并分别授予所需 Action。可以在 `delegate` 中固定新 Agent 的 `grants`、`allowed_workspaces`、`workspace_policy` 和 `self_management`。例如 `"delegate":{"self_management":{"enabled":true,"fields":["description"]}}` 允许新 Agent 修改自身简介。完整参数见[管理契约](../docs/spec/reference/agent-management.md#actions)。
+5. 联合部署如需发布 `install_plugin`，须同时列出允许的 `packages` 并以 `source_digests[包名][版本]` 锁定已审核的 `source` 对象。摘要为 RA 对该对象序列化后计算的 SHA-256 小写十六进制字符串。另在 `plugins` 授予同名实例时，安装会创建禁用的实例。要启用它还需 `update_plugin`、`fields` 中的 `enabled` 和当前实例修订。
+
+已有维护脚本需要按文件读写 `agents/assistant/agent.yaml` 时，另加 `--ra-home` 或设置 `LOOM_RA_HOME=1`。新部署的独立凭据存放在 `<状态目录>/ois/home-token`，Compose 对应 OIS 容器中的 `/var/loom/ois/home-token`。不要把该凭据交给模型。维护脚本读取 `revision`，写入时提供 `expected_revision`，配置冲突后先重读。该入口不属于项目工作区。
+
+首次初始化会保存 `ra/exports.json` 及匹配的 `ois/ois.yaml`。重启读取已保存的发布策略，移除启动参数不会撤回授权。已有部署缺少发布策略、两端的受管 Service 或 RA 连接配置不一致时，联合初始化会报错停止。请恢复配套的策略和配置，或用新的状态目录显式初始化。脚本不会从 OIS 反推授权，`ra-home` 只使用独立的 `OI_HOME` 凭据。
+
+变更已部署的范围时同步审查 RA 入口和 OIS 成员、凭据及授权，切换到主体透传前轮换曾由自动配对分发的签名密钥。`--reuse-oi` 不改外部 OIS，须由管理员在双方分别配置后接入。
+
 ## 复用已有 OIS
 
 准备好已配对的消费身份。提供 `LOOM_OI_LOCAL_URL`、`LOOM_OI_LOCAL_INSTANCE_ID`、`LOOM_OI_LOCAL_WORKSPACE_TOKEN`，按需提供 `LOOM_OI_LOCAL_OWNER` 和 `LOOM_OI_CA_FILE`。地址应使用 HTTPS 或本机回环。消费身份只能看见已授权的目录。原生连接需要 OIS 支持已授权的 Core 配对，或提供 `LOOM_OI_PEERS` 及其引用的密钥、Redis 地址和凭据变量。管理员令牌不能代替消费凭据。
@@ -70,7 +106,7 @@ python scripts/deploy.py --bundle release --state .loom/deployment --workspace .
 
 1. 新建部署会在独立 OIC 安装 Code Mode，再由 Workspace Bundle 创建 `local` 项目。已有部署只读取可见项目。启动输出分别报告目录中的执行器、项目和模型配置。目录可见不代表 Agent 已获授权或执行器可运行。
 2. 登录后选择初始 `assistant`，新建 Session 并选择 `local`。模型可用时，让它通过 Shell 写入一个测试文件，再用文件工具读取。新增第二个项目后，可在同一 Session 分别读取两边的同名文件。
-3. 检查 `ra-home` 时只使用已发布的逻辑路径 `agents/assistant/agent.yaml`。写入须带上读取时的 `expected_revision`。工作区文件和 RA 的配置由不同接口管理。
+3. 显式启用 `ra-home` 后，检查时只使用已发布的逻辑路径 `agents/assistant/agent.yaml`。写入须带上读取时的 `expected_revision`。工作区文件和 RA 的配置由不同接口管理。
 4. 若看不到 Code Mode，请检查 OIC 上的 `code-mode` 实例、`execute` 的发布和委托授权，以及 RA 的原生连接。缺少模型时可先登录并检查目录，再配置模型。默认不会把任意主机的安装权授给初始 Agent。
 
-源仓库中的 `tests/deployment_e2e.py` 验证实际部署、复用、逻辑 HOME 与工作区。`tests/oi_install_browser_e2e.py --native` 使用真实 OIS、OIC、浏览器和两个不同 HOME 验证安装审批、当前 Session 生效、撤权及跨实例继续运行。执行这些测试前使用独立的测试数据库和 Redis。
+源仓库中的 `tests/deployment_e2e.py` 验证实际部署、复用、逻辑 HOME、工作区，以及通过 Code Mode 发现、读取、新建和修改 Agent 与拒绝越权写入。指定 `LOOM_DATABASE_URL` 时还会启动独立 HOME 的第二个 RA 进程，核对修改、新建和会话、Run、事件查询结果。`tests/oi_install_browser_e2e.py --native` 使用真实 OIS、OIC、浏览器和两个不同 HOME 验证安装审批、当前 Session 生效、撤权及跨实例继续运行。执行这些测试前使用独立的测试数据库和 Redis。

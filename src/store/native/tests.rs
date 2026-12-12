@@ -565,3 +565,5 @@ fn dynamic_executor_requires_current_pairing_owner_and_agent_until_dispatch() {
         .unwrap();
     assert!(!permitted("u", "reader"));
 }
+
+mod management;

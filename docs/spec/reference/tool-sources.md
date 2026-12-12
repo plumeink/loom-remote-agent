@@ -71,7 +71,7 @@ Agent 只绑定这个集合时，两项默认工具都可以在 Code Mode 中发
 
 - **装配。** 先装载来源，再解析 Toolset 成员和 Agent 绑定。明确不存在的成员或引用拼写错误使候选配置应用失败。已配置的连接仍在首次发现时，标记相关引用待解析。两种情况都保留已有生效修订。已生效集合中的远端成员后来失联或消失时，保留该成员引用和原因，让其他获准成员继续可用。[混合工具集验收](../goals/v1.md#mixed-toolset-acceptance)
 - **可见性。** 展开已开启的集合和单项绑定，按 Tool ID 去重，再与当前身份、授权、来源健康及启用状态取交集。显式成员表只吸收部署者选定的工具。候选绑定方式 `on_demand` 将临时开启记录在对应 Run 上。上述通用集合的开启或修订随下一次模型调用刷新，共用 section 遵循集合的开启和可见范围。[按需开启](../../goal-shaping/archive/loom-agent/2026-11-23-initial/tools.md#on-demand-tools)
-- **OI 选择。** [多选契约](oi-http-workspaces.md#selection)按连接授权、Agent 范围、Session 选择与实际可用成员取交集，再按实例、Action、执行范围与有效权限[判断重复](oi-http-workspaces.md#tool-exposure)。当前 ModelCall 和父委托固定各自的映射。新增和改选可通过 [`refresh_tools()`](oi-http-workspaces.md#refresh-tools) 在原 Run 的下次模型调用生效，未刷新时由下个 Run 装配。撤权立即限制后续搜索与派发。
+- **OI 选择。** [多选契约](oi-http-workspaces.md#selection)按连接授权、Agent 范围、Session 选择与实际可用成员取交集，再按实例、Action、执行范围与有效权限[判断重复](oi-http-workspaces.md#tool-exposure)。当前 ModelCall 和父委托固定各自的映射。新增和改选可通过 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) 在原 Run 的下次模型调用生效，未刷新时由下个 Run 装配。撤权立即限制后续搜索与派发。
 - **调用入口。** 所有获准的业务工具均可在 Lua 中按完整 Tool ID 调用。`direct` 工具另外提供模型原生入口，其原生函数名也可用于 Lua 的 `tools.call` 和 `tools.parallel`。Code Mode 目录用 `id` 标识逻辑工具，用 `native` 标识其原生函数名。若原生名恰好等于另一成员的逻辑 Tool ID，Lua 优先按逻辑 Tool ID 解析，可用目标工具的完整 ID 消除歧义。模型原生调用在 ToolCall 上记录 `entry: direct`，Lua 子调用记录 `entry: program` 及父调用 ID。两条路径共用授权与派发规则。ModelCall 固定实际目录、签名、名称映射和绑定版本。派发前复核该快照、当前权限与所需批准，校验参数并持久登记派发意图。已撤权或已知远端签名变化时返回原绑定失效，通用来源在后续推理读取新版本，OI 在获准刷新后或下一 Run 重新装配。Loom 可固定已发现的契约与远端身份，远端代码版本由服务方控制。
 - **可查性。** 面向 Agent 的目录仅显示当前可用的工具。获准的配置诊断可进一步说明来源、绑定路径、可见入口、修订和不可用原因。ToolCall 记录实际调用者、可选父调用、来源绑定、参数、状态和回执。[目录与操作契约](contracts.md)
 

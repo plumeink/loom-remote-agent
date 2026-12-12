@@ -252,7 +252,8 @@ class WebUi(unittest.TestCase):
                 "id": "mixed", "members": ["home.allowed", "home.private"],
             }, token="admin-token")
             loom.api("POST", "agents", {"id": "reader", "tools": []})
-            self.assertEqual(loom.api("GET", "agents/reader/tools"), [])
+            fixed = {"context.preview", "self.get", "self.capabilities", "self.history"}
+            self.assertEqual({t["id"] for t in loom.api("GET", "agents/reader/tools")}, fixed)
             options = loom.api("GET", "agents/reader/tool-options")
             tools = {t["id"]: t for t in options["tools"]}
             self.assertEqual(tools["home.allowed"]["description"], "allowed")
@@ -267,7 +268,7 @@ class WebUi(unittest.TestCase):
             self.assertEqual(hidden.exception.code, 404)
             hidden.exception.close()
             loom.api("PATCH", "agents/reader", {"tools": [{"toolset": "home.mixed"}]})
-            self.assertEqual([t["id"] for t in loom.api("GET", "agents/reader/tools")], ["home.allowed"])
+            self.assertEqual({t["id"] for t in loom.api("GET", "agents/reader/tools")}, fixed | {"home.allowed"})
 
     def test_management_updates_home_revisions_and_checks_identity(self):
         with Instance() as loom:
@@ -336,7 +337,7 @@ class WebUi(unittest.TestCase):
             loom.stop()
             loom.start()
             self.assertEqual(
-                loom.api("GET", "agents/reader/tools")[0]["revision"],
+                next(t for t in loom.api("GET", "agents/reader/tools") if t["id"] == tool["id"])["revision"],
                 edited["revision"],
             )
             self.assertEqual(
@@ -344,7 +345,7 @@ class WebUi(unittest.TestCase):
                 "Name this build",
             )
             admin("PATCH", path, {"webui": {}, "expected_revision": edited["revision"]})
-            self.assertFalse(loom.api("GET", "agents/reader/tools")[0].get("webui"))
+            self.assertFalse(next(t for t in loom.api("GET", "agents/reader/tools") if t["id"] == tool["id"]).get("webui"))
             self.assertIn(
                 toolset["id"],
                 [s["id"] for s in admin("GET", "catalog/toolsets") if s["editable"]],

@@ -3,6 +3,7 @@ mod delegation;
 pub(super) mod errors;
 pub(crate) mod install;
 mod refresh;
+mod skill_refresh;
 use crate::catalog::ToolScope;
 use crate::context::NoteReadOptions;
 #[cfg(all(debug_assertions, feature = "legacy-fixtures"))]
@@ -143,17 +144,10 @@ pub async fn top(
     args: Value,
     key: &str,
 ) -> Result<(String, Value)> {
+    let discoverable = || w.run["refresh_base_call_id"].is_string() || discovery::enabled(dir);
     let (id, kind) = match name {
-        "search_tools"
-            if discovery::available(dir) || w.run["refresh_base_call_id"].is_string() =>
-        {
-            ("search_tools", "discovery")
-        }
-        "refresh_tools"
-            if discovery::available(dir) || w.run["refresh_base_call_id"].is_string() =>
-        {
-            ("refresh_tools", "refresh")
-        }
+        "search_tools" if discoverable() => (name, "discovery"),
+        "refresh_context" if discoverable() => (name, "refresh"),
         "code_exec" => ("code_exec", "code"),
         _ => {
             let native = native_tool_id(dir, name).or_else(|| {
@@ -220,7 +214,10 @@ pub async fn resume(app: &App, w: &Work, call: &Value) -> Result<Value> {
     if done(call) {
         return Ok(result_of(call));
     }
-    if call["entry"] == "refresh" && call["tool_id"] == "refresh_tools" {
+    if call["entry"] == "refresh" {
+        if call["tool_id"] != "refresh_context" {
+            return settle(app, w, call, Err(anyhow!("unavailable native tool")));
+        }
         return refresh::execute(app, w, call).await;
     }
     if call["entry"] == "discovery" && call["tool_id"] == "search_tools" {
@@ -400,6 +397,9 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
     let outcome:Result<Value>=async {
         let snapshot=json!(dir);
         let tool=app.catalog.authorize(owner,false,agent,id,&snapshot).map_err(anyhow::Error::msg)?;
+        if call["entry"]=="direct" && tool["source"]=="oi" && tool["binding"]["workspace"].is_object() && tool["direct"]!=true {
+            bail!("direct access to this workspace tool is disabled")
+        }
         let mut effective_args=call["arguments"].clone();
         inject_workspace_session(app.cfg.workspace_service.as_deref(),&tool,sid,&mut effective_args)?;
         let args=&effective_args;
@@ -421,9 +421,9 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                 app.db.update_call(w,"tool_call",s(call,"id")?,json!({"status":"awaiting_input","question":s(args,"question")?}))?;
                 Ok(pending(s(call,"id")?))
             }
-            "agents.get"=>Ok(app.catalog.get_agent(owner,false,agent).map_err(anyhow::Error::msg)?),
+            "self.get"|"self.history"|"self.capabilities"|"self.update"|"self.restore"=>Ok(app.catalog.self_call(&w.run,&snapshot,call).map_err(anyhow::Error::msg)?),
             "sessions.history"=>Ok(app.db.history(owner,sid)?),
-            "context.preview"=>super::preview(app,owner,sid,agent),
+            "context.preview"=>super::preview_change(app,owner,sid,agent,args.get("patch")),
             "events.search"=>{
                 if args["scope"]!="current_agent_inbox"{bail!("unsupported event scope")}
                 let deliveries=app.db.list(owner,"delivery",None)?;
@@ -445,7 +445,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                     ctx["note"]=referenced_note(app,owner,sid,r,NoteReadOptions{full:true,..Default::default()}).await?;
                 }
                 let cid=s(call,"id")?;
-                let tracked=tool["effectful"]==true || tool["source"]=="mcp" || matches!(id,"plugins.install"|"plugins.set_enabled"|"settings.update"|"agents.update");
+                let tracked=tool["effectful"]==true || tool["source"]=="mcp" || matches!(id,"plugins.install"|"plugins.set_enabled"|"settings.update");
                 let mut tracking=json!({"tool_call_id":cid,"idempotency_key":cid,"dispatched_at_ms":chrono::Utc::now().timestamp_millis(),"service":tool["connection_key"],"arguments":args,"recovery":tool["recovery"]});
                 if tool["source"] == "oi" {
                     tracking["binding"] = tool["binding"].clone();
@@ -529,6 +529,19 @@ mod alias_tests {
             inject_workspace_session(service, &tool, "current", &mut args).unwrap();
             assert_eq!(args["session_id"], expected);
         }
+    }
+
+    #[test]
+    fn self_management_has_no_implicit_program_aliases() {
+        let dir = [
+            json!({"id":"self.get","direct":true}),
+            json!({"id":"self.update","direct":true}),
+        ];
+        for old in ["agents.get", "agents.update"] {
+            assert_eq!(program_tool_id(&dir, old), None);
+        }
+        assert_eq!(program_tool_id(&dir, "self.get"), Some("self.get"));
+        assert_eq!(program_tool_id(&dir, "self_dupdate"), Some("self.update"));
     }
 
     #[test]

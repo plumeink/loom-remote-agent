@@ -7,7 +7,7 @@
 ## 服务端操作与验证入口
 
 1. 部署者一次配置 OIS 地址及发现、消费身份，启用插件实例。插件启动和后续自动同步时读取可见 Service 目录及其工具签名。
-2. 创造者可以通过获授的 OI 管理 Service 查询 Host、已加载 App 和 Action，创建或更新业务 Service。获授权的调用方通过 Agent API 或 `agent.yaml` 的 `tools[].toolset` 绑定业务 Service 对应的集合。
+2. Agent 可以通过获授的 OI 管理 Service 查询 Host、已加载 App 和 Action，创建或更新业务 Service。获授权的调用方通过 Agent API 或 `agent.yaml` 的 `tools[].toolset` 绑定业务 Service 对应的集合。
 3. Agent 启动时按现有 Toolset 路径加载其已选、获授的工具。以 OI 已有的 `workbench` 为例，`computer-use.screenshot` 和 `filesystem.view_image` 对应的模型工具名分别为 `capture_a` 和 `view_on_a`。查看 Skill 目录和按引用读正文是同一套普通 ToolCall。目录条目是返回数据，每个 Skill 无须登记成一个 Tool。
 
 ## 验收
@@ -20,6 +20,6 @@
 | 名称与授权 | 两个已选集合发布同名成员时，指出冲突的 Service；模型请求不会静默绑定到任意一方。未获准使用管理 Service 的 Agent 无法从集合或猜测名称调用它。 |
 | 发现与消费身份分开 | 让目录身份能列出一个私有 Service，但不给实例匹配的消费身份。检查其 Toolset 保留身份和不可用原因；给实例配置匹配身份并刷新后，就绪工具只进入已获授权 Agent 的目录。 |
 | 集合授权与单项授权 | 两个 Agent 都绑定同一个 Service，分别只获授一个成员和获授整个 Service。在 OI 中加入新成员并完成同步，核对两个 Agent 下次 ModelCall 的工具清单及实际可调用范围。新成员只随整集合授权生效。 |
-| 两个 OIApp 走同一条路径 | 创造者通过管理 Toolset 调 `list_hosts`、`list_apps`、`list_actions` 选取 Host A 的真实来源，通过 `apply_service` 发布截图、查看图片及 Skill 列举和读取。用 `get_service` 核实生效定义。业务 Agent 绑定生成的 Toolset，调用截图并把实际返回的路径交给查看工具。在 Host A 的四个约定根放置可辨别的 Skill，默认列出所有获准根；过滤 `product=codex` 后凭 `ref` 读取指定正文和包内材料。用 harness ToolCall 与 OI `call_id` 核对实际来源和结果。删除这份测试 Service 并同步，验证新调用停止，已有调用仍可追溯。 |
+| 两个 OIApp 走同一条路径 | 获授权的 Agent 通过管理 Toolset 调 `list_hosts`、`list_apps`、`list_actions` 选取 Host A 的真实来源，通过 `apply_service` 发布截图、查看图片及 Skill 列举和读取。用 `get_service` 核实生效定义。业务 Agent 绑定生成的 Toolset，调用截图并把实际返回的路径交给查看工具。在 Host A 的四个约定根放置可辨别的 Skill，默认列出所有获准根；过滤 `product=codex` 后凭 `ref` 读取指定正文和包内材料。用 harness ToolCall 与 OI `call_id` 核对实际来源和结果。删除这份测试 Service 并同步，验证新调用停止，已有调用仍可追溯。 |
 
 跨仓联验中，OI 负责固定来源、执行和返回调用标识，harness 负责目录同步、Agent 装配、派发和回执关联。服务端验收可通过 Agent API 发起；完整 WebUI 的产品验收再从页面操作同一条链路。

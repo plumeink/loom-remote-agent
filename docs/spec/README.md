@@ -7,6 +7,7 @@
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
 | 如何用脚本或 Compose 部署、复用独立 OI、准备第一个执行器？ | [发行组合与初始化](architecture/oi-integration.md#deployment) · [部署验收](goals/project.md#deployment-tests) · [内置工具边界](reference/contracts.md#builtin-tools) · [RA HOME 文件视图](reference/home.md#ra-home) |
+| 改了系统指令、工具或 Skill，怎样让当前 Run 用到？ | [刷新范围与参数](reference/agent-management.md#refresh-context) · [请求边界与历史追溯](architecture/runtime.md#run-tool-refresh) |
 | Agent 如何在新设备装上应用并立即使用？ | [Windows 首次接入到 Browser 打开网页](goals/oi-http-workspaces.md#windows-bundle) · [授权与时序](architecture/oi-integration.md#install-and-use) · [刷新工具](reference/oi-http-workspaces.md#refresh-tools) |
 | RA 如何调用 OI，外部应用又怎样交办给 Agent？ | [目标架构与 OIC SDK 分工](architecture/oi-integration.md) · [存储与事务](architecture/oi-integration.md#storage) · [工具回执](architecture/oi-integration.md#outbound) · [Agent 入口收件](architecture/oi-integration.md#inbound) · [跨仓验收](goals/project.md#oi-interop) |
 | 谁执行 `code_exec`，组合跨 OIS 工具时由谁审批？怎样让另一个 Session 复用程序？ | [Code Mode 委托与程序发布](architecture/oi-integration.md#code-mode) · [联验](goals/project.md#code-mode-acceptance) |
@@ -15,7 +16,8 @@
 | 完整 WebUI 覆盖哪些管理操作？如何核对界面、聊天和真实运行操作的是同一份资源？ | [WebUI 封板目标与验收](goals/webui.md) · [目标归档](../goal-shaping/archive/webui/2026-11-24-product-scope/design.md)。[工作台入口与运行说明](../../README.md#浏览器工作台)。 |
 | 旧版 MCP 连接如何通过内部工具插件自动发现 OI Service，再通过 API 或 Agent spec 绑定相应 Toolset？ | [封板目标与验收](goals/oi-workspace-tools.md) · [配置、工具命名与同步](reference/oi-workspace-tools.md) · [目标归档](../goal-shaping/archive/oi-workspace-tools/2026-11-24-service-toolsets/design.md)。[浏览器与双仓联验](../../tests/oi_workspace_e2e.py)。 |
 | 如何编写 Agent spec、添加独立 Tool，或配置同一插件实例的多个连接？ | [HOME 资源规范](reference/home.md)和[配置生效与恢复的验收](goals/v1.md#home-acceptance) |
-| 怎样从官方或第三方 AgentTemplate 创建普通 Agent 或创造者？怎样验证两个角色的权限与新插件的实际效果？ | [模板、包清单与插件配置](reference/home.md#agent-templates)和[角色、授权与真实调用验收](goals/v1.md#agent-template-acceptance) |
+| Agent 怎样调整自己，怎样通过 OI 管理 RA？什么情况下才编辑 YAML？ | [最小接入与验收](goals/agent-management.md) · [工具、Action 与生效时间](reference/agent-management.md) · [管理数据流](architecture/oi-integration.md#ra-management) · [已有 Agent 与权限边界](reference/agent-management.md#migration) |
+| 怎样从官方或第三方 AgentTemplate 创建 Agent，核验实际权限和插件效果？ | [模板、包清单与插件配置](reference/home.md#agent-templates) · [授权与真实调用验收](goals/v1.md#agent-template-acceptance) |
 | 怎样将一个自定义 Lua 工具和一个 MCP 工具组成同一 Toolset，如何核对实际派发？ | [混合工具集配置](reference/tool-sources.md#mixed-toolset)和[专项验收](goals/v1.md#mixed-toolset-acceptance) |
 | 各官方插件的代码、配置和 YAML 分别放在哪个目录？ | [逐包目录树与设置示例](../design-review.md#packages) |
 | 怎样验收普通交办、Goal 续跑、图片输入、故障切换及结构化结果？ | [目标与验收](goals/v1.md) |

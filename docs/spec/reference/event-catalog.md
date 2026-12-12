@@ -12,7 +12,7 @@
 | 持久记录及查询 | 宿主在原对象顶层写入 `id:string`、`event_id:string`（同一 ID）、`owner:string`（可信租户）、`created_at:integer`（Unix UTC 秒，入库时间）。`GET /api/events/{event_id}` 在调用者的 owner 下读回对象。宿主内生事件另有 `source:"loom"`、`type:string`，下表的业务字段也位于顶层。调用方定义的 `payload` 如存在则保持原层级。 |
 | 运输和消费 | Redis Streams 的一条记录只有 `event_id:string`，Stream 条目的 ID 用作该组的传输回执。本地总线从 SQLite outbox 按组领取待办，使用组内序号和租约确认。两种传输均先按事件 ID 回库读权威 Event，再过滤和消费。 |
 
-发布 API 允许来源身份绑定自己的 `source`。普通用户请求写入 `source:"user"`。来源省略时须区分存储和幂等查找，后者按 `source`、`source_id`、默认 `user` 顺序取值。幂等范围为 owner 和有效来源；优先用 HTTP `Idempotency-Key`，否则用 `source_event_id`。同键同请求返回原 Event，同键异参冲突。公开入口拒绝 `source:"loom"`、`agent.system_prompt_updated` 及 `run.`、`tool.`、`model.`、`delivery.`、`goal.`、`approval.` 名称空间；消费者应一并核对可信来源与类型。外部上报工具结果另走已授权的 `POST /api/tool-calls/{id}/results`，由宿主签发终态事实。[发布入口](../../../src/api.rs) · [持久化、去重与 outbox](../../../src/store.rs) · [Redis 运输](../../../src/bus/redis_stream.rs)
+发布 API 允许来源身份绑定自己的 `source`。普通用户请求写入 `source:"user"`。来源省略时须区分存储和幂等查找，后者按 `source`、`source_id`、默认 `user` 顺序取值。幂等范围为 owner 和有效来源；优先用 HTTP `Idempotency-Key`，否则用 `source_event_id`。同键同请求返回原 Event，同键异参冲突。公开入口拒绝 `source:"loom"`、`agent.system_prompt_updated` 及 `run.`、`tool.`、`model.`、`delivery.`、`goal.`、`approval.` 名称空间；消费者应一并核对可信来源与类型。外部上报工具结果另走已授权的 `POST /api/tool-calls/{id}/results`，由宿主签发终态事实。[发布入口](../../../src/api.rs) · [持久化、去重与 outbox](../../../src/store.rs) · [Redis 运输](../../../src/bus.rs)
 
 例如外部报告经过宿主写入后，消费者可以读到以下原记录。示例 ID 为缩写。
 
@@ -32,13 +32,13 @@
 
 | `type` | 生产者和发生时机 | 顶层附加字段 | 必需处理或同步后续 |
 | --- | --- | --- | --- |
-| `agent.system_prompt_updated` | Catalog 激活 Agent 修订，首次建立提示或有效文本变化；旧 HOME 缺提示头时可补记 | `agent_id:string, agent_revision:string, content:string, previous_event_id:string\|null` | Catalog 同事务更新提示头。下次创建 Run 时从提示头绑定。 |
+| `agent.system_prompt_updated` | Catalog 激活 Agent 修订，首次建立提示或有效文本变化；旧 HOME 缺提示头时可补记 | `agent_id:string, agent_revision:string, content:string, previous_event_id:string\|null` | Catalog 同事务更新提示头。新 Run 从提示头绑定。当前 Run [刷新指令](agent-management.md#refresh-context)后，实际采用它的 ModelCall 另以 `instruction_event_id` 引用该版本。 |
 | `run.system_prompt_updated` | 模型请求组装完毕，本轮有效 system 文本与上一份不同 | `run_id:string, session_id:string, agent_id:string, content:string, base_system_prompt_event_id:string\|null, previous_event_id:string\|null` | ModelCall 同事务引用该 Event。相同文本复用已有 ID。 |
 | `delivery.received` | Delivery 服务接受目标和 action | `delivery_id:string, target:object, source_event_id:string`；target 至少含 `agent_id:string` 或 `session_id:string`，来源 ID 指向被投递的 Event | `attach/start_run/add_input/request_cancel` 的受理已在原事务内落实；按 delivery_id 查结果。 |
 | `run.started` | `start_run` 建立 Run 并入队 | `run_id:string, session_id:string, delivery_id:string, system_prompt_event_id:string` | Worker 从工作队列领取。含义是已建并排队，实际模型请求另见下项。 |
 | `run.input_received` | `add_input` 应用于在途 Run | `run_id:string, session_id:string, delivery_id:string` | 宿主已按该 Run 状态登记输入。 |
 | `run.wait_satisfied` | 等待条件就绪，宿主把 Run 放回工作队列 | `run_id:string, session_id:string, waiting_for:string\|string[], version:integer`，等待项引用 ToolCall，version 为入队时 Run 修订 | 供观察续跑；worker 从队列领取。 |
-| `model.inference_requested` | 执行器持久化 ModelCall | `run_id:string, session_id:string, call_id:string, system_prompt_event_id?:string` | 已登记这次推理尝试，宿主通过既有调用路径请求供应方。工具目录、消息和 tokens 查 ModelCall。 |
+| `model.inference_requested` | 执行器持久化 ModelCall | `run_id:string, session_id:string, call_id:string, system_prompt_event_id?:string, instruction_event_id?:string` | 已登记这次推理尝试，宿主通过既有调用路径请求供应方。工具目录、消息和 tokens 查 ModelCall。 |
 | `model.completed`、`model.failed` | 执行器将该 ModelCall 标为终态 | `run_id:string, session_id:string, call_id:string` | 执行器按返回值继续或重试。底层存储助手按终态拼接 `model.{status}`，也能表示 `model.cancelled`；当前模型执行器只写 completed、failed。 |
 | `tool.call_requested` | 工具执行器为直接工具或程序子调用创建 ToolCall | `run_id:string, session_id:string, call_id:string` | 工具按已绑定的目录、授权与执行入口派发。工具名、参数、父调用去 ToolCall 读取。此处键名为 `call_id`。 |
 | `tool.progress` | 外部工具的非终态回执被接纳 | `run_id:string, session_id:string, tool_call_id:string, status:string, result:json, note_ref?:string` | 进展写入工具历史。回执可用状态为 `accepted/progress/running/pending/waiting`；result 为被接受的非终态回执。 |

@@ -251,7 +251,9 @@ impl Catalog {
             };
             match oi_http::service_peers(instance, key) {
                 Err(e) => Err(e),
-                Ok(None) if peer_scoped => Err("forbidden: missing OIS service peer mapping".into()),
+                Ok(None) if peer_scoped => {
+                    Err("forbidden: missing OIS service peer mapping".into())
+                }
                 Ok(mapping) => {
                     peer_scoped = mapping.is_some();
                     self.oi_snapshot(&inst, &settings, mapping.as_ref()).await

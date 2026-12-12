@@ -1,12 +1,15 @@
 //! Versioned HOME resources, agent templates and dispatch-time tool authorization.
 mod bundled;
 mod home;
+mod management;
+pub(crate) use management::{receipt as change_receipt, redact};
 mod install;
 pub(crate) mod lua;
 mod mcp;
 mod oi;
 pub(crate) mod oi_http;
 mod oi_workspace;
+mod remote;
 mod resources;
 mod run_selection;
 mod store;
@@ -43,6 +46,7 @@ pub use oi_workspace::validate_workspace_selector;
 #[derive(Clone)]
 pub struct Catalog {
     home: Arc<PathBuf>,
+    models: Arc<BTreeSet<String>>,
     http: reqwest::Client,
     pub(crate) oi_http: reqwest::Client,
 }
@@ -68,7 +72,6 @@ fn schema(s: &Value, v: &Value) -> R<()> {
     validator.validate(v).map_err(|e| format!("invalid: {e}"))
 }
 const DAILY: &[&str] = &[
-    "agents.get",
     "sessions.history",
     "events.search",
     "write_note",
@@ -84,12 +87,18 @@ const AUTHOR: &[&str] = &[
     "plugins.set_enabled",
 ];
 const SELF: &[&str] = &[
-    "agents.update",
-    "settings.get",
-    "settings.update",
+    "self.get",
+    "self.capabilities",
+    "self.history",
+    "self.update",
+    "self.restore",
     "context.preview",
 ];
+const SETTINGS: &[&str] = &["settings.get", "settings.update"];
 fn builtin(name: &str) -> Value {
+    if SELF.contains(&name) {
+        return management::descriptor(name);
+    }
     if name == "ask_user" {
         return json!({"id":name,"description":"Ask the current user for missing information and wait for their reply.","input_schema":{"type":"object","properties":{"question":{"type":"string","minLength":1}},"required":["question"],"additionalProperties":false},"direct":true,"source":"builtin","requires_approval":false,"revision":"1"});
     }
@@ -132,7 +141,6 @@ fn builtin(name: &str) -> Value {
         ],
         "settings.get" => &[("id", "string")],
         "settings.update" => &[("id", "string"), ("settings", "object")],
-        "agents.update" => &[("id", "string"), ("patch", "object")],
         _ => &[],
     };
     let props: serde_json::Map<_, _> = keys
@@ -179,6 +187,7 @@ impl Catalog {
         };
         let catalog = Self {
             home: Arc::new(home),
+            models: Default::default(),
             http,
             oi_http,
         };
@@ -210,18 +219,7 @@ impl Catalog {
     }
     pub fn templates_for(&self, owner: &str, admin: bool) -> R<Value> {
         let mut result = vec![];
-        for (name, bindings) in [
-            ("standard", vec!["loom.daily"]),
-            (
-                "creator",
-                vec!["loom.daily", "plugins.authoring", "loom.self_management"],
-            ),
-        ] {
-            let tools: Vec<_> = bindings.iter().map(|t| json!({"toolset":t})).collect();
-            result.push(
-                json!({"id":name,"source":"loom","version":"1","spec":{"name":name,"tools":tools}}),
-            );
-        }
+        result.push(json!({"id":"standard","source":"loom","version":"1","spec":{"name":"standard","tools":[{"toolset":"loom.daily"},{"toolset":"loom.self"}]}}));
         for inst in self.all("plugin")? {
             let visible = admin
                 || !inst["allowed_owners"].is_array()
@@ -244,7 +242,8 @@ impl Catalog {
             self.all("agent")?
                 .into_iter()
                 .filter(|x| admin || x["owner"] == owner)
-                .collect::<Vec<_>>()
+                .map(management::normalized)
+                .collect::<R<Vec<_>>>()?
         ))
     }
     pub fn get_agent(&self, owner: &str, admin: bool, key: &str) -> R<Value> {
@@ -252,7 +251,7 @@ impl Catalog {
         if !admin && a["owner"] != owner {
             return Err("not found: agent".into());
         }
-        Ok(a)
+        management::normalized(a)
     }
     pub fn create_agent(&self, owner: &str, admin: bool, request: Value) -> R<Value> {
         let key = id(string(&request, "id")?)?;
@@ -273,6 +272,7 @@ impl Catalog {
             return Err("invalid: ambiguous template source".into());
         }
         let mut agent = template["spec"].clone();
+        agent["self_management"] = json!({"enabled":false,"fields":[]});
         let mut supplied = request.clone();
         if let Some(m) = supplied.as_object_mut() {
             for k in [
@@ -288,9 +288,12 @@ impl Catalog {
                 m.remove(k);
             }
         }
+        management::owner_patch(&mut agent, &mut supplied)?;
         merge(&mut agent, &supplied);
         if let Some(v) = request.get("spec") {
-            merge(&mut agent, v)
+            let mut v = v.clone();
+            management::owner_patch(&mut agent, &mut v)?;
+            merge(&mut agent, &v)
         }
         agent["id"] = json!(key);
         agent["kind"] = json!("Agent");
@@ -306,14 +309,22 @@ impl Catalog {
         } else {
             json!({})
         };
+        let agent = management::normalized(agent)?;
         self.validate_agent(&agent, None)?;
-        self.save_agent(key, agent, Some(""))
+        self.save_agent(key, agent, Some(""), owner, false)
     }
     pub fn patch_agent(&self, owner: &str, admin: bool, key: &str, patch: Value) -> R<Value> {
         let previous = self.get_agent(owner, admin, key)?;
         let mut a = previous.clone();
         let mut p = patch.clone();
         let fields = p.as_object_mut().ok_or("invalid: expected patch")?;
+        let refresh = match fields.remove("refresh_context") {
+            None => false,
+            Some(request) if request == json!({"scopes":["instructions"]})
+                && (fields.contains_key("instructions") || fields.contains_key("system_prompt")) => true,
+            Some(_) => return Err("invalid: refresh_context on an Agent patch requires instructions and only the instructions scope".into()),
+        };
+        fields.remove("context_refresh");
         for k in ["id", "owner", "template", "revision", "expected_revision"] {
             fields.remove(k);
         }
@@ -336,9 +347,11 @@ impl Catalog {
         } else if fields.contains_key("default_workspaces") {
             a.as_object_mut().unwrap().remove("default_workspace");
         }
+        management::owner_patch(&mut a, &mut p)?;
         merge(&mut a, &p);
+        let a = management::normalized(a)?;
         self.validate_agent(&a, Some(&previous))?;
-        self.save_agent(key, a, Some(&rev))
+        self.save_agent(key, a, Some(&rev), owner, refresh)
     }
     // Only for revisioned writes via save_locked. The logical path keeps
     // case-alias checks active on PostgreSQL without consulting a pod's files.
@@ -352,11 +365,38 @@ impl Catalog {
     fn agent_path(&self, key: &str) -> R<PathBuf> {
         self.declaration_path(PathBuf::from("agents").join(id(key)?).join("agent.yaml"))
     }
-    fn save_agent(&self, key: &str, a: Value, expect: Option<&str>) -> R<Value> {
+    fn save_agent(
+        &self,
+        key: &str,
+        a: Value,
+        expect: Option<&str>,
+        owner: &str,
+        refresh: bool,
+    ) -> R<Value> {
         let p = self.agent_path(key)?;
-        self.save("agent", key, a, expect, Some(&p))
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(loom_core::db::TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let mut result = Self::save_agent_locked(
+            &tx,
+            key,
+            expect,
+            &p,
+            a,
+            json!({"source":"api","actor":owner}),
+        )?;
+        if refresh {
+            result["context_refresh"] =
+                crate::store::refresh_agent_runs(&tx, &result).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(result)
     }
     fn validate_agent(&self, a: &Value, previous: Option<&Value>) -> R<()> {
+        if a.get("refresh_context").is_some() || a.get("context_refresh").is_some() {
+            return Err("invalid: refresh_context is a PATCH option, not an Agent field".into());
+        }
         if let Some(hosts) = a["grants"].get("service_hosts") {
             for (set, names) in hosts
                 .as_object()
@@ -407,13 +447,23 @@ impl Catalog {
         for (set, group) in [
             ("loom.daily", DAILY),
             ("plugins.authoring", AUTHOR),
-            ("loom.self_management", SELF),
+            ("loom.self", SELF),
+            ("plugins.settings", SETTINGS),
         ] {
             let mut members = vec![];
             for &name in group {
-                let readable = DAILY.contains(&name)
-                    || matches!(name, "harness.docs" | "harness.inspect" | "context.preview");
-                if readable || includes(&grants["operations"], name) {
+                let permitted = if SELF.contains(&name) {
+                    !matches!(name, "self.update" | "self.restore")
+                        || !management::self_fields(a).is_empty()
+                } else {
+                    DAILY.contains(&name)
+                        || matches!(name, "harness.docs" | "harness.inspect")
+                        || includes(&grants["operations"], name)
+                };
+                if permitted {
+                    if SELF.contains(&name) {
+                        automatic.insert(name.to_owned());
+                    }
                     tools.insert(name.to_owned(), builtin(name));
                     members.push(name.to_owned());
                 }
@@ -421,6 +471,11 @@ impl Catalog {
             sets.insert(set.to_owned(), members);
         }
         for src in self.all("tool")? {
+            if src["id"].as_str().is_some_and(|n| SELF.contains(&n))
+                || src["binding"]["source"]["app"] == "ra-home"
+            {
+                continue;
+            }
             if matches!(scope, OiScope::Exclude) && src["source"] == "oi" {
                 continue;
             }

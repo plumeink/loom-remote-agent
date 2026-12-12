@@ -68,73 +68,107 @@ impl Store {
         key: &str,
         max_rounds: Option<u64>,
     ) -> Result<Value> {
-        self.tx(|c| {
-            let op = format!("session-control:{sid}");
-            if let Some(response) = replay(c, owner, &op, Some(key), request)? {
-                return Ok(serde_json::from_str(&response)?);
-            }
-            let session = load(c, owner, "session", sid)?;
-            let action = field(request, "action")?;
-            let mut delivery_body = json!({"target":{"session_id":sid}});
-            let (rid, apply, delivery_action) = match action {
-                "continue" => {
-                    // Project only the continuation contract. A long Run can have a large transcript.
-                    let previous = fetch_many(c,
+        self.tx(|c| self.control_session_in(c, owner, sid, request, key, max_rounds))
+    }
+
+    pub(super) fn control_session_in(
+        &self,
+        c: &Connection,
+        owner: &str,
+        sid: &str,
+        request: &Value,
+        key: &str,
+        max_rounds: Option<u64>,
+    ) -> Result<Value> {
+        let op = format!("session-control:{sid}");
+        if let Some(response) = replay(c, owner, &op, Some(key), request)? {
+            return Ok(serde_json::from_str(&response)?);
+        }
+        let session = load(c, owner, "session", sid)?;
+        let action = field(request, "action")?;
+        let mut delivery_body = json!({"target":{"session_id":sid}});
+        let (rid, apply, delivery_action) = match action {
+            "continue" => {
+                // Project only the continuation contract. A long Run can have a large transcript.
+                let previous = fetch_many(c,
                         "SELECT json_object('id',id,'status',doc->>'status','goal',doc->'goal',
                             'goal_completed',doc->'goal_completed','result_schema',doc->'result_schema')
                          FROM objects WHERE owner=?1 AND kind='run' AND parent=?2 ORDER BY seq DESC LIMIT 1",
                         params![owner,sid])?.pop();
-                    if let Some(expected) = request.get("expected_previous_run_id") {
-                        if !expected.is_null() && !expected.is_string() {
-                            return Err(StoreError::Invalid("expected_previous_run_id must be a Run ID or null".into()));
-                        }
-                        if expected.as_str() != previous.as_ref().and_then(|v| v["id"].as_str()) {
-                            return Err(StoreError::Conflict("the session has a newer Run".into()));
-                        }
+                if let Some(expected) = request.get("expected_previous_run_id") {
+                    if !expected.is_null() && !expected.is_string() {
+                        return Err(StoreError::Invalid(
+                            "expected_previous_run_id must be a Run ID or null".into(),
+                        ));
                     }
-                    let active: Option<String> = c.query_row(
+                    if expected.as_str() != previous.as_ref().and_then(|v| v["id"].as_str()) {
+                        return Err(StoreError::Conflict("the session has a newer Run".into()));
+                    }
+                }
+                let active: Option<String> = c.query_row(
                         "SELECT id FROM objects WHERE owner=?1 AND kind='run' AND parent=?2
                          AND doc->>'status' NOT IN ('completed','failed','cancelled') ORDER BY seq DESC LIMIT 1",
                         params![owner, sid], |row| row.get(0)
                     ).optional()?;
-                    let apply = active.is_none();
-                    if let Some(previous) = previous.filter(|v| matches!(v["status"].as_str(), Some("failed" | "cancelled"))) {
-                        if previous["goal_completed"] != true {
-                            delivery_body["goal"] = previous["goal"].clone();
-                        }
-                        delivery_body["result_schema"] = previous["result_schema"].clone();
+                let apply = active.is_none();
+                if let Some(previous) = previous
+                    .filter(|v| matches!(v["status"].as_str(), Some("failed" | "cancelled")))
+                {
+                    if previous["goal_completed"] != true {
+                        delivery_body["goal"] = previous["goal"].clone();
                     }
-                    (active.unwrap_or_else(|| id("run")), apply, "start_run")
+                    delivery_body["result_schema"] = previous["result_schema"].clone();
                 }
-                "stop" => {
-                    let rid = field(request, "run_id")?;
-                    let run = load(c, owner, "run", rid)?;
-                    if run["session_id"] != sid { return Err(StoreError::NotFound); }
-                    (rid.to_owned(), !terminal(&run["status"]), "request_cancel")
-                }
-                _ => return Err(StoreError::Invalid("unknown session control action".into())),
-            };
-            if request.get("reason").is_some_and(|v| !v.is_string() || action != "stop") {
-                return Err(StoreError::Invalid("reason must be text for a stop action".into()));
+                (active.unwrap_or_else(|| id("run")), apply, "start_run")
             }
-            let mut response = json!({"run_id":rid,"event_id":null,"applied":apply});
-            if apply {
-                let event = emit(c, owner, "run.control", json!({
+            "stop" => {
+                let rid = field(request, "run_id")?;
+                let run = load(c, owner, "run", rid)?;
+                if run["session_id"] != sid {
+                    return Err(StoreError::NotFound);
+                }
+                (rid.to_owned(), !terminal(&run["status"]), "request_cancel")
+            }
+            _ => return Err(StoreError::Invalid("unknown session control action".into())),
+        };
+        if request
+            .get("reason")
+            .is_some_and(|v| !v.is_string() || action != "stop")
+        {
+            return Err(StoreError::Invalid(
+                "reason must be text for a stop action".into(),
+            ));
+        }
+        let mut response = json!({"run_id":rid,"event_id":null,"applied":apply});
+        if apply {
+            let event = emit(
+                c,
+                owner,
+                "run.control",
+                json!({
                     "action":action,"session_id":sid,"run_id":rid,"agent_id":session["agent_id"],
                     "reason":request.get("reason")
-                }))?;
-                let eid = field(&event, "id")?;
-                delivery_body["run_id"] = json!(rid);
-                delivery_body["action"] = json!(delivery_action);
-                delivery_body["agent_snapshot"] = json!({"_max_rounds":max_rounds});
-                let delivery = apply_delivery(self.catalog.as_ref(),c,owner,eid,delivery_body,None, Some(&rid))?;
-                response["event_id"] = json!(eid);
-                response["delivery_id"] = delivery["id"].clone();
-            }
-            // A retry of a no-op must remain a no-op even after the existing Run finishes.
-            remember(c,owner,&op,Some(key),request,&response.to_string())?;
-            Ok(response)
-        })
+                }),
+            )?;
+            let eid = field(&event, "id")?;
+            delivery_body["run_id"] = json!(rid);
+            delivery_body["action"] = json!(delivery_action);
+            delivery_body["agent_snapshot"] = json!({"_max_rounds":max_rounds});
+            let delivery = apply_delivery(
+                self.catalog.as_ref(),
+                c,
+                owner,
+                eid,
+                delivery_body,
+                None,
+                Some(&rid),
+            )?;
+            response["event_id"] = json!(eid);
+            response["delivery_id"] = delivery["id"].clone();
+        }
+        // A retry of a no-op must remain a no-op even after the existing Run finishes.
+        remember(c, owner, &op, Some(key), request, &response.to_string())?;
+        Ok(response)
     }
 }
 

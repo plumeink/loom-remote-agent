@@ -127,9 +127,9 @@ impl Catalog {
         for pin in array(&run["oi_bindings"]).chain(previous.iter().filter(|t| t["source"] == "oi"))
         {
             if let Some(name) = pin["model_name"].as_str() {
-                reserved
-                    .entry(name)
-                    .or_insert_with(|| json!({"id":pin["id"],"revision":pin["revision"]}));
+                reserved.entry(name).or_insert_with(
+                    || json!({"id":pin["id"],"revision":pin["revision"],"direct":pin["direct"]}),
+                );
             }
         }
         let mut before: BTreeSet<_> = previous
@@ -150,7 +150,8 @@ impl Catalog {
             .unwrap_or_default()
         {
             let name = string(&pin, "model_name")?.to_owned();
-            if let Some(old) = reserved.get(&name)
+            let original = reserved.get(&name);
+            if let Some(old) = original
                 && (old["id"] != pin["id"] || old["revision"] != pin["revision"])
             {
                 blocked.push(format!(
@@ -158,18 +159,22 @@ impl Catalog {
                 ));
                 continue;
             }
-            if let Some(old) = previous
+            let prior = previous
                 .iter()
-                .find(|t| t["source"] == "oi" && t["id"] == pin["id"])
-            {
+                .find(|t| t["source"] == "oi" && t["id"] == pin["id"]);
+            // The original native schema survives deselection. Reuse it only
+            // for the same binding and only while direct use remains allowed.
+            let was_direct = original
+                .and_then(|p| p["direct"].as_bool())
+                .unwrap_or_else(|| prior.is_some_and(|p| p["direct"] == true));
+            pin["direct"] = json!(was_direct && pin["direct"] == true);
+            if let Some(old) = prior {
                 if old["model_name"] != name || old["revision"] != pin["revision"] {
                     blocked.push(format!("{name}: changed source or alias"));
                     continue;
                 }
-                pin["direct"] = old["direct"].clone();
                 before.remove(name.as_str());
             } else {
-                pin["direct"] = json!(false);
                 added.push(name);
             }
             retained.push(pin);

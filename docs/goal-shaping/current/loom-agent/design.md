@@ -22,21 +22,19 @@ RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既�
 
 ## 第一期交付目标
 
-普通用户能通过 API 从模板创建 Agent，在一个 Session 中交办工作、领取基于真实工具结果的答复，断线重连后继续追问。例如查询 T42 得到错误码，稍后问“在哪一行”，新的 Run 能沿原报告读到第 280 行，CI 查询总计一次。管理员和创造者在各自授权范围内配置与扩展同一服务。长任务、回执丢失和更换 worker 时，用户仍可追踪原交办及其结果。
+普通用户能通过 API 从模板创建 Agent，在一个 Session 中交办工作、领取基于真实工具结果的答复，断线重连后继续追问。例如查询 T42 得到错误码，稍后问“在哪一行”，新的 Run 能沿原报告读到第 280 行，CI 查询总计一次。用户和获授权的 Agent 可以维护同一服务。长任务、回执丢失和更换 worker 时，用户仍可追踪原交办及其结果。
 
-第一期按用户视角验收。由 Codex 操作可运行测试实例的 HTTP API，用实际请求与响应、关联的运行记录和外部接收方记录验证已确认场景。各用例保留自己的实测结论，失败或受阻时能查明停在哪一步。普通模板省略模型时采用部署默认值。等待用户澄清时保存问题和 Run 的关联，普通 Run 的总轮数上限在受理时固定。[第一期验收标准](../../../spec/goals/v1.md#phase-one-acceptance) · [本轮讨论归档](../../archive/loom-agent/2026-11-24-api-acceptance/design.md)
+第一期按用户视角验收。由 Codex 操作可运行测试实例的 HTTP API，用实际请求与响应、关联的运行记录和外部接收方记录验证已确认场景。各用例保留自己的实测结论，失败或受阻时能查明停在哪一步。标准模板省略模型时采用部署默认值。等待用户澄清时保存问题和 Run 的关联，普通 Run 的总轮数上限在受理时固定。[第一期验收标准](../../../spec/goals/v1.md#phase-one-acceptance) · [本轮讨论归档](../../archive/loom-agent/2026-11-24-api-acceptance/design.md)
 
 ## Agent
 
-Agent 是 harness 中承担工作的主体。Agent 定义包含必要的 system prompt，作为调用模型时使用的内置指令。Agent 也需要一段可供了解其职责的简介，简介的格式和填写要求留待确定。
+每个 Agent 有独立的定义、配置修订和会话。所有 Agent 采用同一种运行机制。模板提供初始配置，权限来自实际授予的操作、资源与字段。新建时提供 `standard`，保留第三方插件的版本化 AgentTemplate。按来源与版本创建后，后续模板更新不影响已有 Agent。[模板清单与示例](../../../spec/reference/home.md#agent-templates)
 
-### 从模板创建 Agent
+### 自己的配置与 RA 管理
 
-首版提供普通模板 `standard` 和创造者模板 `creator`，第三方插件也可以提供 AgentTemplate。每个不可变包版本在 `plugin.yaml` 的 `agent_templates` 中列出 `templates/agents/*.yaml`。`AgentTemplate.spec` 复用 Agent 定义字段。调用方可查看可用模板的 ID、简介、来源和包版本，再选定版本、指定新 Agent ID，生成一份独立的 `agent.yaml`。已有 Agent 保留自己的配置，后续创建可选择新模板版本。[模板清单与示例](../../../spec/reference/home.md#agent-templates)
-
-普通 Agent 可以查询自身定义、当前 Session 的历史、直接投给自身 Agent Inbox 的事实，并在当前 Session 写入、检索、读取 Note。两条查询分别按实际会话及收件目标取数，宿主从调用上下文确定当前身份。创造者额外具备开发和管理能力，可查生效版本和随包文档，编写、安装、在获准范围启停插件，修改自身绑定和获准的实例配置，并预览上下文。验证新工具时，应从下一轮实际目录调用，沿 ToolCall 核实执行版本和结果。工具集绑定说明角色可用的操作，每次管理或派发仍受调用者的实际授权约束。
-
-模板示例中，普通 Agent 绑定 `loom.daily`，创造者再绑定 `plugins.authoring` 和 `loom.self_management`。这些工具集名及管理工具名可随接口定版，角色能力和授权边界按上述行为验收。
+- **查看和调整自己。** RA 内置 `loom.self`，运行上下文确定当前 Agent。默认可自查，所有者按字段授权修改。所有者指令与自写指令分别保存，Agent 只维护后者。它可以在获准范围内调整工具绑定和默认选择，预览、查历史、恢复修订。基础指令和模型从下一 Run 生效，工作区与 Service 默认值供以后创建会话时采用。
+- **管理 RA 的其他资源。** 通过内嵌 OIC SDK 提供 `remote-agent` App。管理员按需发布成员和目标范围，使用者选择获准的 Service 即可。Agent 沿用工具搜索与 Code Mode。管理其他 Agent、投递消息、查询或控制运行、查看目录和管理插件可以分别授权。日常会话历史、直接收件和 Note 仍按当前会话或 Agent 的权限读取。
+- **维护同一份定义。** 内置工具、WebUI/API、OI 管理操作和显式使用的 RA HOME 文件视图共享资源校验、修订和审计。普通项目文件不改变 RA 运行配置。模型无需选择文件路径或重复提交。停用原有特权模板，保留已有 Agent、历史和实际授权。[目标与验收](../../../spec/goals/agent-management.md) · [工具与旧配置迁移](../../../spec/reference/agent-management.md)
 
 消费配置的插件包独立声明 `agent_config_schema`，其他提供方的模板也可预填相应字段。创建时按目标插件实例校验 `spec.extensions.<instance-id>`，宿主调用该实例时，只将当前 Agent 对应修订的那份数据传入其 `ctx.agent_config`。实例 Settings 继续由实例管理。同包的其他实例、同一实例处理的其他 Agent 各有自己的配置范围。
 
@@ -56,7 +54,7 @@ Skill 留作后续接入需求。已有方向是由插件从本地 `SKILL.md` �
 
 ### System prompt section
 
-Section 是插件贡献给 system prompt 的一段内容，有注册、刷新和撤出三个操作。Tool 和工具集注册时都可以附带 section。Session 发起时，由 system prompt 插件把 Agent 基础指令和对该 Session 生效的 section 组装成初始 system prompt。此后每次模型调用前检查相关变更，已撤出的片段从后续请求移除。Session 内手动切换工具集留待以后。
+Section 是插件贡献给 system prompt 的一段内容，有注册、刷新和撤出三个操作。Tool 和工具集注册时都可以附带 section。每个 Run 受理时固定所有者指令与 Agent 自写指令。system prompt 插件把它们和对该 Session 生效的 section 组装成系统提示。此后每次模型调用前检查 section 变化，已撤出的片段从后续请求移除。Session 内手动切换工具集留待以后。
 
 ## 云端运行需要覆盖的场景
 

@@ -293,6 +293,43 @@ async fn route(
                 .map_err(|_| ApiError(StatusCode::NOT_FOUND, "attachment not accessible".into()))?;
             Ok(json!({"id":id,"deleted":true}))
         }
+        ("GET", ["management-candidates"]) => {
+            let action = q.get("action").ok_or_else(|| bad("missing action"))?;
+            let target = q
+                .get("agent_id")
+                .or_else(|| q.get("instance_id"))
+                .map(String::as_str);
+            let field = q.get("field").map(String::as_str);
+            let mut matches = vec![];
+            for a in app
+                .catalog
+                .list_agents(o, false)
+                .map_err(catalog_err)?
+                .as_array()
+                .unwrap()
+            {
+                let id = a["id"].as_str().unwrap();
+                let allowed = if target == Some(id) && action == "update_agent" {
+                    app.catalog.can_edit_self(a, field)
+                } else {
+                    app.catalog
+                        .preview_selection(a, None, &json!({}))
+                        .ok()
+                        .is_some_and(|tools| {
+                            tools.as_array().is_some_and(|rows| {
+                                rows.iter().any(|tool| {
+                                    tool["source"] == "oi"
+                                        && db.can_manage(o, id, action, target, field, tool)
+                                })
+                            })
+                        })
+                };
+                if allowed {
+                    matches.push(json!({"id":id,"name":a["name"]}));
+                }
+            }
+            Ok(json!(matches))
+        }
         ("GET", ["agents"]) => app.catalog.list_agents(o, who.admin).map_err(catalog_err),
         ("POST", ["agents"]) => app
             .catalog
@@ -378,19 +415,27 @@ async fn route(
         }
         ("POST", ["sessions"]) => {
             prepare_choices(app, o, None, &mut body)?;
-            Ok(db.create_session(o, body)?)
+            Ok(crate::store::native::session_doc(
+                &db.create_session(o, body)?,
+            ))
         }
         ("PATCH", ["sessions", sid]) => {
             let session = db.get(o, "session", sid)?;
             if !body.as_object().is_some_and(|b| {
                 !b.is_empty()
-                    && b.keys()
-                        .all(|k| matches!(k.as_str(), "workspace" | "workspaces" | "services"))
+                    && b.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "workspace" | "workspaces" | "services" | "title" | "expected_revision"
+                        )
+                    })
             }) {
-                return Err(bad("Session PATCH expects workspaces or services"));
+                return Err(bad("Session PATCH expects title, workspaces or services"));
             }
             prepare_choices(app, o, Some(&session), &mut body)?;
-            Ok(db.select_resources(o, sid, &session, &body)?)
+            Ok(crate::store::native::session_doc(
+                &db.select_resources(o, sid, &session, &body)?,
+            ))
         }
         ("POST", ["sessions", sid, "control"]) => {
             let key = key.ok_or_else(|| bad("session control requires Idempotency-Key"))?;
@@ -400,7 +445,7 @@ async fn route(
         }
         ("POST", ["events"]) => {
             if body.get("type").and_then(Value::as_str).is_some_and(|t| {
-                t == "agent.system_prompt_updated"
+                matches!(t, "agent.system_prompt_updated" | "agent.revision_applied")
                     || t.split('.').next().is_some_and(|s| {
                         matches!(
                             s,
@@ -492,6 +537,7 @@ async fn route(
         ) => {
             let mut item = db.get(o, p[0], id)?;
             if p[0] == "sessions" {
+                item = crate::store::native::session_doc(&item);
                 item["version"] = json!(db.history(o, id)?.as_array().map(Vec::len));
             }
             Ok(item)

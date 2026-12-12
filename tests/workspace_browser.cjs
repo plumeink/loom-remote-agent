@@ -12,6 +12,7 @@ const actions = ['list_workspaces','get_workspace','list_available_apps','create
 const services = ['docs','search','manager'].map(service => ({id:'office.' + service,
   instance:'office',service,kind:service === 'manager' ? 'manager' : 'ordinary',source:'oi',ready:true,
   hosts:['mac-a','mac-b']}));
+services[0].members = ['office.docs.list_files', 'office.docs.read_file'];
 const ref = workspace_ref => ({instance:'office',workspace_ref});
 const initial = {workspace_id:'alpha',name:'Loom One',environment:'code',directory:'one',
   apps:['filesystem'],alias:'one',status:'ready',revision:'r1'};
@@ -157,6 +158,11 @@ async function test(p) {
   const permission = text => dialog.locator('.ws-permission').filter({hasText:text});
   assert.ok(await permission('mac / Loom One').getByLabel('默认').isChecked());
   assert.equal(await permission('old-alpha').count(),0);
+  const resources = permission('docs').locator('.ws-service-members');
+  await resources.locator('summary').click();
+  assert.match(await resources.innerText(), /mac-a、mac-b/);
+  assert.match(await resources.innerText(), /list_files、read_file/);
+  await resources.locator('summary').click();
   for (const text of ['mac / Loom One','mac / Loom OI','docs','search','manager']) {
     const row = permission(text);
     await row.getByLabel('允许').check();

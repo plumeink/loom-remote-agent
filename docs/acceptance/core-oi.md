@@ -47,7 +47,7 @@ $mode = Join-Path $bin code-mode/app.yaml
 python tests/oi_install_browser_e2e.py --native --ui --tls --bin $bin --archive $archive --state "$out/browser-state" --temp $out
 ```
 
-核对安装包的 SHA-256、管理 Action、Agent 和 Session 选择范围。停止第一个 RA 进程，由另一个进程批准。重试丢失响应的审批后仍只安装一次。现有 Run 调用 `refresh_tools`，通过已授权的浏览器打开 GitHub，并核验标签页 ID、HTTP 200、导航已提交及最终地址。先撤 Agent 授权，再撤 OIS 发布，分别核对拒绝结果。
+核对安装包的 SHA-256、管理 Action、Agent 和 Session 选择范围。停止第一个 RA 进程，由另一个进程批准。重试丢失响应的审批后仍只安装一次。现有 Run 调用 `refresh_context({"scopes":["tools"]})`，通过已授权的浏览器打开 GitHub，并核验标签页 ID、HTTP 200、导航已提交及最终地址。先撤 Agent 授权，再撤 OIS 发布，分别核对拒绝结果。
 
 ## 区分兼容夹具和交付程序
 

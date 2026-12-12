@@ -2,6 +2,10 @@
 
 Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下一轮模型应当看到的上下文。**RA 保留管理自身状态与上下文的内置工具。对设备、应用和执行环境的操作统一经 OI。** Remote Agent 的部署位置可以独立于 Agent 操作的设备、应用和工作区。这个目标适用于宿主、官方插件和第三方扩展，是后续功能设计与现有实现迁移的依据。
 
+## Agent 如何参与管理
+
+每个 Agent 都能认识自己。所有者按字段开放自我修改后，Agent 通过内置 `loom.self` 维护自己的工作方法和已获准的选择。管理其他 Agent、会话、运行和共享插件时，按需要选用 RA 经 OI 发布的 `remote-agent` Service。两者共用 RA 的资源管理能力。模板只提供初始配置，接入不需要另建特殊身份或挂载工作区。[接入方式与验收](agent-management.md) · [权限、修订与迁移](../reference/agent-management.md)
+
 ## 为什么聚焦 Agent 与上下文
 
 **让 Agent 能从上一次的进展继续。** 用户点「继续运行」时，Remote Agent 要知道用户原来要求什么、哪些工具已经执行、哪些结果已经回来、还有什么待核实。即使历史经过压缩，它也要把这些事实带进下一轮模型输入。缺少一条回执，模型就可能重复执行已经完成的操作。即使 Agent 只有一个工具，可靠地接续对话和工作也已经是一项完整的产品职责。
@@ -17,7 +21,7 @@ Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下�
 | 模型这一轮看到什么？ | Remote Agent 管理 Agent 定义、Session、Run、系统指令、消息、事件和压缩记录。它将内置入口与从 OI 取得的工具契约合并，结合 Agent 的可用范围与 Session 选择装配 Toolset，将工具描述和已有结果编入模型输入。 |
 | 模型请求调用工具后怎么办？ | Remote Agent 登记 ToolCall，保存工具身份、参数、授权范围与调用标识。内置工具按宿主权限处理，外部调用通过 OI 提交。它按回执推进、等待或结束 Run，并负责把结果或结果引用放回正确的对话。恢复外部调用时沿原请求向 OI 核对已知状态。 |
 | 操作实际在哪里、怎么执行？ | OI 通过 Service 发布 Action，在自身或获授权的受控端执行，也可接入第三方工具。OIS 核验通用授权、登记与绑定。Workspace OIApp 管理项目和实例映射，RA 插件按契约装配工具。凭据、文件系统、进程、命令、沙箱和执行侧恢复由执行端管理。Agent 可另获授权[远程装包](../reference/oi-http-workspaces.md#package-manager)，RA 不承担安装分发。 |
-| 外部应用如何交办工作？ | RA 通过内嵌 OIC SDK 登记获准开放的 App 与成员。OIS 按授权发布 Service，调用方选择成员。RA 核验入口、收取消息并自行选择 Agent、Session 和 Run。 |
+| 外部应用如何管理或交办？ | RA 通过内嵌 OIC SDK 登记获准开放的 Action。OIS 按授权发布 Service。RA 复核操作和目标，处理资源变更或可靠收件。`call_agent` 交给目标选会话，`send_message` 指向获准的已有会话。 |
 | 怎样可靠通信和运行插件？ | RA 嵌入 Loom Core，使用其事件与插件机制。OIC SDK 按 OIS 协议完成双向接入，复用同一份 Core 实例。订阅、归属与重投由 Core 管理，完成条件由宿主解释。 |
 | 谁保存运行与投递状态？ | RA 维护业务表，Core 维护内部表和迁移。嵌入时沿用 RA 的本地事务，业务变更和相应投递记录一起提交或回滚。[存储与部署条件](../architecture/oi-integration.md#storage) |
 
@@ -95,6 +99,6 @@ RA 的发行程序可部署 OI 与 RA，也可只部署 RA 并复用独立 OIS�
 | 子调用已发出写入，回执丢失，停止 Run 后再收到迟到回执。 | 停止新增子调用，核对原写入。未确认时保留未知状态，不重跑程序。迟到结果可审计，不恢复已停止的 Run。 |
 | 保存、测试并发布程序修订 1。另一个 Session 已有获准的 Code Mode 执行器，业务成员仅授予发布后的程序。原 Session 结束后再调用，期间换到修订 2，随后撤权。 | 仅保存或仅登记实例 Action、尚无相应 Service 发布时，新成员不会出现在模型目录。获准后能搜索调用，无权改源码。已受理的调用仍对应修订 1，核准新来源后可主动刷新或在下一 Run 发现修订 2。失效的旧绑定不能偷偷换版本，撤权后不再派发新调用。 |
 
-## 当前实现与目标的差距
+## 实现与兼容范围
 
-现有版本已有 OI Service 发现、Toolset 装配和回执关联。当前执行使用 [OI HTTP 适配器](../../../src/catalog/oi_http.rs)，内嵌 OIC SDK、跨部署 Core 通信与 Agent 入口登记仍待实现。仍需迁移直接操作外部环境的 HOME 或插件 Lua 工具、直连通用 MCP 和在宿主解释 Code Mode 的路径。宿主内置管理工具保留。线上还存在针对特定工作区 Service 注入 `session_id` 的适配；该映射由对应 App 解释。现有配置和验收记录可用于核对迁移前后的行为。[现有工具派发](../../../src/catalog.rs) · [Code Mode 与宿主工具](../../../src/engine/tools.rs) · [现有 OI 接入契约](../reference/oi-http-workspaces.md#legacy-selection)
+[自我管理](../../../src/catalog/management.rs)、[管理 Service](../../../src/store/native/management.rs) 和[逻辑文件视图](../../../src/catalog/home.rs)共用 RA 的[资源修订](../../../src/catalog/store.rs)。[接入与验收](agent-management.md)列出这三种入口分别适用的场合。涉及外部环境的旧插件、MCP 工具和本机脚本保持明确的迁移边界，具体见[工具派发](../../../src/catalog.rs)、[Code Mode 与宿主工具](../../../src/engine/tools.rs)和[现有 OI 接入契约](../reference/oi-http-workspaces.md#legacy-selection)。

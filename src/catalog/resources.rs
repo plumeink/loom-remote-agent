@@ -179,8 +179,7 @@ impl Catalog {
         }
         self.record_package(key, ver, manifest, code, templates)
     }
-    fn record_package(
-        &self,
+    pub(super) fn package_definition(
         key: &str,
         ver: &str,
         manifest: Value,
@@ -219,8 +218,20 @@ impl Catalog {
                 jsonschema::validator_for(s).map_err(|e| format!("invalid {key}: {e}"))?;
             }
         }
+        Ok(
+            json!({"id":key,"version":ver,"manifest":manifest,"code":code,"templates":templates,"tools":tools,"toolsets":sets,"routes":routes,"sections":sections}),
+        )
+    }
+    fn record_package(
+        &self,
+        key: &str,
+        ver: &str,
+        manifest: Value,
+        code: String,
+        templates: Vec<Value>,
+    ) -> R<Value> {
         let k = format!("{key}/{ver}");
-        let d = json!({"id":key,"version":ver,"manifest":manifest,"code":code,"templates":templates,"tools":tools,"toolsets":sets,"routes":routes,"sections":sections});
+        let d = Self::package_definition(key, ver, manifest, code, templates)?;
         if let Ok(old) = self.get("package", &k) {
             let revision = sha(&d);
             if old["revision"] == revision {
@@ -277,6 +288,23 @@ impl Catalog {
         let package = self.package_for(inst)?;
         let key = string(inst, "id")?;
         let settings = self.get("settings", key).unwrap_or_else(|_| json!({}));
+        self.register_instance_tools(inst, &package, &settings, None)
+    }
+    pub(super) fn register_instance_tools(
+        &self,
+        inst: &Value,
+        package: &Value,
+        settings: &Value,
+        tx: Option<&loom_core::db::Connection>,
+    ) -> R<()> {
+        let key = string(inst, "id")?;
+        let register = |kind: &str, k: &str, item: Value| -> R<Value> {
+            if let Some(tx) = tx {
+                Self::save_locked(tx, kind, k, None, None, || Ok(item))
+            } else {
+                self.save(kind, k, item, None, None)
+            }
+        };
         for local in array(&package["tools"]) {
             let name = string(local, "id")?;
             id(name)?;
@@ -290,7 +318,7 @@ impl Catalog {
             t["allowed_agents"] = inst["allowed_agents"].clone();
             t["settings"] = settings.clone();
             t["settings_revision"] = settings["revision"].clone();
-            self.save("tool", &k, t, None, None)?;
+            register("tool", &k, t)?;
         }
         for local in array(&package["toolsets"]) {
             let k = scoped(key, string(local, "id")?);
@@ -304,7 +332,11 @@ impl Catalog {
                     }
                 })
                 .collect();
-            self.save("toolset",&k,json!({"id":k,"members":members,"instance":key,"instance_revision":inst["revision"]}),None,None)?;
+            register(
+                "toolset",
+                &k,
+                json!({"id":k,"members":members,"instance":key,"instance_revision":inst["revision"]}),
+            )?;
         }
         Ok(())
     }
@@ -435,6 +467,18 @@ impl Catalog {
             }
             let key = leaf(&dir)?;
             let f = dir.join("agent.yaml");
+            // Retired declarations can be retained for audit without resurrecting them.
+            if self
+                .db()?
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_retired WHERE agent=?)",
+                    [key],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(err)?
+            {
+                continue;
+            }
             if let Err(e) = self.reload_agent(key, &f) {
                 self.diagnose("agent", key, &e, &json!({"path":f}))?
             }
@@ -550,10 +594,8 @@ impl Catalog {
         args: Value,
     ) -> R<Value> {
         let key = args["id"].as_str().unwrap_or("");
-        let agent = string(a, "id")?;
         let plugin_ok = includes(&a["grants"]["plugins"], key);
         match name {
-            "agents.get" => Ok(a.clone()),
             "harness.inspect" => Ok(
                 json!({"templates":self.templates_for(owner,false)?,"version":env!("CARGO_PKG_VERSION")}),
             ),
@@ -607,9 +649,6 @@ impl Catalog {
                     p["version"] = v.clone()
                 }
                 self.plugin_write(key, &p, create)
-            }
-            "agents.update" if key == agent || key.is_empty() => {
-                self.patch_agent(owner, false, agent, args["patch"].clone())
             }
             "settings.get" if plugin_ok => self.get("settings", key),
             "settings.update"

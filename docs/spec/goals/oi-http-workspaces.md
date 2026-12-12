@@ -19,17 +19,17 @@
 
 Agent 分别配置工作区和普通 Service 的可用范围与默认集合。工作区可选全部获授权项、指定项或禁用，普通 Service 显式开放。新 Session 可沿用默认、增减或清空任一集合。一个 Session 可以不选工作区，也可以同时使用多个工作区和多个普通 Service，无须选主工作区。已有 Session 保留自己的选择。用户要求 Agent 安装并使用新 App 时，可按预授权或一次合并确认只把获准成员加入发起 Session。Agent 的默认选择及其他 Session 保持不变。
 
-每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_tools()`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
+每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_context({"scopes":["tools"]})`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
 
 <a id="windows-bundle"></a>
 
 ## 跨仓验收 · 在 canfuu-windows 安装 Browser 并打开 GitHub
 
 1. **首次接入。** 分别以脚本接已有 OIS 和 Compose 组合启动验证。让 RA 接入 OIS，准备已获准的 Code Mode 执行器。Windows 安装独立 OIC，配对时确认该 Host 的管理范围。OIS 自动发布内置 `oic` 的获准成员。分别验证两种授权方式。第一种由管理员事先在 RA 指定受信设备范围和管理主体，第二种由有权者在接入时一并确认管理 Agent 与目标会话。另一个未授权的 Agent 看不到装包入口。全程不配置 Registry。
-2. **只用设备管理入口。** 在发起会话中核对获准的管理成员已自动选入，无需手动创建或再勾选 Service。若会话在设备接入前已开始运行，先由 Agent 调用 `refresh_tools()` 更新目录。仅允许设备上线的对照组应在这里停下。Windows 无需预装 Shell、Filesystem 或工作区。
+2. **只用设备管理入口。** 在发起会话中核对获准的管理成员已自动选入，无需手动创建或再勾选 Service。若会话在设备接入前已开始运行，先由 Agent 调用 `refresh_context({"scopes":["tools"]})` 更新目录。仅允许设备上线的对照组应在这里停下。Windows 无需预装 Shell、Filesystem 或工作区。
 3. **按地址安装。** 在该 Session 要求 Agent 从给定的可信 HTTPS 发布地址装 Browser 并打开 `https://github.com/`。验收包包含 Windows 版 Chromium 和下述发布声明。安装计划按目标机已批准的配置为 `app_config.browser.state_dir` 准备服务账户可读写的专用绝对目录。通过 [Host 管理 Service](../reference/oi-http-workspaces.md#package-manager) 核对 Windows 主机和已有实例，用 `plan_install` 预览安装、实例、发布与使用范围，再用 `install_app` 执行获准的计划。分别验证预授权完整时无需再问，以及需补授权时有权者一次确认本次变更。
 4. **核准最小范围。** 验收包的 `service.actions` 仅列出 `create_session` 与 `open_tab`。OIC 代为申请，OIS 核实实际登记、发布及消费范围。RA 将这两个成员加入该 Agent 的允许范围，仅在发起 Session 自动选中，确认其他 Session、其他 Agent 和默认选择均未改变。用 `browser` 作为本例的 Service 别名。
-5. **原 Run 验证。** 调用 `refresh_tools()`。从下一次 ModelCall 起，`search_tools` 可找到 `browser_create_session` 和 `browser_open_tab`。经 `code_exec` 先创建临时浏览器会话，再将 Browser 返回的 `session_id` 和 `https://github.com/` 交给 `open_tab`。核对实际 Windows 实例、新标签标识、HTTP 状态、导航阶段及最终 URL，错误页不算成功。这里使用 Browser 的会话标识，与 RA Session 无关，验收无需桌面弹窗。全程不新建 Run，不改原生工具列表，不重复安装。
+5. **原 Run 验证。** 调用 `refresh_context({"scopes":["tools"]})`。从下一次 ModelCall 起，`search_tools` 可找到 `browser_create_session` 和 `browser_open_tab`。经 `code_exec` 先创建临时浏览器会话，再将 Browser 返回的 `session_id` 和 `https://github.com/` 交给 `open_tab`。核对实际 Windows 实例、新标签标识、HTTP 状态、导航阶段及最终 URL，错误页不算成功。这里使用 Browser 的会话标识，与 RA Session 无关，验收无需桌面弹窗。全程不新建 Run，不改原生工具列表，不重复安装。
 
 另测只安装不请求使用、发布未完成、实际成员超出计划、无消费权和用户中途取消。不能擅自选入或调用。对已获准但暂未登记的成员，待原实例就绪后再刷新。重试不得启动第二个实例或重复打开标签。保留脱敏的计划、批准、调用、刷新前后修订及实际页面回执。
 

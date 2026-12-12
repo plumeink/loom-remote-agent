@@ -2,6 +2,8 @@
 use super::*;
 mod control;
 mod delegation;
+mod management;
+pub(crate) use management::session_doc;
 #[cfg(test)]
 mod tests;
 use crate::App;
@@ -80,18 +82,22 @@ impl Endpoint {
                 ("ra-home", "write_file") => {
                     json!({"required":["path","expected_revision","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_revision":{"type":"string"}}})
                 }
-                (_, "call_agent") if entry["agent_id"].is_string() => {
-                    json!({"required":["content"],"properties":{"content":{"type":"string"},"occasion_key":{"type":"string"}}})
+                ("remote-agent", action) => {
+                    management::schema(action, entry["agent_id"].is_string())?
                 }
                 _ => anyhow::bail!("unsupported SDK entry"),
             };
             let mut schema = schema;
             schema["type"] = "object".into();
             schema["additionalProperties"] = false.into();
-            members.entry(source.app).or_default().insert(
-                source.action.clone(),
-                json!({"name":source.action,"ready":true,"input_schema":schema}),
-            );
+            let descriptor = json!({"name":source.action,"ready":true,"input_schema":schema});
+            if let Some(old) = members
+                .entry(source.app)
+                .or_default()
+                .insert(source.action, descriptor.clone())
+            {
+                ensure!(old == descriptor, "ambiguous SDK action parameters");
+            }
         }
         let mut events = BTreeMap::new();
         for export in &self.exports {
@@ -147,7 +153,7 @@ impl Endpoint {
 }
 fn configured() -> anyhow::Result<BTreeMap<String, Endpoint>> {
     let value = std::env::var("LOOM_OI_PEERS").unwrap_or_else(|_| "{}".into());
-    Ok(serde_json::from_str(&value).context("invalid LOOM_OI_PEERS")?)
+    serde_json::from_str(&value).context("invalid LOOM_OI_PEERS")
 }
 pub(crate) fn static_token(
     instance: &str,
@@ -209,8 +215,8 @@ fn configs(c: &Connection) -> Result<BTreeMap<String, Endpoint>> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
     {
         let (id, raw) = item?;
-        if !peers.contains_key(&id) {
-            peers.insert(id, serde_json::from_str(&raw)?);
+        if let std::collections::btree_map::Entry::Vacant(slot) = peers.entry(id) {
+            slot.insert(serde_json::from_str(&raw)?);
         }
     }
     Ok(peers)
@@ -305,22 +311,29 @@ impl Store {
         Ok(())
     }
 
-    fn deliver_invocation(&self, c: &Connection, e: &Envelope, entry: &Value) -> Result<Value> {
+    fn deliver_invocation(
+        &self,
+        c: &Connection,
+        e: &Envelope,
+        entry: &Value,
+        max_rounds: Option<u64>,
+    ) -> Result<Value> {
         let p = &e["payload"];
         let args = &p["arguments"];
         let owner = field(entry, "owner")?;
         let agent = field(entry, "agent_id")?;
-        let occasion = args
-            .get("occasion_key")
-            .map(|v| {
-                v.as_str()
-                    .filter(|s| s.len() <= 512)
-                    .ok_or_else(|| StoreError::Invalid("invalid occasion".into()))
-            })
-            .transpose()?
-            .unwrap_or("");
+        // Keep a tuple distinct from a string containing the same JSON.
+        // The input schema validates each segment before it reaches storage.
+        let occasion = args.get("occasion_key").cloned().unwrap_or(json!(""));
+        if occasion
+            .as_str()
+            .map_or_else(|| occasion.to_string().len(), str::len)
+            > 512
+        {
+            return Err(StoreError::Invalid("invalid occasion".into()));
+        }
         // Private session selection never crosses a peer, principal or entry binding.
-        let scope = json!([
+        let mut scope = json!([
             e["realm"],
             e["from"],
             p["principal"],
@@ -329,6 +342,12 @@ impl Store {
             entry["expected_source"],
             agent
         ]);
+        if let Some(caller) = p.get("caller") {
+            scope
+                .as_array_mut()
+                .unwrap()
+                .push(json!([p["caller_peer"], caller]));
+        }
         let key = json!([scope, p["decision_id"]]).to_string();
         let event = json!({"type":"oi.invocation","source":e["from"],"content":args["content"],"occasion_key":occasion,"principal":p["principal"],"source_ref":p["source_ref"]});
         if let Some(did) = replay(c, owner, "oi.invocation", Some(&key), &event)? {
@@ -343,22 +362,11 @@ impl Store {
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
-        let mut request = json!({"action":"start_run","target":{"agent_id":agent}});
+        let mut target = json!({"agent_id":agent});
         if let Some(sid) = sid {
-            request["target"]["session_id"] = json!(sid);
-            if let Some(rid)=c.query_row("SELECT id FROM objects WHERE kind='run' AND owner=? AND parent=? AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled','waiting_delivery') ORDER BY seq DESC LIMIT 1",[owner,&sid],|r|r.get::<_,String>(0)).optional()?{
-                request["action"]="add_input".into();
-                request["run_id"]=rid.into();
-            }
+            target["session_id"] = sid.into();
         }
-        let result = delivery::deliver_in(
-            self.catalog.as_ref(),
-            c,
-            owner,
-            field(&doc, "id")?,
-            request,
-            Some(&key),
-        )?;
+        let result = self.deliver_oi_message(c, &doc, target, &key, max_rounds)?;
         c.execute(
             "INSERT INTO oi_occasions(owner,scope,sid) VALUES(?,?,?) ON CONFLICT DO NOTHING",
             [owner, &route, field(&result, "session_id")?],
@@ -374,14 +382,60 @@ impl Store {
         Ok(result)
     }
 
+    // Both an occasion resolved by call_agent and an explicit send_message
+    // follow the same in-flight Run policy under the admission transaction.
+    fn deliver_oi_message(
+        &self,
+        c: &Connection,
+        event: &Value,
+        target: Value,
+        key: &str,
+        max_rounds: Option<u64>,
+    ) -> Result<Value> {
+        let owner = field(event, "owner")?;
+        let mut request = json!({
+            "action":"start_run", "target":target,
+            "agent_snapshot":{"_max_rounds":max_rounds}
+        });
+        if let Some(sid) = target["session_id"].as_str() {
+            let active = c.query_row(
+                "SELECT id FROM objects WHERE kind='run' AND owner=? AND parent=?
+                 AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled','waiting_delivery')
+                 ORDER BY seq DESC LIMIT 1",
+                [owner,sid], |r| r.get::<_,String>(0),
+            ).optional()?;
+            if let Some(rid) = active {
+                request["action"] = "add_input".into();
+                request["run_id"] = rid.into();
+            }
+        }
+        delivery::deliver_in(
+            self.catalog.as_ref(),
+            c,
+            owner,
+            field(event, "id")?,
+            request,
+            Some(key),
+        )
+    }
+
     pub(crate) fn submit_native(
         &self,
         w: &Work,
         cid: &str,
         endpoint: &Endpoint,
         mut tracking: Value,
-        body: Value,
+        mut body: Value,
     ) -> Result<()> {
+        // Bind the trusted calling Agent outside the model's arguments. This
+        // includes Code Mode children, which always return to RA for dispatch.
+        if matches!(
+            body["expected_source"]["app"].as_str(),
+            Some("remote-agent" | "ra-home")
+        ) && tracking["binding"].get("routing_key") == Some(&Value::Null)
+        {
+            body["caller"] = json!({"deployment":self.instance_id()?,"owner":field(&w.run,"owner")?,"agent_id":field(&w.run,"agent_id")?});
+        }
         let e = endpoint
             .bound_command(cid, body, tracking["binding"].get("routing_key"))
             .map_err(map_err)?;
@@ -391,13 +445,12 @@ impl Store {
             // A retry must reuse the original message ID and absolute deadline.
             // Do not extend a timed-out command or enqueue a second write.
             let original = endpoint.existing(c, &self.journal, cid).map_err(map_err)?;
-            if let Some((old, _)) = &original {
-                if old["payload"] != e["payload"]
+            if let Some((old, _)) = &original
+                && (old["payload"] != e["payload"]
                     || old["routing_key"] != e["routing_key"]
-                    || old["type"] != e["type"]
-                {
-                    return Err(StoreError::Conflict("changed OI command".into()));
-                }
+                    || old["type"] != e["type"])
+            {
+                return Err(StoreError::Conflict("changed OI command".into()));
             }
             tracking["message_id"] =
                 original.as_ref().map_or(&e, |(old, _)| old)["message_id"].clone();
@@ -575,7 +628,13 @@ impl Store {
         self.receive_tool_result_in(c, &owner, cid, body, &e.key(), Some(patch))?;
         Ok(())
     }
-    fn inbound(&self, c: &Connection, config: &Endpoint, e: &Envelope) -> Result<()> {
+    fn inbound(
+        &self,
+        c: &Connection,
+        config: &Endpoint,
+        e: &Envelope,
+        max_rounds: Option<u64>,
+    ) -> Result<()> {
         let j = &self.journal;
         let payload = &e["payload"];
         let principal = payload["principal"].as_str().unwrap_or_default();
@@ -607,62 +666,33 @@ impl Store {
                     && !principal.is_empty()
             })
             .collect::<Vec<_>>();
-        let args = &payload["arguments"];
-        let decision = payload["decision_id"].as_str().filter(|id| !id.is_empty());
         let bound = matches.len() == 1
             && e["type"] == "oi.invoke"
             && e["schema_version"] == 1
             && e["routing_key"].is_null()
             && !e.expired();
-        let allowed = bound
-            && payload["expected_source"]["action"] == "call_agent"
-            && decision.is_some()
-            && args["content"].as_str().is_some_and(|v| !v.is_empty())
-            && args.as_object().is_some_and(|a| {
-                a.keys()
-                    .all(|k| matches!(k.as_str(), "content" | "occasion_key"))
-            });
-        let (status, output) = if bound && payload["expected_source"]["app"] == "ra-home" {
-            c.execute_batch("SAVEPOINT apply_home")?;
-            match self
-                .catalog
-                .as_ref()
-                .ok_or(StoreError::NotFound)?
-                .home_action(c, matches[0], args)
-            {
+        let (status, output) = if bound {
+            c.execute_batch("SAVEPOINT sdk_action")?;
+            match self.receive_action(c, e, matches[0], max_rounds) {
                 Ok(value) => {
-                    c.execute_batch("RELEASE apply_home")?;
+                    c.execute_batch("RELEASE sdk_action")?;
                     ("succeeded", loom_oic_sdk::result(rid, value))
                 }
-                Err(error) => {
-                    c.execute_batch("ROLLBACK TO apply_home; RELEASE apply_home")?;
-                    (
-                        "rejected",
-                        loom_oic_sdk::reject(rid, "HOME_REJECTED", &error),
-                    )
-                }
-            }
-        } else if allowed {
-            c.execute_batch("SAVEPOINT receive_invocation")?;
-            match self.deliver_invocation(c, e, matches[0]) {
-                Ok(delivery) => {
-                    c.execute_batch("RELEASE receive_invocation")?;
-                    (
-                        "succeeded",
-                        loom_oic_sdk::result(rid, json!({"delivery_id":delivery["id"]})),
-                    )
-                }
                 Err(err @ StoreError::Storage(_)) => return Err(err),
-                Err(_) => {
-                    c.execute_batch("ROLLBACK TO receive_invocation; RELEASE receive_invocation")?;
-                    (
-                        "rejected",
-                        loom_oic_sdk::reject(
-                            rid,
-                            "INVALID_INVOCATION",
-                            "entry unavailable or decision conflict",
+                Err(err) => {
+                    c.execute_batch("ROLLBACK TO sdk_action; RELEASE sdk_action")?;
+                    let (code, message) = match err {
+                        StoreError::Conflict(_) => (
+                            "CONFLICT",
+                            "resource changed or request key reused; reload before retrying",
                         ),
-                    )
+                        StoreError::Invalid(_) => (
+                            "INVALID_ARGUMENT",
+                            "invalid arguments or resource configuration",
+                        ),
+                        _ => ("ENTRY_DENIED", "entry unavailable or unauthorized"),
+                    };
+                    ("rejected", loom_oic_sdk::reject(rid, code, message))
                 }
             }
         } else {
@@ -681,7 +711,7 @@ impl Store {
             let first = self.journal.receive(c, e).map_err(map_err)?;
             match e.field("kind") {
                 "command" if e["type"] == "oi.delegate" => self.admit_child(c, config, e),
-                "command" => self.inbound(c, config, e),
+                "command" => self.inbound(c, config, e, app.cfg.max_rounds),
                 _ if !first => Ok(()),
                 "receipt" => self.accept_receipt(app, c, e, verified),
                 _ => self
@@ -705,6 +735,14 @@ pub fn start(app: App) -> anyhow::Result<()> {
     for cfg in peers.values() {
         cfg.link()?;
         cfg.manifest()?;
+    }
+    if peers.values().any(|p| {
+        p.entries.iter().any(|entry| {
+            entry["expected_source"]["app"] == "remote-agent"
+                && entry["expected_source"]["action"] == "refresh_catalog"
+        })
+    }) {
+        management::start_refresh(app.clone());
     }
     tokio::spawn(async move {
         let mut running: BTreeMap<String, (Endpoint, tokio::task::JoinHandle<()>)> =

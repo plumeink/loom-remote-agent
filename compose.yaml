@@ -12,6 +12,9 @@ services:
       context: ${LOOM_CONTEXT:-..}
       dockerfile: ${LOOM_DOCKERFILE:-loom-remote-agent/deploy/Dockerfile}
     command: [--role, init, --state, /var/loom, --workspace, /workspace]
+    environment:
+      - LOOM_RA_MANAGEMENT
+      - LOOM_RA_HOME
     volumes:
       - db-config:/var/loom/db
       - redis-config:/var/loom/redis

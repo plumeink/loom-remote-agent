@@ -6,6 +6,7 @@ printed. Existing external services are not provisioned or stopped.
 import argparse
 import json
 import os
+import re
 import secrets
 import signal
 import ssl
@@ -53,7 +54,188 @@ def config(root, name, data):
     return json.loads(provision(root / name, json.dumps(data, indent=2)))
 
 
-def endpoint(realm, origin, owner):
+# These are RA application actions, never OIS-reserved names.
+MANAGEMENT_ACTIONS = frozenset(
+    [
+        "list_agents",
+        "get_agent",
+        "create_agent",
+        "update_agent",
+        "delete_agent",
+        "list_agent_revisions",
+        "restore_agent",
+        "preview_agent",
+        "call_agent",
+        "list_sessions",
+        "get_session",
+        "create_session",
+        "update_session",
+        "send_message",
+        "list_runs",
+        "get_run",
+        "control_run",
+        "list_events",
+        "list_tools",
+        "list_toolsets",
+        "list_workspaces",
+        "list_services",
+        "list_models",
+        "list_plugins",
+        "get_plugin",
+        "install_plugin",
+        "update_plugin",
+        "refresh_catalog",
+    ]
+)
+
+
+def management_policy(value):
+    """No defaults that authorize a caller or a target implicitly."""
+    lists = {
+        "caller_agents",
+        "actions",
+        "agents",
+        "fields",
+        "read_fields",
+        "plugins",
+        "packages",
+        "models",
+    }
+    if not isinstance(value, dict) or value.keys() - lists - {
+        "allow_created_agents",
+        "source_digests",
+        "delegate",
+    }:
+        raise ValueError("Expected an RA management policy with supported fields only")
+    if not isinstance(value.get("allow_created_agents", False), bool):
+        raise TypeError("allow_created_agents must be boolean")
+    for field in lists:
+        items = value.get(field, [])
+        if (
+            not isinstance(items, list)
+            or not all(
+                isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]*", v)
+                for v in items
+            )
+            or len(set(items)) != len(items)
+        ):
+            raise ValueError(f"Invalid RA management scope: {field}")
+    if not value.get("caller_agents") or not value.get("actions"):
+        raise ValueError("RA management requires explicit caller_agents and actions")
+    if set(value["actions"]) - MANAGEMENT_ACTIONS:
+        raise ValueError("Unknown remote-agent action")
+    if "delegate" in value:
+        delegation = value["delegate"]
+        if (
+            "create_agent" not in value["actions"]
+            or not isinstance(delegation, dict)
+            or delegation.keys()
+            - {"grants", "allowed_workspaces", "workspace_policy", "self_management"}
+        ):
+            raise ValueError("Only create_agent can delegate approved scopes")
+    pins = value.get("source_digests", {})
+    if not isinstance(pins, dict) or ("install_plugin" in value["actions"]) != bool(
+        pins
+    ):
+        raise ValueError("Publish install_plugin only together with source_digests")
+    for package, versions in pins.items():
+        if (
+            package not in value.get("packages", [])
+            or not isinstance(versions, dict)
+            or not versions
+        ):
+            raise ValueError("Expected an authorized package and pinned versions")
+        if not all(
+            version
+            and isinstance(digest, str)
+            and re.fullmatch(r"[a-f0-9]{64}", digest)
+            for version, digest in versions.items()
+        ):
+            raise ValueError("Expected a SHA-256 source digest per version")
+    return value
+
+
+def validate_exports(exports):
+    if (
+        not isinstance(exports, dict)
+        or exports.keys() != {"home", "management"}
+        or exports["home"] not in (None, "OI_HOME")
+    ):
+        raise ValueError(
+            "Invalid ra/exports.json: ra-home requires its own OI_HOME credential"
+        )
+    if exports["management"] is not None:
+        management_policy(exports["management"])
+
+
+def exports_for(ra, ois, management, home):
+    initialized = (ra / "env.json").exists() or (ra / "initialized").exists()
+    published = (ois / "ois.yaml").exists()
+    if (initialized or published) and not (ra / "exports.json").exists():
+        raise ValueError(
+            "Missing ra/exports.json for an existing deployment. Restore the matching "
+            "publication policy and OIS configuration or use a new state directory."
+        )
+    if initialized and not published:
+        raise ValueError(
+            "Missing ois/ois.yaml for an existing deployment. Restore the matching OIS configuration."
+        )
+    requested = {"home": "OI_HOME" if home else None, "management": management}
+    validate_exports(requested)
+    saved = config(ra, "exports.json", requested)
+    validate_exports(saved)
+    if (management is not None and saved["management"] != management) or (
+        home and not saved["home"]
+    ):
+        raise ValueError(
+            "RA publication policy differs from saved exports; review existing RA and OIS grants before changing them"
+        )
+    return saved
+
+
+def endpoint(realm, origin, owner, exports):
+    validate_exports(exports)
+    entries = []
+    if exports["home"]:
+        entries.extend(
+            {
+                "service": "ra-home",
+                "action": s["action"],
+                "expected_source": s,
+                "principal": "consumer:ra-home:OI_HOME",
+                "owner": owner,
+                "agents": ["assistant"],
+            }
+            for s in HOME
+        )
+    if exports["management"] is not None:
+        policy = exports["management"].copy()
+        names = policy.pop("actions")
+        pins = policy.pop("source_digests", {})
+        delegate = policy.pop("delegate", None)
+        entries.extend(
+            {
+                "service": "remote-agent",
+                "action": name,
+                "expected_source": {
+                    "channel": "ra-main",
+                    "app": "remote-agent",
+                    "action": name,
+                },
+                "principal": "consumer:remote-agent:OI_ACCESS",
+                "owner": owner,
+                "caller_peer": "ra-main",
+                **policy,
+                **({"source_digests": pins} if name == "install_plugin" else {}),
+                **(
+                    {"delegate": delegate}
+                    if name == "create_agent" and delegate
+                    else {}
+                ),
+            }
+            for name in names
+        )
+
     return {
         "realm": realm,
         "endpoint": "ois-main",
@@ -67,27 +249,29 @@ def endpoint(realm, origin, owner):
             "action": "execute",
             "expected_source": EXECUTE,
         },
-        "entries": [
-            {
-                "service": "ra-home",
-                "action": s["action"],
-                "expected_source": s,
-                "principal": "consumer:ra-home:OI_ACCESS",
-                "owner": owner,
-                "agents": ["assistant"],
-            }
-            for s in HOME
-        ],
+        "entries": entries,
     }
 
 
-def server_config(root, realm, url, tls, pg):
-    def service(members):
+def server_config(root, realm, url, tls, pg, exports):
+    validate_exports(exports)
+
+    def service(members, credential="OI_ACCESS"):
         return {
             "actions": [{"name": s["action"], "source": s} for s in members],
-            "access": {"credential_env": "OI_ACCESS"},
+            "access": {"credential_env": credential},
         }
 
+    services = {"code-mode": service([EXECUTE])}
+    if exports["home"]:
+        services["ra-home"] = service(HOME, "OI_HOME")
+    if grant := exports["management"]:
+        services["remote-agent"] = service(
+            [
+                {"channel": "ra-main", "app": "remote-agent", "action": name}
+                for name in grant["actions"]
+            ]
+        )
     server = {
         "listen": ("0.0.0.0" if tls else "127.0.0.1") + ":" + str(urlsplit(url).port),
         "public_url": url,
@@ -112,7 +296,11 @@ def server_config(root, realm, url, tls, pg):
                 "ra-main": {
                     "key_env": "OI_LINK_KEY",
                     "consumer_token_env": "OI_ACCESS",
-                    "redis_url_env": "OI_LINK_REDIS",
+                    **(
+                        {"forward_caller": True}
+                        if exports["management"]
+                        else {"redis_url_env": "OI_LINK_REDIS"}
+                    ),
                     "channel": "ra-main",
                 }
             },
@@ -128,11 +316,13 @@ def server_config(root, realm, url, tls, pg):
             },
             "ra-main": {"expected_host_id": "ra-main", "credential_env": "OI_REVERSE"},
         },
-        "services": {"code-mode": service([EXECUTE]), "ra-home": service(HOME)},
+        "services": services,
     }
 
 
-def initialize(state, workspace, url, *, compose=False, reuse=False):
+def initialize(
+    state, workspace, url, *, compose=False, reuse=False, management=None, home=False
+):
     ra, oic, ois = (state / k for k in ("ra", "oic", "ois"))
     mode = {
         "reuse": reuse,
@@ -164,6 +354,7 @@ def initialize(state, workspace, url, *, compose=False, reuse=False):
         # native credentials. No OIS/OIC state is created on this branch.
         config(ra, "env.json", ra_env)
         return
+    exports = exports_for(ra, ois, management, home)
     ra_env["LOOM_REDIS_STREAM"] = f"loom:{namespace}:events"
     key = secret(ois, "peer-key")
     consumer = secret(ois, "consumer-token")
@@ -175,6 +366,8 @@ def initialize(state, workspace, url, *, compose=False, reuse=False):
         "OI_REVERSE": secret(ois, "reverse-token"),
         "OI_LINK_KEY": key,
     }
+    if exports["home"] == "OI_HOME":
+        ois_env["OI_HOME"] = secret(ois, "home-token")
     oic_env = {"OI_CHANNEL": channel}
     ra_env.update(
         LOOM_OI_LOCAL_URL=url,
@@ -189,7 +382,19 @@ def initialize(state, workspace, url, *, compose=False, reuse=False):
         client["ca_file"] = str(oic / "ca.pem")
         ra_env["LOOM_OI_CA_FILE"] = str(ra / "ca.pem")
     pg = compose or bool(os.getenv("LOOM_DATABASE_URL"))
-    config(ois, "ois.yaml", server_config(ois, namespace, url, compose, pg))
+    expected = server_config(ois, namespace, url, compose, pg, exports)
+    actual = config(ois, "ois.yaml", expected)
+    if (
+        any(
+            actual.get("services", {}).get(service) != expected["services"].get(service)
+            for service in ("ra-home", "remote-agent")
+        )
+        or actual.get("core", {}).get("peers", {}).get("ra-main")
+        != expected["core"]["peers"]["ra-main"]
+    ):
+        raise ValueError(
+            "RA publication policy in ra/exports.json does not match ois/ois.yaml"
+        )
     config(
         oic,
         "oic.yaml",
@@ -463,7 +668,8 @@ def client(stack, root, bundle, env, bind, reuse):
         raise RuntimeError("OIS identity changed; verify the paired deployment")
     env.update(LOOM_OI_LOCAL_INSTANCE_ID=identity, LOOM_BIND=bind)
     if not reuse:
-        peer = endpoint(env["LOOM_NAMESPACE"], url, env["LOOM_OI_LOCAL_OWNER"])
+        exports = json.loads((root / "exports.json").read_text(encoding="utf8"))
+        peer = endpoint(env["LOOM_NAMESPACE"], url, env["LOOM_OI_LOCAL_OWNER"], exports)
         env["LOOM_OI_PEERS"] = json.dumps({identity: peer})
 
     def check():
@@ -538,6 +744,17 @@ def main():
     p.add_argument("--bundle", type=Path)
     p.add_argument("--workspace", type=Path)
     p.add_argument("--reuse-oi", action="store_true")
+    p.add_argument(
+        "--ra-management",
+        type=Path,
+        metavar="POLICY.json",
+        help="Publish selected remote-agent Service actions on first combined startup (or set LOOM_RA_MANAGEMENT to the JSON policy)",
+    )
+    p.add_argument(
+        "--ra-home",
+        action="store_true",
+        help="Publish the assistant YAML maintenance Service with its own credential on first combined startup",
+    )
     p.add_argument("--bind", default="127.0.0.1:7331")
     p.add_argument("--ois-port", type=int, default=OIS_PORT)
     p.add_argument(
@@ -576,7 +793,31 @@ def launch(args, stack):
         )
     if args.role in ("init", "native") or args.reuse_oi:
         url = "https://ois:25220" if compose else f"http://127.0.0.1:{args.ois_port}"
-        initialize(state, workspace, url, compose=compose, reuse=args.reuse_oi)
+        file = getattr(args, "ra_management", None)
+        text = os.getenv("LOOM_RA_MANAGEMENT")
+        home = os.getenv("LOOM_RA_HOME") or "0"
+        if home not in ("0", "1"):
+            raise ValueError("LOOM_RA_HOME must be 0 or 1")
+        home = home == "1" or getattr(args, "ra_home", False)
+        if file and text:
+            raise ValueError("Use one RA management policy source")
+        if args.reuse_oi and (home or file or text):
+            raise ValueError("Configure publications on the existing OIS instead")
+        policy = file.read_text(encoding="utf-8-sig") if file else text
+        management = (
+            management_policy(json.loads(policy))
+            if policy is not None and (file or policy)
+            else None
+        )
+        initialize(
+            state,
+            workspace,
+            url,
+            compose=compose,
+            reuse=args.reuse_oi,
+            management=management,
+            home=home,
+        )
     if args.role == "init":
         return
     if not bundle:

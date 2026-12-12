@@ -16,7 +16,7 @@ const ACTIONS: [&str; 11] = [
 const RESERVED: [&str; 5] = [
     "code_exec",
     "search_tools",
-    "refresh_tools",
+    "refresh_context",
     "goal_complete",
     "session_control",
 ];
@@ -787,7 +787,15 @@ impl Catalog {
         agent_id: &str,
         record: &Value,
     ) -> R<(Value, Option<String>)> {
-        let agent = self.get_agent(owner, admin, agent_id)?;
+        let mut agent = self.get_agent(owner, admin, agent_id)?;
+        // Pin non-OI bindings at Run admission. Authorization is rechecked on dispatch.
+        if record["agent_snapshot"]["id"] == agent_id && !record["refresh_base_call_id"].is_string()
+        {
+            let snapshot = super::management::normalized(record["agent_snapshot"].clone())?;
+            for k in ["tools", "extensions", "self_management"] {
+                agent[k] = snapshot[k].clone();
+            }
+        }
         if let Some(pins) = record["oi_bindings"].as_array() {
             self.restore_selection(&agent, pins, record["workspace_diagnostic"].as_str())
         } else if record.get("workspace_ref").is_some() {
@@ -844,13 +852,14 @@ impl Catalog {
 
     pub fn services_for(&self, owner: &str, admin: bool, agent_id: &str) -> R<Value> {
         let agent = self.get_agent(owner, admin, agent_id)?;
-        let mut rows = BTreeMap::new();
+        let mut rows: BTreeMap<String, Value> = BTreeMap::new();
         for t in self.selected_members(&agent, OiScope::ListWorkspaces)? {
             if t["source"] != "oi" || t["binding"]["managed"].is_object() {
                 continue;
             }
             let key = string(&t, "toolset")?.to_string();
-            if rows.contains_key(&key) {
+            if let Some(row) = rows.get_mut(&key) {
+                row["members"].as_array_mut().unwrap().push(t["id"].clone());
                 continue;
             }
             let set = self.get("toolset", &key)?;
@@ -862,7 +871,7 @@ impl Catalog {
             } else {
                 "ordinary"
             };
-            rows.insert(key.clone(),json!({"id":key,"instance":t["instance"],"service":service,"kind":kind,"name":service,"host":set["host"],"hosts":set["hosts"]}));
+            rows.insert(key.clone(),json!({"id":key,"instance":t["instance"],"service":service,"kind":kind,"name":service,"host":set["host"],"hosts":set["hosts"],"members":[t["id"]]}));
         }
         Ok(json!(rows.into_values().collect::<Vec<_>>()))
     }
@@ -1311,7 +1320,15 @@ mod tests {
             .unwrap();
         let auto = json!({"id":"auto","owner":"qa"});
         let selection = json!({"instance":"office","workspace_ref":"one"});
-        let directory = |a: &Value, selected: &Value| catalog.workspace_directory(a, selected);
+        let directory = |a: &Value, selected: &Value| {
+            catalog.workspace_directory(a, selected).map(|tools| {
+                json!(
+                    array(&tools)
+                        .filter(|t| t["source"] == "oi")
+                        .collect::<Vec<_>>()
+                )
+            })
+        };
         assert_eq!(array(&directory(&auto, &selection).unwrap()).count(), 11);
         for stale in [Value::Null, json!("old")] {
             let mut pinned = selection.clone();
@@ -1410,7 +1427,16 @@ mod tests {
         }
         let agent = json!({"id":"agent","tools":[{"toolset":set}],"grants":{"toolsets":[set]}});
         let mut selected = json!({"instance":"office","workspace_ref":"one","settings_revision":settings["revision"]});
-        let projected = catalog.workspace_directory(&agent, &selected).unwrap();
+        let oi_tools = |project: &Value| {
+            catalog.workspace_directory(&agent, project).map(|tools| {
+                json!(
+                    array(&tools)
+                        .filter(|t| t["source"] == "oi")
+                        .collect::<Vec<_>>()
+                )
+            })
+        };
+        let projected = oi_tools(&selected).unwrap();
         assert_eq!(projected.as_array().unwrap().len(), 2);
         assert_eq!(projected[0]["model_name"], "mac_one_read");
         assert_eq!(projected[0]["binding"]["source"]["app"], "fs-one");
@@ -1418,7 +1444,7 @@ mod tests {
         assert_eq!(projected[1]["model_name"], "bench_start_build");
         assert_eq!(projected[1]["direct"], false);
         assert_eq!(projected[1]["binding"]["workspace"]["workspace_ref"], "one");
-        let plain = catalog.workspace_directory(&agent, &Value::Null).unwrap();
+        let plain = oi_tools(&Value::Null).unwrap();
         assert_eq!(plain[0]["model_name"], "bench_one_read");
         assert_eq!(plain[0]["direct"], false);
         selected["settings_revision"] = json!("changed");
@@ -1439,6 +1465,9 @@ mod tests {
     fn provider_alias_checks_include_deferred_members_and_lua_id_collisions() {
         let deferred =
             json!({"id":"office.a.read","direct":false,"source":"oi","model_name":"mac_read"});
+        let mut reserved = deferred.clone();
+        reserved["model_name"] = json!("refresh_context");
+        assert!(check_names(&[reserved]).unwrap_err().contains("reserved"));
         let direct =
             json!({"id":"other.a.read","direct":true,"source":"oi","model_name":"mac_read"});
         assert!(

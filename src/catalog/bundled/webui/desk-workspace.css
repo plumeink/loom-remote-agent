@@ -172,7 +172,9 @@
   color: var(--muted);
 }
 .ws-host-filter { margin: 0 12px 8px; font-size: var(--text-sm); overflow-wrap: anywhere; }
-.ws-host-filter summary { color: var(--muted); cursor: pointer; }
+.ws-service-members { font-size: var(--text-sm); overflow-wrap: anywhere; }
+.ws-service-members small { display: block; }
+.ws-service-members summary, .ws-host-filter summary { color: var(--muted); cursor: pointer; }
 .ws-host-filter label { cursor: pointer; padding-top: 8px; }
 .ws-host-options { margin: 4px 0 4px 8px; padding-inline-start: 16px; border-inline-start: 1px solid var(--line); }
 .ws-host-options small { display: block; margin-top: 8px; color: var(--muted); }

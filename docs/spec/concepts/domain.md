@@ -5,8 +5,10 @@
 | 概念 | 含义与关系 |
 | --- | --- |
 | Agent | 承担工作的主体。每个 Agent 有独立 spec，定义稳定 ID、名称、简介、基础 system prompt、默认模型及备选，并引用 Tool 或 Toolset。同一 Agent 可参与不同会话。 |
+| Agent 自我管理 | RA 从当前 Run 绑定主体和唯一目标，按所有者允许的字段调整自己的定义。与对外管理共用资源修订。[自我管理契约](../reference/agent-management.md#self) |
+| `remote-agent` OIApp | RA 对外提供的管理与投递操作集合。Service 可只发布其中一部分。操作目标、资源归属与授权由 RA 核验。[成员清单](../reference/agent-management.md#actions) |
 | Agent 入口（接入目标） | RA 将可接收外部交办的逻辑入口绑定到授权范围和目标 Agent，经 OIC SDK 登记为 App 的 Action，由 OIS 发布。入口不对应某个固定 Session 或进程。[调用与投递](../architecture/oi-integration.md#inbound) |
-| AgentTemplate | 插件随包提供的 Agent 定义样例。调用方选定来源和版本并指定新的 Agent ID，由宿主校验并创建可独立维护的 Agent。首版官方模板为普通 Agent 和创造者。[模板和插件扩展字段](../reference/home.md#agent-templates) |
+| AgentTemplate | 插件随包提供的 Agent 定义样例。调用方选定来源和版本并指定新的 Agent ID，由宿主校验并创建可独立维护的 Agent。官方默认模板为 `standard`。模板来源仅用于追溯，权限按实际操作与目标核验。[模板和插件扩展字段](../reference/home.md#agent-templates) |
 | Session | 连续交办的会话身份，也是可以单独收件的地址。只接收资料的 Session 可以没有 Run。 |
 | Run | 一项交办从受理到交付、失败或取消的生命周期。一个 Run 归属一个 Session，由选定的 Agent 执行。一次 Run 可以跨多轮推理和多个 worker。 |
 | Goal | 为一项交办显式启用的目标，由可选的官方 Goal 插件在所属 Run 内跟进。阶段性答复之后，目标仍有可推进的工作时继续同一 Run。模型根据证据显式标记完成，Run 负责最终交付。 |

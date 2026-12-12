@@ -31,7 +31,9 @@ async fn main() -> Result<()> {
     let state = cfg.home.join("state");
     std::fs::create_dir_all(&state)?;
     let db = store::Store::open(state.join("loom.db"))?;
-    let catalog = catalog::Catalog::open(&cfg.home).map_err(anyhow::Error::msg)?;
+    let catalog = catalog::Catalog::open(&cfg.home)
+        .map_err(anyhow::Error::msg)?
+        .with_models(cfg.models.keys().cloned());
     let app = App {
         db: db.with_catalog(catalog.clone())?,
         catalog,

@@ -32,6 +32,7 @@ const RUN_FIXED: &[&str] = &[
     "oi_bindings",
     "tool_directory_revision",
     "refresh_base_call_id",
+    "skill_index",
     "reserved_oi_names",
     "workspace_diagnostic",
     "agent_revision",
@@ -58,6 +59,7 @@ const CALL_FIXED: &[&str] = &[
     "call_key",
     "system_prompt_event_id",
     "base_system_prompt_event_id",
+    "instruction_event_id",
     "_created",
 ];
 
@@ -308,14 +310,14 @@ impl Store {
             Ok(run)
         })
     }
-    /// Compare-and-swap only the discoverable OI selection. A replay reads the
-    /// original receipt, never a freshly calculated scope from a later request.
-    pub fn commit_tool_refresh(
+    /// Commit the selected scopes and their receipt together. A replay reads
+    /// the original receipt, never a fresh scope from a later request.
+    pub fn commit_context_refresh(
         &self,
         work: &Work,
         cid: &str,
         session: &Value,
-        selection: &Value,
+        selection: Option<&Value>,
         mut receipt: Value,
     ) -> Result<Value> {
         self.tx(|c| {
@@ -330,39 +332,58 @@ impl Store {
             }
             let current = load(c, owner, "session", field(&run, "session_id")?)?;
             let revision = run["tool_directory_revision"].as_u64().unwrap_or(0);
-            if revision != call["tool_directory_revision"].as_u64().unwrap_or(0)
-                || ["id", "agent_id", "workspace", "workspaces", "services"]
-                    .iter()
-                    .any(|k| current[*k] != session[*k])
+            if (selection.is_some() || receipt.get("skills").is_some())
+                && (revision != call["tool_directory_revision"].as_u64().unwrap_or(0)
+                    || ["id", "agent_id", "workspace", "workspaces", "services"]
+                        .iter()
+                        .any(|k| current[*k] != session[*k]))
             {
                 return Err(StoreError::Conflict(
                     "tool selection changed during refresh".into(),
                 ));
             }
-            let current_agent: Option<String> = c
-                .query_row(
-                    "SELECT rev FROM catalog_current WHERE kind='agent' AND id=?",
-                    [field(&run, "agent_id")?],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if current_agent.as_deref() != selection["agent_revision"].as_str() {
-                return Err(StoreError::Conflict(
-                    "agent scope changed during refresh".into(),
-                ));
-            }
-            let changed = run["oi_bindings"] != selection["oi_bindings"];
-            let next = revision + u64::from(changed);
-            receipt["revision"] = json!(next);
-            if changed {
-                if !run["refresh_base_call_id"].is_string() {
-                    run["refresh_base_call_id"] = json!(cid);
+            let mut dirty = false;
+            if let Some(selection) = selection {
+                let current_agent: Option<String> = c
+                    .query_row(
+                        "SELECT rev FROM catalog_current WHERE kind='agent' AND id=?",
+                        [field(&run, "agent_id")?],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current_agent.as_deref() != selection["agent_revision"].as_str() {
+                    return Err(StoreError::Conflict(
+                        "agent scope changed during refresh".into(),
+                    ));
                 }
-                run["tool_directory_revision"] = json!(next);
-                run["reserved_oi_names"] = selection["reserved_oi_names"].clone();
-                run["oi_bindings"] = selection["oi_bindings"].clone();
-                run["workspace_diagnostic"] = selection["workspace_diagnostic"].clone();
+                let changed = run["oi_bindings"] != selection["oi_bindings"];
+                let next = revision + u64::from(changed);
+                receipt["revision"] = json!(next);
+                if changed {
+                    if !run["refresh_base_call_id"].is_string() {
+                        run["refresh_base_call_id"] = json!(cid);
+                    }
+                    run["tool_directory_revision"] = json!(next);
+                    run["reserved_oi_names"] = selection["reserved_oi_names"].clone();
+                    run["oi_bindings"] = selection["oi_bindings"].clone();
+                    run["workspace_diagnostic"] = selection["workspace_diagnostic"].clone();
+                    dirty = true;
+                }
+            }
+            if let Some(index) = receipt["skills"].get("index")
+                && run["skill_index"] != *index
+            {
+                run["skill_index"] = index.clone();
+                dirty = true;
+            }
+            if dirty {
                 save(c, "run", &run)?;
+            }
+            if receipt["scopes"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|s| s == "instructions"))
+            {
+                receipt["instructions"] = super::refresh::refresh_instructions(c, &run)?;
             }
             call["status"] = json!("completed");
             call["result"] = receipt;
@@ -438,8 +459,10 @@ impl Store {
             let mut requested = json!({"call_id":cid,"run_id":rid,"session_id":run["session_id"]});
             if kind == "model_call" {
                 super::prompt::bind_model_prompt(c, &run, &mut body)?;
-                if let Some(event) = body.get("system_prompt_event_id") {
-                    requested["system_prompt_event_id"] = event.clone();
+                for field in ["system_prompt_event_id", "instruction_event_id"] {
+                    if let Some(event) = body.get(field) {
+                        requested[field] = event.clone();
+                    }
                 }
             }
             let mut call = create(c, owner, kind, &cid, Some(rid), body)?;
@@ -574,7 +597,7 @@ impl Store {
             let status = match access {
                 Ok(members) => {
                     save(c, "session", &session)?;
-                    json!({"state":"selected","members":members,"next":"refresh_tools"})
+                    json!({"state":"selected","members":members,"next":"refresh_context"})
                 }
                 Err(e) => {
                     c.execute_batch("ROLLBACK TO SAVEPOINT grant_install")?;
@@ -738,6 +761,11 @@ pub(super) fn tool_history(
         },
         evidence,
     )?;
+    // The parent receipt contains only bounded Skill summaries. Retain child
+    // evidence for audit without replaying raw directory contents in chat.
+    if call["entry"] == "skill_index" && call["parent_id"].is_string() {
+        return Ok(field(&event, "id")?.to_owned());
+    }
     let mut item = json!({"role":"tool","tool_call_id":call["id"],"tool_id":call["tool_id"],"run_id":run["id"],"status":call["status"],
         "event_id":event["id"],"content":content});
     if let Some(note) = note {

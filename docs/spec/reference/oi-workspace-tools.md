@@ -21,7 +21,7 @@ catalog_service: oi-catalog
 catalog_credential_ref: oi-directory
 consumer_credential_ref: oi-workspaces
 service_credentials:
-  oi-creator: oi-creator-token
+  oi-management: oi-management-token
 refresh_interval_secs: 30
 ---
 # agents/assistant/agent.yaml（工具集绑定节选）

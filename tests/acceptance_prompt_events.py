@@ -30,13 +30,13 @@ class PromptEvents(unittest.TestCase):
                         token=token)
 
     def test_unchanged_system_message_reuses_its_event_across_tool_rounds(self):
-        self.api("POST", "agents", {"id": "reader", "tools": ["agents.get"]})
+        self.api("POST", "agents", {"id": "reader", "tools": ["self.get"]})
         base, = self.base_events("reader")
         self.assertEqual(base["content"], "You are a helpful assistant.")
         for fields in ({}, {"result_schema": {"type": "string"}}):
             with self.subTest(fields=fields):
                 responses = iter([
-                    tool("code_exec", {"code": "return tools.call('agents.get', {})"}),
+                    tool("code_exec", {"code": "return tools.call('self.get', {})"}),
                     answer('"done"'),
                 ])
                 self.provider.respond = lambda _: next(responses)
@@ -58,6 +58,188 @@ class PromptEvents(unittest.TestCase):
                     self.assertEqual(effective_id, base["id"])
                     self.assertEqual(changes, [])
         self.assertFalse(self.provider.errors)
+
+    def test_self_preview_and_run_boundary_without_oi(self):
+        a = self.api("POST", "agents", {
+            "id": "helper", "system_prompt": "owner policy", "tools": [],
+            "self_management": {"enabled": True, "fields": ["instructions.self", "tools"]},
+        })
+        sid = self.api("POST", "sessions", {"agent_id": a["id"]})["id"]
+        patch = {"instructions": {"self": "new method"}, "tools": ["ask_user"]}
+        responses = iter([
+            tool("self_dcapabilities", {"kind": "tool", "query": "ask_user"}),
+            tool("context_dpreview", {"patch": patch}),
+            tool("self_dupdate", {"expected_revision": a["revision"], "patch": patch}),
+            tool("refresh_context", {"scopes": ["tools"]}),
+            answer("saved"), answer("next run"),
+        ])
+        self.provider.respond = lambda _: next(responses)
+        rid = self.app.send(sid, "change how you work")["run_id"]
+        self.assertEqual(self.app.wait(rid, timeout=15)["status"], "completed")
+        calls = self.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual([c["status"] for c in calls], ["completed"] * 4, calls)
+        self.assertEqual(calls[0]["result"]["items"][0]["status"], "not_bound")
+        self.assertEqual(calls[1]["result"]["diff"]["added"], ["ask_user"])
+        for req in self.provider.calls:
+            self.assertEqual(req["messages"][0]["content"], "owner policy")
+            self.assertEqual(req["tools"], self.provider.calls[0]["tools"])
+        rid = self.app.send(sid, "what changed?")["run_id"]
+        self.assertEqual(self.app.wait(rid, timeout=15)["status"], "completed")
+        last = self.provider.calls[-1]
+        self.assertEqual(last["messages"][0]["content"], "owner policy\n\nnew method")
+        self.assertIn("ask_uuser", [t["function"]["name"] for t in last["tools"]])
+
+    def test_explicit_refresh_is_scoped_and_stable_in_the_current_run(self):
+        agent = self.api("POST", "agents", {
+            "id": "scoped", "system_prompt": "owner policy", "tools": [],
+            "self_management": {"enabled": True, "fields": ["instructions.self"]},
+        })
+        sid = self.api("POST", "sessions", {"agent_id": "scoped"})["id"]
+        responses = iter([
+            tool("self_dupdate", {"expected_revision": agent["revision"],
+                                  "patch": {"instructions": {"self": "verify the build"}}}),
+            tool("refresh_context", {"scopes": ["skills"]}),
+            tool("refresh_context", {"scopes": ["instructions"]}),
+            tool("refresh_context", {}),
+            answer("saved"), answer("next run"),
+        ])
+        self.provider.respond = lambda _: next(responses)
+        rid = self.app.send(sid, "change how you work")["run_id"]
+        run = self.app.wait(rid, timeout=20)
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        change, skills, first, repeated = self.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual(change["result"]["effective"]["instructions.self"], "next_run_or_refresh")
+        self.assertEqual(skills["result"]["skills"]["status"], "no_workspace")
+        self.assertNotIn("instructions", skills["result"])
+        self.assertNotIn("skills", first["result"])
+        self.assertTrue(first["result"]["instructions"]["changed"])
+        self.assertFalse(repeated["result"]["instructions"]["changed"])
+        self.assertEqual(repeated["result"]["scopes"], ["instructions", "tools", "skills"])
+        before = self.provider.calls[:3]
+        for req in before:
+            self.assertEqual([m["content"] for m in req["messages"] if m["role"] == "system"],
+                             ["owner policy"])
+        after, again = self.provider.calls[3:]
+        for req in (after, again):
+            self.assertEqual(req["tools"], before[0]["tools"])
+            systems = [m for m in req["messages"] if m["role"] == "system"]
+            self.assertEqual(len(systems), 2)
+            self.assertEqual(systems[0]["content"], "owner policy")
+            self.assertTrue(systems[1]["content"].endswith("owner policy\n\nverify the build"))
+            self.assertEqual(set(systems[1]), {"role", "content"})
+            self.assertEqual([m["content"] for m in req["messages"] if m["role"] == "user"],
+                             ["change how you work"])
+        self.assertEqual(again["messages"][:len(after["messages"])], after["messages"])
+        self.assertEqual(self.app.wait(self.app.send(sid, "continue")["run_id"])["status"], "completed")
+        self.assertEqual([m["content"] for m in self.provider.calls[-1]["messages"]
+                          if m["role"] == "system"], ["owner policy\n\nverify the build"])
+
+    def test_owner_refresh_during_model_call_coalesces_and_leaves_history_immutable(self):
+        self.api("POST", "agents", {"id": "live", "system_prompt": "", "tools": ["self.get"]})
+        sid = self.api("POST", "sessions", {"agent_id": "live"})["id"]
+        def save(text):
+            item = self.api("PATCH", "agents/live", {"instructions": {"owner": text},
+                            "refresh_context": {"scopes": ["instructions"]}})
+            return item["context_refresh"]
+        updates = []
+        def respond(_):
+            if len(self.provider.calls) == 1:
+                updates.extend([save("intermediate"), save("current"), save("current")])
+                return tool("self_dget", {})
+            if len(self.provider.calls) == 2:
+                updates.append(save(""))
+                return tool("self_dget", {})
+            return answer("done")
+        self.provider.respond = respond
+        rid = self.app.send(sid, "long task")["run_id"]
+        run = self.app.wait(rid, timeout=20)
+        self.assertFalse(self.provider.errors)
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        self.assertEqual([u["run_count"] for u in updates], [1, 1, 0, 1])
+        first, second, third = self.api("GET", f"runs/{rid}/model-calls")
+        self.assertNotIn("instruction_event_id", first)
+        self.assertEqual(second["instruction_event_id"], updates[1]["event_id"])
+        self.assertEqual(third["instruction_event_id"], updates[3]["event_id"])
+        for call in (first, second, third):
+            self.assertEqual(call["system_prompt_event_id"], run["system_prompt_event_id"])
+        self.assertEqual([m["role"] for m in first["messages"]], ["user"])
+        self.assertEqual([m["role"] for m in second["messages"]], ["user", "assistant", "tool", "system"])
+        self.assertTrue(second["messages"][-1]["content"].endswith("current"))
+        self.assertEqual([m["role"] for m in third["messages"]],
+                         ["user", "assistant", "tool", "assistant", "tool", "system"])
+        self.assertTrue(third["messages"][-1]["content"].endswith("\n\n"))
+        used = self.api("GET", "runs?system_prompt_event_id=" + updates[1]["event_id"])
+        self.assertEqual([r["id"] for r in used], [rid])
+        self.assertEqual(self.api("GET", "runs?system_prompt_event_id=" + updates[0]["event_id"]), [])
+        self.assertEqual(save("after completion")["run_count"], 0)
+        saved = self.api("GET", "agents/live")
+        self.assertNotIn("refresh_context", saved)
+        self.assertNotIn("context_refresh", saved)
+
+    def test_refresh_survives_restart_and_is_isolated_to_the_requested_agent(self):
+        waiting = []
+        self.provider.respond = lambda _: tool("ask_uuser", {"question": "which?"})
+        for name in ("a", "b"):
+            self.api("POST", "agents", {"id": name, "system_prompt": "before-" + name})
+        for name in ("a", "a", "b"):
+            sid = self.api("POST", "sessions", {"agent_id": name})["id"]
+            rid = self.app.send(sid, "task")["run_id"]
+            run = self.app.wait(rid, ("waiting", "failed"), timeout=20)
+            self.assertEqual(run["status"], "waiting")
+            question, = self.api("GET", f"runs/{rid}/tool-calls")
+            waiting.append((name, sid, rid, question["id"]))
+        change = self.api("PATCH", "agents/a", {"system_prompt": "after-a",
+                          "refresh_context": {"scopes": ["instructions"]}})["context_refresh"]
+        self.assertEqual(change["run_count"], 2)
+        self.provider.respond = lambda _: answer("back")
+        self.app.stop()
+        self.app.start()
+        for name, sid, rid, qid in waiting:
+            self.assertEqual(self.api("GET", "runs/" + rid)["status"], "waiting")
+            self.app.send(sid, "T42", action="add_input", run_id=rid, question_id=qid)
+            self.assertEqual(self.app.wait(rid, timeout=20)["output"], "back")
+            old, new = self.api("GET", f"runs/{rid}/model-calls")
+            self.assertNotIn("instruction_event_id", old)
+            self.assertEqual(new.get("instruction_event_id"), change["event_id"] if name == "a" else None)
+            self.assertEqual(new["messages"][0]["content"], "before-" + name)
+            if name == "a":
+                self.assertTrue(new["messages"][-1]["content"].endswith("after-a"))
+        event = change["event_id"]
+        self.assertEqual({r["id"] for r in self.api("GET", f"runs?system_prompt_event_id={event}")},
+                         {r for name, _, r, _ in waiting if name == "a"})
+
+    def test_removed_refresh_name_cannot_trigger_any_refresh(self):
+        self.api("POST", "agents", {"id": "noalias", "tools": ["self.get"]})
+        sid = self.api("POST", "sessions", {"agent_id": "noalias"})["id"]
+        responses = iter([tool("refresh_tools", {}), answer("done")])
+        self.provider.respond = lambda _: next(responses)
+        rid = self.app.send(sid, "check unsupported name")["run_id"]
+        run = self.app.wait(rid, timeout=15)
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        failed, = self.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error"], "unavailable native tool")
+        self.assertNotIn("skill_index", run)
+        self.assertNotIn("refresh_base_call_id", run)
+
+    def test_invalid_scopes_are_rejected_without_modifying_the_agent(self):
+        self.api("POST", "agents", {"id": "reject", "system_prompt": "base", "tools": ["self.get"]})
+        for patch in ({"instructions": {"owner": "bad"}, "refresh_context": {"scopes": ["tools"]}},
+                      {"name": "bad", "refresh_context": {"scopes": ["instructions"]}}):
+            with self.assertRaises(HTTPError) as error:
+                self.api("PATCH", "agents/reject", patch)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        self.assertEqual(self.api("GET", "agents/reject")["system_prompt"], "base")
+        sid = self.api("POST", "sessions", {"agent_id": "reject"})["id"]
+        invalid = [{"scopes": []}, {"scopes": ["tools", "tools"]}, {"scopes": ["config"]},
+                   {"scopes": "tools"}, {"agent_id": "other"}, {"scopes": None}]
+        responses = iter([tool("refresh_context", args) for args in invalid] + [answer("done")])
+        self.provider.respond = lambda _: next(responses)
+        rid = self.app.send(sid, "check validation")["run_id"]
+        self.assertEqual(self.app.wait(rid, timeout=20)["status"], "completed")
+        self.assertEqual([c["status"] for c in self.api("GET", f"runs/{rid}/tool-calls")],
+                         ["failed"] * len(invalid))
 
     def test_explicit_empty_prompt_keeps_a_link_when_system_role_is_absent(self):
         self.api("POST", "agents", {"id": "empty", "system_prompt": "", "tools": []})
@@ -131,7 +313,7 @@ class PromptEvents(unittest.TestCase):
 
         # Restore A via HOME after the API accepted B. Both A events must survive.
         spec = self.app.home / "agents" / "helper" / "agent.yaml"
-        spec.write_text(json.dumps({**updated, "system_prompt": "A"}), encoding="utf-8")
+        spec.write_text(json.dumps({**updated, "instructions": {"owner": "A", "self": ""}}), encoding="utf-8")
         self.api("POST", "catalog/apply", {}, token="admin-token")
         history = self.base_events("helper")
         self.assertEqual([row["content"] for row in history], ["A", "B", "A"])

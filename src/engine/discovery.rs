@@ -4,9 +4,12 @@ use std::collections::HashMap;
 
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 20;
+pub(super) const REFRESH_SCOPES: [&str; 3] = ["instructions", "tools", "skills"];
 
-pub(super) fn available(directory: &[Value]) -> bool {
-    directory.iter().any(|tool| tool["source"] == "oi")
+pub(super) fn enabled(directory: &[Value]) -> bool {
+    directory
+        .iter()
+        .any(|tool| tool["source"] == "oi" || tool["id"] == "self.get")
 }
 
 pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
@@ -33,9 +36,18 @@ pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
 
 pub(super) fn refresh_schema() -> Value {
     function(
-        "refresh_tools",
-        "Refresh authorized, selected OI tools after installation or a scope change. Doesn't grant or select anything. Wait for this result, then use search_tools and code_exec in your next turn.",
-        json!({"type":"object","properties":{},"additionalProperties":false}),
+        "refresh_context",
+        "Refresh instructions, selected OI tools and Skill summaries for the next model turn. Omit scopes for all three. Does not grant or select access. Check the result, then use search_tools and code_exec for new operations.",
+        json!({
+            "type":"object",
+            "properties":{
+                "scopes":{
+                    "type":"array","items":{"type":"string","enum":REFRESH_SCOPES},
+                    "minItems":1,"uniqueItems":true
+                }
+            },
+            "additionalProperties":false
+        }),
     )
 }
 
@@ -173,7 +185,7 @@ mod tests {
             [
                 "mac_read_file",
                 "search_tools",
-                "refresh_tools",
+                "refresh_context",
                 "code_exec"
             ]
         );

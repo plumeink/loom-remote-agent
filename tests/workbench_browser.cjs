@@ -173,6 +173,10 @@ async function consoleWorkflow(p) {
   await p.locator('#prompt').fill(draft);
   // The gated stream has an elapsed time but no token receipt yet.
   const liveUsage = p.locator('.work-live .run-usage[data-run-id="' + live.run_id + '"]');
+  // Wait for the in-flight model usage snapshot and the send animation to settle.
+  // The earlier acceptance snapshot can still show zero while the stream opens.
+  await liveUsage.filter({hasNotText:/token/i}).waitFor();
+  await p.locator('#send .send-plane').evaluate(node => Promise.all(node.getAnimations().map(a => a.finished)));
   const elapsed = await liveUsage.innerText();
   assert.match(elapsed, /秒/);
   assert.doesNotMatch(elapsed, /token/i);
@@ -657,7 +661,7 @@ async function catalog(p) {
   await p.getByLabel('Service 名称', {exact: true}).fill('sample');
   await p.getByLabel('凭据引用', {exact: true}).fill('test-consumer');
   await submit(p, '连接并发现服务');
-  await p.locator('.oi-notice').filter({hasText: /LOOM_MCP_CREDENTIAL_TEST_CATALOG|暂时无法连接 OIS/}).waitFor();
+  await p.locator('.oi-notice').filter({hasText: /LOOM_MCP_CREDENTIAL_TEST_CATALOG|暂时无法连接 OIS|Direct MCP connections are retired/}).waitFor();
   assert.equal((await read('settings/test-office')).catalog_service, 'catalog');
   assert.deepEqual((await read('settings/test-office')).service_credentials, {sample: 'test-consumer'});
   assert.equal((await read('plugins/test-office')).enabled, true);
@@ -677,29 +681,119 @@ async function catalog(p) {
   await p.locator('summary').filter({ hasText: '应用 HOME 配置' }).waitFor();
 }
 
-async function creator(p) {
+async function selfManagement(p) {
   await nav(p, 'agents');
-  await row(p, '创造者').click();
+  await row(p, '编辑助手').click();
+  const dialog = p.locator('#desk-dialog');
+  const discuss = button(p, '与 Agent 讨论');
+  const choice = dialog.getByLabel('选择 Agent', {exact:true});
+  const subject = dialog.getByLabel('想调整的内容', {exact:true});
+  const selfTab = dialog.getByRole('tab',{name:'自我管理'});
+  const enabled = dialog.getByLabel('允许 Agent 修改自己的配置');
+  // Simulate a Service limited to one operation on one other Agent. All
+  // self-management and revocation checks below use the real host endpoint.
+  const route = base + '/api/management-candidates?*';
+  const priorEvents = await read('events');
+  await p.route(route, r => {
+    const query = new URL(r.request().url()).searchParams;
+    const matches = query.get('action') === 'update_agent' && query.get('agent_id') === 'author' && query.get('field') === 'name';
+    return r.fulfill({json:matches ? [{id:'desktop',name:'工作助手'}] : []});
+  });
+  try {
+    await discuss.click();
+    await choice.locator('option[value=desktop]').waitFor({state:'attached'});
+    assert.equal(await choice.locator('option').count(), 1);
+    await subject.selectOption('description');
+    await dialog.getByText(/没有具备相应权限/).waitFor();
+    assert.ok(await button(dialog, '填写草稿').isDisabled());
+    await button(dialog, '取消').click();
+    assert.deepEqual(await read('events'), priorEvents);
+  } finally {
+    await p.unroute(route);
+  }
+  await discuss.click();
+  await dialog.getByText(/没有具备相应权限/).waitFor();
+  assert.ok(await button(dialog, '填写草稿').isDisabled());
+  await button(dialog, '取消').click();
   await button(p, '编辑 Agent').click();
   await field(p, 'description').fill('从工作台修改描述');
+  await selfTab.click();
+  assert.ok(!(await enabled.isChecked()));
+  await enabled.check();
+  const desktop = p.viewportSize();
+  await p.setViewportSize({width:390, height:844});
+  await assertFitsHorizontally(p, '#desk-dialog', '#desk-form', '.as-nav', '.as-panel:not([hidden])');
+  await capture(p, 'agent-settings-self-mobile');
+  await p.setViewportSize(desktop);
+  const fields = dialog.locator('#as-panel-self .agent-tools-group input[type=checkbox]');
+  assert.equal(await fields.count(),10);
+  assert.equal(await dialog.locator('#as-panel-self .agent-tools-group input:checked').count(),6);
+  for (const box of await fields.all()) {
+    if (await box.inputValue() !== 'description') await box.uncheck();
+  }
+  await capture(p, 'agent-settings-self');
   await submit(p);
-  assert.equal((await read('agents/author')).description, '从工作台修改描述');
-
-  await button(p, '与 Agent 对话').click();
+  const author = await read('agents/author');
+  assert.equal(author.description, '从工作台修改描述');
+  assert.deepEqual(author.self_management, {enabled:true, fields:['description']});
+  const before = await read('events');
+  await discuss.click();
+  await dialog.getByText(/没有具备相应权限/).waitFor();
+  await subject.selectOption('description');
+  await choice.locator('option[value=author]').waitFor({state:'attached'});
+  assert.equal(await choice.locator('option').count(),1);
+  await submit(p, '填写草稿');
+  await p.waitForFunction(() => document.querySelector('#prompt').value.includes('author 的描述'));
+  assert.deepEqual(await read('events'),before);
   const r = await send(p, '修改自己的描述为「聊天已更新描述」');
   await waitRun(r.run_id, 'completed');
   const calls = await read('runs/' + r.run_id + '/tool-calls');
-  const update = calls.find((call) => call.tool_id === 'agents.update');
+  const update = calls.find((call) => call.tool_id === 'self.update');
   assert.equal(update?.status, 'completed');
   await p.locator('#messages').getByText('完成', { exact: true }).waitFor();
-  // A code-mode operation carries its own related ToolCall. Reach it via the Run.
   await p.locator('#session-details').click();
   await row(p, r.run_id).click();
   await row(p, update.id).click();
-  await p.locator('#desk-content').getByText('agents.update', { exact: true }).waitFor();
+  await p.locator('#desk-content').getByText('self.update', { exact: true }).waitFor();
   await nav(p, 'agents');
-  await row(p, '创造者').click();
+  await row(p, '编辑助手').click();
   await p.locator('#desk-content').getByText('聊天已更新描述', { exact: true }).waitFor();
+  await discuss.click();
+  await subject.selectOption('description');
+  await choice.locator('option[value=author]').waitFor({state:'attached'});
+  const latest = await read('agents/author');
+  const revoked = await p.request.patch(base + '/api/agents/author', {
+    headers:{Authorization:'Bearer admin-token'},
+    data:{expected_revision:latest.revision,self_management:{enabled:false,fields:['description']}},
+  });
+  assert.ok(revoked.ok());
+  await button(dialog,'填写草稿').click();
+  await dialog.getByText(/权限已变化/).waitFor();
+  assert.ok(await button(dialog, '填写草稿').isDisabled());
+  await button(dialog, '取消').click();
+  await p.reload();
+  await nav(p, 'agents');
+  await row(p, '编辑助手').click();
+  await button(p, '编辑 Agent').click();
+  await dialog.getByRole('tab', {name:'系统提示词'}).click();
+  await field(p, 'system_prompt').fill('只核对发布事项');
+  await selfTab.click();
+  await enabled.check();
+  for (const box of await fields.all()) await box.setChecked(await box.inputValue() === 'instructions.self');
+  await submit(p);
+  await p.locator('#desk-status').filter({hasText:'指令已保存，将在新运行中生效'}).waitFor();
+  await discuss.click();
+  await subject.selectOption('instructions.self');
+  await choice.locator('option[value=author]').waitFor({state:'attached'});
+  await submit(p, '填写草稿');
+  const amended = await send(p, '请把先核验实际版本写到自己的指令中');
+  await waitRun(amended.run_id, 'completed');
+  const changed = await read('agents/author');
+  assert.deepEqual(changed.instructions, {owner:'只核对发布事项', self:'先核验实际版本'});
+  assert.notEqual(changed.revision, latest.revision);
+  const checked = await send(p, '核对下一轮指令');
+  await waitRun(checked.run_id, 'completed');
+  await p.locator('#messages').getByText('两部分指令均已生效', {exact:true}).waitFor();
 }
 
 async function conversation(p) {
@@ -717,8 +811,14 @@ async function conversation(p) {
   const r = await send(p, '检查图片');
   await waitRun(r.run_id, 'completed');
   await p.locator('#messages').getByText('收到图片', { exact: true }).waitFor();
-  await button(p, '查看图片').click();
-  await p.locator('#messages img').waitFor();
+  const attachment = p.locator('#messages .message-user').filter({hasText:'检查图片'});
+  const imagePath = '**/api/attachments/*/content';
+  await p.route(imagePath, route => route.fulfill({
+    json: {type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}},
+  }), {times:1});
+  await button(attachment, '查看图片').click();
+  await button(attachment, '图片加载失败，点击重试').click();
+  await assertDecodedImage(attachment);
   await p.locator('#prompt[placeholder="' + nextMessage + '"]').waitFor();
   assert.equal(await p.locator('#prompt').inputValue(), '');
   await p.locator('#suggested-draft').click();
@@ -743,6 +843,46 @@ async function conversation(p) {
   await p.locator('summary').filter({ hasText: '事件正文' }).waitFor();
 }
 
+async function assertDecodedImage(row) {
+  const photo = row.locator('img.desk-inline-image');
+  await photo.waitFor();
+  assert.ok(await photo.evaluate(img => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0));
+}
+
+async function imageHistory(p) {
+  const headers = {Authorization:'Bearer admin-token'};
+  const post = async (path, data) => {
+    const response = await p.request.post(base + '/api/' + path, {headers, data});
+    assert.ok(response.ok(), path);
+    return response.json();
+  };
+  const session = await post('sessions', {agent_id:'desktop'});
+  const event = await post('events', {content:[
+    {type:'text', text:'历史图片测试'},
+    {type:'attachment', attachment_id:'00000000-0000-4000-8000-000000000001'},
+    {type:'image_url', image_url:{url:'data:image/png;base64,' + image}},
+    {type:'image_url', image_url:{url:'https://example.invalid/image.png'}},
+  ]});
+  const delivery = await post('events/' + event.id + '/deliveries', {action:'start_run',target:{session_id:session.id}});
+  await waitRun(delivery.run_id, 'completed');
+  await p.goto(base + '/webui/#agent=desktop&session=' + session.id);
+  const row = p.locator('#messages .message-user').filter({hasText:'历史图片测试'});
+  await row.waitFor();
+  assert.doesNotMatch(await row.innerText(), /base64|attachment_id|example\.invalid/);
+  const previews = button(row, '查看图片');
+  assert.equal(await previews.count(), 3);
+  await previews.first().click();
+  await button(row, '图片不存在或已失效').waitFor();
+  await previews.first().click();
+  await assertDecodedImage(row);
+  await previews.first().click();
+  await button(row, '不支持预览此图片').waitFor();
+  await p.reload();
+  await row.waitFor();
+  await previews.nth(1).click();
+  await assertDecodedImage(row);
+}
+
 async function approvalAndGoal(p) {
   await login(p, 'approve-token');
   assert.equal(await p.locator('#desk-nav [data-section=plugins]').count(), 0);
@@ -750,6 +890,20 @@ async function approvalAndGoal(p) {
   await newChat(p, 'desktop');
   const r = await send(p, '审批笔记测试');
   await waitRun(r.run_id, 'waiting');
+  // An already running Session gets a host update on its next model call.
+  await p.locator('#thread-avatar-button').click();
+  await p.locator('#desk-dialog').getByRole('tab',{name:'系统提示词'}).click();
+  await field(p,'system_prompt').fill('核验审批后的新指令');
+  const response = p.waitForResponse(res =>
+    res.request().method() === 'PATCH' && res.url() === base + '/api/agents/desktop');
+  await submit(p);
+  const saved = await response;
+  assert.ok(saved.ok());
+  const receipt = (await saved.json()).context_refresh;
+  assert.deepEqual(receipt.scopes, ['instructions']);
+  assert.ok(receipt.run_count >= 1);
+  assert.equal((await read('agents/desktop')).context_refresh, undefined);
+  assert.equal((await read('runs/' + r.run_id)).status, 'waiting');
   await nav(p, 'runs');
   await row(p, r.run_id).click();
   await row(p, 'home.audit').click();
@@ -773,6 +927,13 @@ async function approvalAndGoal(p) {
   await submit(p, '读取');
   assert.equal((await p.locator('#note-readout pre').textContent()).trim(), 'note audit row\nnote audit row');
 
+  const calls = await read('runs/' + r.run_id + '/model-calls');
+  assert.ok(calls.length >= 2);
+  await nav(p, 'runs');
+  await row(p, r.run_id).click();
+  await row(p, calls.at(-1).id).click();
+  await button(p, '追加的系统指令').click();
+  await p.locator('#desk-content').getByText('核验审批后的新指令',{exact:true}).waitFor();
   await button(p, '返回对话').click();
   await newChat(p, 'desktop');
   await p.locator('#goal-toggle').click();
@@ -1055,6 +1216,7 @@ async function sidebarCreation(p) {
     await agentScope.waitFor({state:'visible'});
   };
   const tab = name => agentScope.getByRole('tab',{name,exact:true}).click();
+  const sync = agentScope.getByRole('checkbox',{name:'同步到进行中的运行'});
   const editPortrait = preset => agentScope.locator('input[name=portrait][value="' + preset + '"]');
   const unsent = '调整 Agent 设置时保留这条草稿';
   const saveSettings = async () => {
@@ -1085,7 +1247,9 @@ async function sidebarCreation(p) {
   await openSettings();
   await editPortrait('thread-sheep-bean').check();
   await tab('系统提示词');
-  assert.equal(await field(p,'system_prompt').inputValue(),agent.system_prompt ?? '');
+  assert.equal(await field(p,'system_prompt').inputValue(),agent.instructions.owner ?? '');
+  assert.ok(await sync.isChecked());
+  await sync.uncheck();
   await tab('工作区与服务');
   await agentScope.getByLabel('允许使用的工作区').waitFor();
   const avatarPatch = await saveSettings();
@@ -1099,6 +1263,7 @@ async function sidebarCreation(p) {
   await openSettings();
   await field(p,'name').fill('版本记录助手');
   await tab('系统提示词');
+  assert.ok(await sync.isChecked());
   await field(p,'system_prompt').fill(firstPrompt);
   await tab('模型与运行');
   await field(p,'model').selectOption('stream');
@@ -1107,31 +1272,39 @@ async function sidebarCreation(p) {
   await tab('工具管理');
   const searchTools = agentScope.getByRole('searchbox',{name:'搜索工具集和工具'});
   await searchTools.waitFor();
+  await agentScope.getByText(/工具和 Skill.*refresh_context/).waitFor();
   await capture(p, 'agent-settings-tools');
-  await searchTools.fill('agents.get');
-  await agentScope.getByLabel('工具 · agents.get',{exact:true}).check();
+  await searchTools.fill('sessions.history');
+  await agentScope.getByLabel('工具 · sessions.history',{exact:true}).check();
   await button(agentScope,'已绑定').click();
-  assert.ok(await agentScope.getByLabel('工具 · agents.get',{exact:true}).isChecked());
+  assert.ok(await agentScope.getByLabel('工具 · sessions.history',{exact:true}).isChecked());
   await button(agentScope,'保存').click();
   await agentScope.getByText(/运行轮数上限请填写正整数/).waitFor();
   await field(p,'max_rounds').fill('12');
   const patch = await saveSettings();
-  assert.deepEqual(Object.keys(patch).sort(),['expected_revision','max_rounds','model','name','system_prompt','tools']);
+  assert.deepEqual(Object.keys(patch).sort(),['expected_revision','instructions','max_rounds','model','name','refresh_context','tools']);
+  assert.deepEqual(patch.instructions,{owner:firstPrompt});
+  assert.deepEqual(patch.refresh_context,{scopes:['instructions']});
   const edited = await read('agents/' + agent.id);
+  assert.equal(edited.refresh_context,undefined);
+  assert.equal(edited.context_refresh,undefined);
   assert.equal(edited.name,'版本记录助手');
   assert.equal(edited.system_prompt,firstPrompt);
   assert.equal(edited.workspace_policy,'none');
   assert.equal(edited.model.default,'stream');
   assert.deepEqual(edited.model.fallbacks,['fixture']);
   assert.equal(edited.max_rounds,12);
-  assert.ok(edited.tools.some(t => t.tool === 'agents.get'));
+  assert.ok(edited.tools.some(t => t.tool === 'sessions.history'));
   agent.name = edited.name;
   await checkAvatar('thread-sheep-bean');
 
   await openSettings();
   await tab('系统提示词');
   await button(agentScope,'留空').click();
-  assert.equal((await saveSettings()).system_prompt,'');
+  await sync.uncheck();
+  const deferred = await saveSettings();
+  assert.equal(deferred.instructions.owner,'');
+  assert.equal(deferred.refresh_context,undefined);
   await openSettings();
   await tab('系统提示词');
   await agentScope.locator('.as-history summary').click();
@@ -1141,17 +1314,33 @@ async function sidebarCreation(p) {
   await button(agentScope,'载入编辑框').click();
   assert.equal(await field(p,'system_prompt').inputValue(),firstPrompt);
   assert.equal((await read('agents/' + agent.id)).system_prompt,'');
-  assert.equal((await saveSettings()).system_prompt,firstPrompt);
+  assert.equal((await saveSettings()).instructions.owner,firstPrompt);
   await openSettings();
   await tab('系统提示词');
   await button(agentScope,'恢复默认').click();
-  assert.equal((await saveSettings()).system_prompt,null);
-  assert.equal((await read('agents/' + agent.id)).system_prompt,null);
+  assert.equal((await saveSettings()).instructions.owner,null);
+  assert.equal((await read('agents/' + agent.id)).instructions.owner ?? null,null);
+  await openSettings();
+  await tab('系统提示词');
+  await field(p,'system_prompt').fill('只处理批准的任务');
+  await field(p,'self_prompt').fill('先查看任务的最新进展');
+  assert.deepEqual((await saveSettings()).instructions,{owner:'只处理批准的任务',self:'先查看任务的最新进展'});
+  await openSettings();
+  await tab('系统提示词');
+  assert.equal(await field(p,'system_prompt').inputValue(), '只处理批准的任务');
+  assert.equal(await field(p,'self_prompt').inputValue(), '先查看任务的最新进展');
+  await field(p,'self_prompt').fill('先核验修订');
+  const selfPatch = await saveSettings();
+  assert.deepEqual(selfPatch.instructions,{self:'先核验修订'});
+  assert.deepEqual(selfPatch.refresh_context,{scopes:['instructions']});
+  const latest = await read('agents/' + agent.id);
+  assert.equal(latest.instructions.owner,'只处理批准的任务');
+  assert.equal(latest.instructions.self,'先核验修订');
   // Saving a stale draft must not overwrite another client's changes.
   await openSettings();
   await field(p,'name').fill('本页未保存的名字');
   const concurrent = await p.request.patch(base + '/api/agents/' + agent.id, {
-    headers:{Authorization:'Bearer admin-token'}, data:{description:'另一页保存的描述'},
+    headers:{Authorization:'Bearer admin-token'}, data:{expected_revision:latest.revision,description:'另一页保存的描述'},
   });
   assert.ok(concurrent.ok());
   await button(agentScope,'保存').click();
@@ -1164,6 +1353,14 @@ async function sidebarCreation(p) {
   await checkAppearance(agentScope, 'sheep', 'bean');
   assert.ok(await agentScope.locator('.as-nav').evaluate(el => el.scrollWidth <= el.clientWidth));
   await capture(p, 'agent-settings-profile-mobile');
+  await tab('系统提示词');
+  assert.ok(await sync.isChecked());
+  await assertFitsHorizontally(p, '#as-panel-prompt', '.as-prompt');
+  await capture(p, 'agent-settings-prompt-mobile');
+  await tab('自我管理');
+  await agentScope.getByLabel('允许 Agent 修改自己的配置').check();
+  assert.ok(await agentScope.locator('#as-panel-self').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await capture(p, 'agent-settings-self-mobile');
   await tab('工具管理');
   await searchTools.waitFor();
   assert.ok(await agentScope.locator('#as-panel-tools').evaluate(el => el.scrollWidth <= el.clientWidth));
@@ -1172,7 +1369,7 @@ async function sidebarCreation(p) {
   await p.setViewportSize({width:1440,height:900});
   await p.reload();
   await checkAvatar('thread-sheep-bean');
-  console.log('PASS Agent settings, minimal patch, model, tools, prompt history, blank and default prompts');
+  console.log('PASS Agent settings, minimal patch, opt-in/out instruction refresh, tools, prompt history, blank and default prompts');
   await firstMessageWorkspace(p, agent.id);
 }
 
@@ -1217,6 +1414,8 @@ async function inaccessibleLinks(p) {
     await ownSettings.click();
     await ownScope.getByRole('tab',{name:'工具管理'}).click();
     const audit = ownScope.getByLabel('工具 · home.audit',{exact:true});
+    await audit.waitFor();
+    assert.equal(await ownScope.locator('.agent-tool-option[data-id="loom.self"],.agent-tool-option[data-id="self.get"]').count(), 0);
     await audit.uncheck();
     await submit(p);
     assert.ok(!(await read('agents/desktop/tools','user-token')).some(t => t.id === 'home.audit'));
@@ -1228,7 +1427,8 @@ async function inaccessibleLinks(p) {
     await ownSettings.click();
     await ownScope.getByRole('tab',{name:'工具管理'}).click();
     await button(ownScope,'已生效').click();
-    await ownScope.locator('.agent-tools-list').waitFor();
+    await ownScope.locator('.agent-tool-option[data-id="self.get"]').waitFor();
+    assert.equal(await ownScope.locator('.agent-tool-option[data-id="self.update"]').count(), 0);
     await ownScope.getByRole('tab',{name:'工作区与服务'}).click();
     await ownScope.getByText(/可用范围由管理员设置/).waitFor();
     assert.ok(await ownScope.getByLabel('允许使用的工作区').isDisabled());
@@ -1246,10 +1446,12 @@ async function inaccessibleLinks(p) {
     console.log('PASS two-run session usage, speed, cache, mobile and reload');
     await catalog(p);
     console.log('PASS catalog, installed packages, scheduling, HOME');
-    await creator(p);
-    console.log('PASS creator edits its own Agent spec via a traced chat ToolCall');
+    await selfManagement(p);
+    console.log('PASS authorized self.update, scoped discussion drafts, revocation and traced chat ToolCall');
     await conversation(p);
     console.log('PASS attachment, suggestion, branch, context, ModelCall and Event');
+    await imageHistory(p);
+    console.log('PASS attachment decode retry and mixed image history across reload');
     await approvalAndGoal(p);
     console.log('PASS approval, result original, Note line range, Goal and mobile navigation');
     await p.setViewportSize({width:1440, height:900});

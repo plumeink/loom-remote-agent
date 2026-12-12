@@ -447,7 +447,7 @@ def run(cli, folder, stack):
         timeout=50,
     )
     if cli.browser:
-        assert not app.api("GET", "agents/reader/tools")
+        assert not any(t["source"] == "oi" for t in app.api("GET", "agents/reader/tools"))
         browser("bind")
     original = data(invoke(reader, "list_skills", {}))["items"]
     rows = data(invoke(reader, "list_skills", {"product": "codex"}))["items"]
@@ -514,7 +514,7 @@ def run(cli, folder, stack):
         )
     invoke(author, "delete_service", {"id": "workbench"})
     admin("POST", "plugins/office/refresh", {})
-    assert not app.api("GET", "agents/reader/tools")
+    assert not any(t["source"] == "oi" for t in app.api("GET", "agents/reader/tools"))
     assert (
         app.api("GET", "tool-calls/" + image_trace["call"])["oi_call_id"]
         == image_trace["oi"]

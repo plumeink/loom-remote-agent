@@ -15,6 +15,8 @@ mod local_bus;
 pub(crate) mod native;
 mod overview;
 mod prompt;
+mod refresh;
+pub(crate) use refresh::refresh_agent_runs;
 mod replies;
 mod stream;
 #[cfg(test)]
@@ -273,7 +275,7 @@ fn create_event(c: &Connection, owner: &str, body: Value) -> Result<Value> {
     c.execute("INSERT INTO outbox(event_id) VALUES(?)", [&eid])?;
     Ok(doc)
 }
-fn emit(c: &Connection, owner: &str, ty: &str, body: Value) -> Result<Value> {
+pub(crate) fn emit(c: &Connection, owner: &str, ty: &str, body: Value) -> Result<Value> {
     let mut event = body;
     event["type"] = json!(ty);
     event["source"] = json!("loom");
@@ -511,21 +513,7 @@ impl Store {
         before: &Value,
         next: &Value,
     ) -> Result<Value> {
-        self.tx(|c| {
-            let mut session = load(c, owner, "session", sid)?;
-            for field in ["workspaces", "workspace", "services"] {
-                if session[field] != before[field] {
-                    return Err(StoreError::Conflict(
-                        "Session selection changed; reload and retry".into(),
-                    ));
-                }
-                if let Some(value) = next.get(field) {
-                    session[field] = value.clone();
-                }
-            }
-            save(c, "session", &session)?;
-            Ok(session)
-        })
+        self.tx(|c| Self::select_resources_in(c, owner, sid, before, next))
     }
     pub fn post_event(&self, owner: &str, body: Value, key: Option<&str>) -> Result<Value> {
         self.tx(|c| {

@@ -1,6 +1,6 @@
 # LOOM_HOME 与文件资源
 
-**单机兼容。** 通过 `--home` 或 `LOOM_HOME` 指定本机的持久目录。服务在这里发现定义、应用修订并管理本地数据。**多 Pod 目标（待实现）。** 一套 RA 部署只有一份逻辑 HOME，资源和修订由 PostgreSQL 统一管理。下文的定义路径在单机可对应实际文件，在集群里用于寻址逻辑资源。Agent 可操作的项目工作区另由 OI 授权。
+**单机兼容。** 通过 `--home` 或 `LOOM_HOME` 指定本机的持久目录。服务在这里发现定义、应用修订并管理本地数据。**多 Pod 目标。** 一套 RA 部署只有一份逻辑 HOME，资源和修订由 PostgreSQL 统一管理。下文的定义路径在单机可对应实际文件，在集群里用于寻址逻辑资源。Agent 可操作的项目工作区另由 OI 授权。
 
 七个顶层目录及其资源归属是首版设计约定。下文的 YAML 展示完整的资源关系，具体键名、标识拼法、插件如何分包仍可在接口定版时调整。仓库当前提供设计规范。[实例目录示例](../../design-review.md#home)
 
@@ -24,21 +24,27 @@
 
 ### 多 Pod 如何维护同一份 RA HOME
 
-**目标契约，待实现。** 需要用文件工具维护 RA 定义时，RA 通过内嵌 OIC SDK 登记受限的 Filesystem 契约，OIS 按发布授权将它作为 Service 提供给获准的调用者。图中以修改一份 Agent 定义为例。发起调用和处理文件请求可以落在不同的 RA Pod。
+**维护入口。** [现有逻辑文件视图](../../../src/catalog/home.rs)支持在授权范围内列举、读取和按修订写入 `agents/<agent-id>/agent.yaml`。下图为统一校验的目标。项目 Workspace 下的同名文件只是项目内容。默认接入 Agent 时无需选择 `ra-home`，模型修改自身使用 [`loom.self`](agent-management.md#self)，管理 RA 使用 [`remote-agent` 成员](agent-management.md#actions)。
+
+需要用文件工具维护 RA 定义时，RA 通过内嵌 OIC SDK 登记受限的 Filesystem 契约，OIS 按发布授权将它作为 Service 提供给获准的调用者。图中以修改一份 Agent 定义为例。发起调用和处理文件请求可以落在不同的 RA Pod。
 
 ```mermaid
 flowchart LR
-    A["Agent · RA Pod A"] -->|获准的文件调用| O["OIS · 核验 Service 成员与调用权"]
+    A["维护脚本"] -->|获准的文件调用| O["OIS · 核验 Service 成员与调用权"]
+    G["管理调用方"] -->|Service 成员| O
+    O --> M["remote-agent · 管理操作"]
     O -->|固定来源| F["Filesystem · RA HOME<br/>RA 通过内嵌 OIC SDK 提供"]
     U["WebUI"] --> H["RA API · 任一就绪 Pod"]
     F -->|资源路径、内容、期望修订| V["RA 资源管理<br/>核验身份、范围、格式与修订"]
     H -->|资源 ID、定义、期望修订| V
+    M -->|目标、变更、期望修订| V
+    S["当前 Agent · loom.self"] -->|由 Run 绑定目标| V
     V -->|原子应用| P[("PostgreSQL<br/>定义、历史修订与生效版本")]
     P -->|按修订读取| W["其他 RA Pod"]
 ```
 
 - **文件范围。** RA 根据调用者身份和资源权限决定可列出、读取或修改的定义。文件入口将获准的相对路径解析成资源 ID，不能借绝对路径、父目录或链接访问 Pod 文件。禁止暴露 `state/`、密钥、其他租户资源或原始产物目录。Note 与附件沿用各自的授权读取接口。发布此入口不附带 Shell、工作区、安装插件或启用插件的权限。
-- **同一份修订。** 两个入口读回同一份定义及修订，写入走[同一应用流程](#apply)。例如 WebUI 已将 `agents/release/agent.yaml` 从修订 7 改到 8，Agent 再基于 7 写入会收到冲突，应重读后决定如何合并。校验失败时所有 Pod 继续使用 8。成功回执沿原请求返回已提交的修订，接手的 Pod 按相同引用读取。
+- **同一份修订。** 各入口按授权读取同一份定义及修订，RA 将文件解析为字段差异，省略、清空和替换受保护内容都要核验[实际发起者和权限](agent-management.md#revisions)。写入走[同一应用流程](#apply)。例如 WebUI 已将 `agents/release/agent.yaml` 从修订 7 改到 8，Agent 再基于 7 写入会收到冲突，应重读后决定如何合并。校验失败时所有 Pod 继续使用 8。成功回执沿原请求返回已提交的修订，接手的 Pod 按相同引用读取。
 - **启动与恢复。** 每套[逻辑部署](../architecture/oi-integration.md#deployment)只初始化一次。扩容、重启或某个 Pod 缓存为空时，从共享库加载当前修订。已应用资源和历史执行所需的旧版本不能依赖某个 Pod 的目录。文件入口未发布或 OIS 暂不可用时，获准用户仍可经 WebUI 管理 RA 自身资源。
 
 <a id="notes-storage"></a>
@@ -73,7 +79,9 @@ kind: Agent
 id: release
 name: 发布验收
 description: 核查发布标签与 CI 报告。
-system_prompt: 根据实际报告给出发布结论，写明缺失的证据。
+instructions:
+  owner: 根据实际报告给出发布结论，写明缺失的证据。
+  self: ""
 model: {default: chat-primary, fallbacks: [chat-backup]}
 tools:
   - tool: home.check_release_tag
@@ -113,51 +121,31 @@ rule:
 
 <a id="agent-templates"></a>
 
-## 从模板创建普通 Agent 或创造者
+## 从模板创建 Agent
 
-首版提供 `standard`（普通 Agent）和 `creator`（创造者）两份可读的 YAML 模板。第三方可以将自己的模板放在版本包的 `templates/agents/` 下，通过 `plugin.yaml` 声明。例如，提供方可在 manifest 中列出下列包内相对路径。包名、字段和工具集 ID 为示例。
+**目标格式。** 官方保留 `standard`。第三方同样可在版本包 `templates/agents/` 下提供模板，用 `plugin.yaml` 的 `agent_templates` 声明包内相对路径。调用方选择来源、模板 ID 和包版本，指定新 Agent ID。宿主以 `spec` 为初值，验证工具绑定、权限和插件配置后生成独立的 `agents/<agent-id>/agent.yaml` 与生效修订。源模板更新不会修改已有实例。
 
 ```yaml
-# 提供方 plugin.yaml 中的声明
+# plugin.yaml 中的声明
 agent_templates:
   - templates/agents/standard.yaml
-  - templates/agents/creator.yaml
-```
-
-上层列出当前已装配且可见的模板时，可取得模板 ID、简介、来源和包版本。创建者选定具体来源与版本，并提供新 Agent 的 ID。宿主把模板的 `spec` 作为初值，沿用普通 Agent 的资源校验与创建入口，生成独立的 `agents/<agent-id>/agent.yaml` 和生效修订。源模板的 ID 用于选模板，同一模板可创建多个不同 ID 的 Agent。模板更新仅影响之后选用新版创建的 Agent；现有 Agent 可继续独立编辑。
-
-```yaml
+---
 # templates/agents/standard.yaml
 apiVersion: loom/v1alpha1
 kind: AgentTemplate
 id: standard
 spec:
-  name: 普通 Agent
+  name: 助手
   description: 处理日常交办，回看当前会话、收件与笔记。
-  system_prompt: 回答涉及既有结论时，先核对相关原始记录。
+  instructions:
+    owner: 回答涉及既有结论时，先核对相关原始记录。
+    self: ""
   tools:
     - toolset: loom.daily
----
-# templates/agents/creator.yaml
-apiVersion: loom/v1alpha1
-kind: AgentTemplate
-id: creator
-spec:
-  name: 创造者
-  description: 编写并验证插件，维护自身定义和获准的配置。
-  system_prompt: 修改插件前查阅生效版本的契约，启用后用一次真实调用验证。
-  tools:
-    - toolset: loom.daily
-    - toolset: plugins.authoring
-    - toolset: loom.self_management
+    - toolset: loom.self
 ```
 
-模板还可预填普通 Agent 支持的模型及备选（如 `model: {default: chat-primary, fallbacks: [chat-backup]}`）、单个 Tool 绑定和各插件声明的 Agent 级字段。创建的 Agent 沿用已有的模型选择、目录装配和权限规则。
-
-| 模板 | 本期需要提供的能力 |
-| --- | --- |
-| 普通 Agent | 查看自己的 Agent 定义；用 `sessions.history()` 按序查看当前 Session 的消息和回执；用 `events.search(scope: current_agent_inbox)` 查看直接投递给当前 Agent 的 Event；在当前 Session 使用 `write_note`、`search_notes`、`read_note`。宿主从 `ctx` 绑定身份，按原材料权限返回结果。 |
-| 创造者 | 包含普通 Agent 全部能力。可在授权范围内查运行实例和版本指南，读插件源码，提交 manifest 与 Lua 形成新版本，启用、修订或停用插件，修改自己的指令和工具绑定，读写获准的插件设置，并预览上下文。确认新工具已进入相应 ModelCall 的目录后，创造者实际调用它，从 ToolCall 核实执行版本和结果。 |
+模板可预填模型及备选、单个工具绑定和插件声明的 Agent 级字段。`loom.self` 提供[当前 Agent 的操作](agent-management.md#self)，默认只读。模板不能赋予自改权、插件管理权或任何 Service 授权。旧版 `system_prompt` 和绑定的处理见[迁移规则](agent-management.md#migration)。
 
 **插件声明可读的配置。** 提供模板和消费配置可以由不同插件承担。消费方在自己的 manifest 声明 `agent_config_schema`。模板的 `spec.extensions` 按目标插件**实例 ID** 分组；创建时，宿主用对应包版本的 schema 校验，作为生成的 Agent 修订中的 `extensions` 保存。下面是历史查询插件及选用它的模板片段，`history-main` 是该部署启用的实例 ID。
 
@@ -176,7 +164,7 @@ spec:
       history_page_size: 20
 ```
 
-普通 Agent 可以取 20，创造者可以取 50。在有对应 Agent 上下文的调用中，宿主只将该 Agent 修订中属于本插件实例的已校验值传入 `ctx.agent_config`。两个 Agent 共用同一实例仍各读各的值；实例通用设置继续由 `plugins/<instance-id>/settings.yaml` 维护。工具绑定和分页设置均受实际调用身份的权限约束。选择创造者模板不会赋予管理其他 Agent、插件或部署范围的权限。[模板与创作流程验收](../goals/v1.md#agent-template-acceptance)
+例如 Agent A 取 20，Agent B 取 50。宿主仅将当前 Agent 修订中属于本插件实例的已校验值传入 `ctx.agent_config`。共享实例的设置由 `plugins/<instance-id>/settings.yaml` 维护，修改自己的插件字段不会改变其他 Agent 的配置。[模板与插件验收](../goals/v1.md#agent-template-acceptance)
 
 <a id="packages"></a>
 
@@ -253,7 +241,7 @@ credential_ref: ci-read
 | 发现与应用 | 单机启动扫描或显式应用时校验 schema、引用与操作权限。多 Pod 从共享库读取已应用修订。单个资源的 YAML 和引用的 Lua 作为同一修订应用。`apiVersion` 识别文件结构，`revision` 标识已经应用的内容。 |
 | REST 写入与并发更新 | 文件和已有资源的 REST 表达读写同一份定义，经过同一校验和持久化路径。写入按期望修订检测冲突。多 Pod 在同一事务内保存新修订并切换生效版本。插件实例设置走统一 Settings 服务，独立的连接等资源走所属服务。 |
 | 失败与读回 | 区分待应用内容、上次生效修订及本次错误。校验或装配失败时，已有可用版本继续服务。安装、针对目标启用和模型实际可见是三个分别可查的状态。 |
-| 执行与接续 | Run 保留受理时的 Agent 定义及绑定依据。ModelCall 保存实际输入和工具目录。ToolCall 固定执行者、工具版本与配置修订，同一次调用重试或换 worker 时仍可取回。资源保存本身不改写在途调用。目标架构允许通过 [`refresh_tools()`](oi-http-workspaces.md#refresh-tools) 更新原 Run 下一次 ModelCall 的获准目录，实际派发仍复核当前授权。 |
+| 执行与接续 | Run 保留受理时的 Agent 定义及绑定依据。ModelCall 保存实际输入和工具目录。ToolCall 固定执行者、工具版本与配置修订，同一次调用重试或换 worker 时仍可取回。资源保存本身不改写在途调用。目标架构允许通过 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) 更新原 Run 下一次 ModelCall 的获准目录，实际派发仍复核当前授权。 |
 
 <a id="persistence"></a>
 

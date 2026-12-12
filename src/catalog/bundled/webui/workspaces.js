@@ -195,7 +195,7 @@ window.LoomWorkspaces = (() => {
       row.append(copy, allow.wrap);
       if (mayDefault) row.append(preset.wrap);
       box.append(row);
-      return {allow:allow.input, preset:preset.input, sync};
+      return {allow:allow.input, preset:preset.input, sync, copy};
     }
     const projectRows = [...rows].map(([key, p]) => {
       const entry = permission(workspaceBox, projectLabel(p), projectNote(p), true, initial.has(key), current.has(key));
@@ -308,6 +308,15 @@ window.LoomWorkspaces = (() => {
         individual ? '另有单独绑定的工具，取消整组授权后可能仍可用' : '';
       const row = permission(manager ? managers : ordinary, serviceLabel(s), [serviceNote(s), note].filter(Boolean).join(' · '), wasAllowed,
         !manager && preferred.services.includes(s.id), s.ready !== false, !manager);
+      if (s.members?.length || s.hosts?.length) {
+        const details = node('details', 'ws-service-members');
+        const counts = [s.members?.length && (s.members.length + ' 个工具'), s.hosts?.length && (s.hosts.length + ' 台主机')];
+        details.append(node('summary', '', counts.filter(Boolean).join(' · ')));
+        if (s.hosts?.length) details.append(node('small', '', s.hosts.join('、')));
+        if (s.members?.length) details.append(node('small', '', s.members.map(key =>
+          key.startsWith(s.id + '.') ? key.slice(s.id.length + 1) : key).join('、')));
+        row.copy.append(details);
+      }
       // Whole-service access must not be inferred from a single-member grant.
       if (partial) row.allow.disabled = true;
       if (!manager) hostFilter(s, row);

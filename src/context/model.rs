@@ -163,7 +163,7 @@ pub async fn complete(
     tools: &[Value],
     response_format: Option<&Value>,
 ) -> Result<ModelReply, ModelError> {
-    complete_streaming(http, route, messages, tools, response_format, |_| {}).await
+    complete_streaming(http, route, messages, tools, response_format, None, |_| {}).await
 }
 
 pub async fn complete_streaming(
@@ -172,12 +172,18 @@ pub async fn complete_streaming(
     messages: &[Value],
     tools: &[Value],
     response_format: Option<&Value>,
+    inference: Option<&Value>,
     mut on_text: impl FnMut(&str),
 ) -> Result<ModelReply, ModelError> {
     let url = endpoint(route, route.api_key_env.is_some())?;
     let mut payload = json!({"model": route.model, "messages": request_messages(route, messages, tools), "stream": true, "stream_options":{"include_usage":true}});
     if !tools.is_empty() {
         payload["tools"] = json!(tools);
+    }
+    for name in ["temperature", "top_p", "max_tokens"] {
+        if let Some(value) = inference.and_then(|v| v.get(name)) {
+            payload[name] = value.clone();
+        }
     }
     if let Some(format) = response_format {
         payload["response_format"] = format.clone();

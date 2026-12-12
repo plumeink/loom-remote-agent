@@ -66,13 +66,7 @@
     listAgents: () => account?.agents || [],
     canChat: agentId => !!account?.chatAgents.some(agent => agent.id === agentId),
     currentSession: () => thread?.session.id,
-    hasCreator: () => !!creatorAgent(),
     draftWithAgent: draftWithAgent,
-    async draftWithCreator(text) {
-      const creator = creatorAgent();
-      if (!creator) throw new Error('当前账户没有可用的创造者 Agent');
-      return draftWithAgent(creator.id,text);
-    },
     async reloadAgents(saved) {
       const who=account;
       const agents=saved ? who.agents.map(a => a.id === saved.id ? saved : a) : await request(who,'agents');
@@ -138,12 +132,6 @@
 
   function currentAgent() {
     return workspace?.agent.id || account?.chatAgents?.[0]?.id;
-  }
-
-  function creatorAgent() {
-    const matches = agent => agent?.template?.id === 'creator' && agent.template.source === 'loom'
-      && agent.owner === account?.identity.owner;
-    return matches(workspace?.agent) ? workspace.agent : account?.agents.find(matches);
   }
 
   async function draftWithAgent(id,text) {
@@ -374,7 +362,11 @@
     const who = account, version = navigationVersion;
     const current = () => account === who && navigationVersion === version && !document.querySelector('dialog[open]');
     try {
-      await desk.configureAgent(agentId, {initial, canOpen:current});
+      await desk.configureAgent(agentId, {initial, canOpen:current, onSaved:confirmation => {
+        if (!confirmation || account !== who || navigationVersion !== version || workspace?.agent.id !== agentId) return;
+        const status = el('status');
+        if (!status.textContent || status.dataset.kind === 'saved') setStatus(confirmation, 'saved');
+      }});
     } catch (e) {
       if (current()) setStatus('无法读取 Agent 设置。' + e.message, 'error');
     }
@@ -483,7 +475,7 @@
       let text = typeof content === 'string' ? content : '';
       if (Array.isArray(content)) {
         text = content.find(part => part.type === 'text')?.text ||
-          (content.some(part => part.type === 'attachment') ? '图片' : '');
+          (content.some(isChatImage) ? '图片' : '');
       }
       const preview = previewLine(text);
       if (!preview) continue;
@@ -659,7 +651,7 @@
         ['sessions.history', '回顾会话', '请回顾这段会话，总结我们已做的决定和待办事项。'],
         ['search_notes', '查找笔记', '请查找这段会话中已有的笔记，列出它们记录了什么。'],
         ['harness.inspect', '查看宿主配置', '请查看当前宿主的版本，以及我可以使用哪些 Agent 模板。'],
-        ['agents.update', '调整 Agent 配置', '我想调整你的配置。请先说明你现在能修改哪些设置，并问我想改什么。'],
+        ['self.update', '调整 Agent 配置', '我想调整你的配置。请先说明你现在能修改哪些设置，并问我想改什么。'],
       ];
       const plugin = w.agent.grants?.plugins?.[0];
       if (plugin) choices.push(['plugins.get', '查看授权插件', '请查看授权插件 ' + plugin + ' 的配置和启用状态。']);
@@ -1317,6 +1309,48 @@
     ], {duration:240, easing:'cubic-bezier(.16,1,.3,1)'});
   }
 
+  function isChatImage(part) {
+    return part?.type === 'attachment' || part?.type === 'image_url';
+  }
+
+  // History can contain both stored attachments and legacy inline image parts.
+  // Keep fetching owner-scoped bytes on demand. Never load arbitrary external URLs.
+  function imagePreview(t, part) {
+    const load = element('button', 'desk-button', '查看图片');
+    load.type = 'button';
+    load.addEventListener('click', async () => {
+      load.disabled = true;
+      load.textContent = '正在加载图片…';
+      try {
+        const image = part.type === 'attachment'
+          ? await request(account, 'attachments/' + pathId(part.attachment_id) + '/content', {signal:t.controller.signal})
+          : part;
+        if (thread !== t) return;
+        const url = image?.image_url?.url;
+        if (typeof url !== 'string' || !/^data:image\/(png|jpeg|webp|gif);base64,/i.test(url)) {
+          load.textContent = '不支持预览此图片';
+          return;
+        }
+        const img = element('img', 'desk-inline-image');
+        img.alt = '会话附件';
+        img.src = url;
+        await img.decode();
+        if (thread !== t || !load.isConnected) return;
+        load.replaceWith(img);
+        settleViewport(t);
+      } catch (e) {
+        if (thread !== t) return;
+        if (e.status === 404) {
+          load.textContent = '图片不存在或已失效';
+        } else {
+          load.textContent = '图片加载失败，点击重试';
+          load.disabled = false;
+        }
+      }
+    });
+    return load;
+  }
+
   function showHistory(t, items) {
     const fragment = document.createDocumentFragment();
     for (let index=t.historyLength; index<items.length; index++) {
@@ -1334,44 +1368,28 @@
         continue;
       }
       const binary=item.role==='tool' && Array.isArray(item.content?.content) && item.content.content.some(p=>p.type==='image');
-      const text = typeof item.content === 'string' ? item.content : binary?'含图像结果':JSON.stringify(item.content ?? '');
+      const withImages = Array.isArray(item.content) && item.content.some(isChatImage);
+      const text = withImages ? item.content.filter(p=>p?.type==='text').map(p=>p.text).join('\n') :
+        typeof item.content === 'string' ? item.content : binary?'含图像结果':JSON.stringify(item.content ?? '');
       if (item.role === 'tool') {
         recordWork(t,fragment,item,text);
       } else {
         t.work = null;
         const role = item.role === 'user' ? 'user' : item.role === 'assistant' ? 'assistant' : 'system';
         const names = {user: '你', assistant: workspace.agent.name || workspace.agent.id, system: '系统'};
-        if(Array.isArray(item.content) && item.content.some(p=>p.type==='attachment')){
-          const row=message(role,names[role],item.content.filter(p=>p.type==='text').map(p=>p.text).join('\n'));
-          if (role === 'user') revealMessage(t, row, role, item.run_id);
-          if (role==='user' && item.run_id) t.runAnchors.set(item.run_id,row);
-          for(const part of item.content.filter(p=>p.type==='attachment')){
-            const load=element('button','desk-button','查看图片'); load.type='button';
-            load.addEventListener('click',async()=>{
-              load.disabled=true;
-              try{
-                const image=await request(account,'attachments/'+pathId(part.attachment_id)+'/content',{signal:t.controller.signal});
-                if(thread!==t)return;
-                if(!/^data:image\/(png|jpeg|webp|gif);base64,/.test(image.image_url?.url||''))throw Error('附件格式不支持');
-                const img=element('img','desk-inline-image');img.alt='会话附件';img.src=image.image_url.url;
-                load.replaceWith(img);
-              }catch(e){if(thread===t){setStatus(e.message,'error');load.disabled=false;}}
-            });
-            row.append(load);
-          }
-          fragment.append(row);
-        }else {
-          const row=message(role,names[role],text);
-          if (role === 'user' || (role === 'assistant' && item.status !== 'progress')) {
-            revealMessage(t, row, role, item.run_id);
-          }
-          if (role === 'assistant' && item.status === 'progress') row.classList.add('message-progress');
-          if (item.run_id && (role==='user' || (role==='assistant' && item.status!=='progress'))) t.runAnchors.set(item.run_id,row);
-          if (role==='assistant' && (!item.status || item.status==='completed')) {
-            row.append(replyActions(t,item,text,index+1));
-          }
-          fragment.append(row);
+        const row=message(role,names[role],text);
+        if (withImages) {
+          for (const part of item.content.filter(isChatImage)) row.append(imagePreview(t, part));
         }
+        if (role === 'user' || (role === 'assistant' && item.status !== 'progress')) {
+          revealMessage(t, row, role, item.run_id);
+        }
+        if (role === 'assistant' && item.status === 'progress') row.classList.add('message-progress');
+        if (item.run_id && (role==='user' || (role==='assistant' && item.status!=='progress'))) t.runAnchors.set(item.run_id,row);
+        if (role==='assistant' && (!item.status || item.status==='completed')) {
+          row.append(replyActions(t,item,text,index+1));
+        }
+        fragment.append(row);
       }
     }
     if (fragment.childNodes.length) messages.insertBefore(fragment, t.activity || t.preview || null);

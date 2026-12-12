@@ -28,11 +28,19 @@ pub(super) async fn complete(
         // Opening each attempt checks the Run lease again after any backoff.
         let mut stream = app.db.start_text_stream(work, call_id)?;
         let mut stream_error = None;
-        let response = complete_streaming(&app.http, route, messages, tools, None, |text| {
-            if stream_error.is_none() {
-                stream_error = stream.push(text).err();
-            }
-        })
+        let response = complete_streaming(
+            &app.http,
+            route,
+            messages,
+            tools,
+            None,
+            call.get("inference"),
+            |text| {
+                if stream_error.is_none() {
+                    stream_error = stream.push(text).err();
+                }
+            },
+        )
         .await;
         let accepted = stream_error.is_none()
             && response

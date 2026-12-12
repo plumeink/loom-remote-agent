@@ -25,6 +25,9 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
   const live = new Map(effective.map(tool => [tool.id, tool]));
   const catalog = new Map([...effective, ...tools].map(tool => [tool.id, tool]));
   const groups = new Map(sets.map(set => [set.id, set]));
+  // The host injects these tools from the Agent's self-management policy.
+  // They remain visible in the effective list, with no second grant switch.
+  const automatic = new Set(groups.get('loom.self')?.members || []);
   // Only individual ordinary OI members can be bound here. Service-level
   // bindings and managed workspace tools have their own access editor.
   const oiSets = new Set(services.map(s => s.id));
@@ -58,6 +61,7 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
     for (const id of entries.keys()) ids.add(id);
     for (const id of ids) {
       if (kind === 'toolset' ? oiSets.has(id) : managed.has(id)) continue;
+      if (kind === 'toolset' && id === 'loom.self') continue;
       const item = entries.get(id);
       const source = item ? sources[item.source] || item.source : '目录未列出';
       const description = [source, item?.description !== id && item?.description].filter(Boolean).join(' · ');
@@ -102,12 +106,13 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
     for (const b of filters.children) b.setAttribute('aria-pressed', String(b.dataset.filter === filter));
     explanation.textContent = checking ?
       '这里显示已保存配置下实际可用的工具。具体会话还会受工作区和服务选择影响。' :
-      '按工具集或单个工具绑定，实际可用范围由授权决定。';
+      '按授权绑定工具集或单个工具。工具和 Skill 变更从下次运行生效，Agent 可调用 refresh_context 刷新当前运行。';
     extra.hidden = checking;
     const sections = new Map();
     for (const row of rows) {
       const {kind, id, key, item} = row;
       const bound = selected.has(key);
+      if (!checking && kind === 'tool' && (automatic.has(id) || id.startsWith('self.') || id === 'context.preview')) continue;
       if (!row.terms.includes(query) || (filter === 'bound' && !bound)) continue;
       if (checking && (kind !== 'tool' || !live.has(id))) continue;
       if (!sections.has(kind)) {
@@ -174,6 +179,7 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
   function apply(patch) {
     const wanted = new Set(selected);
     for (const id of ids.value.split(/[,，]/).map(v => v.trim()).filter(Boolean)) {
+      if (id === 'loom.self') throw Error('内置自我管理工具由宿主提供，请在「自我管理」中调整。');
       if (oiSets.has(id)) throw Error('请在「工作区与服务」中设置 OI 服务 ' + id);
       wanted.add('toolset:' + id);
     }
