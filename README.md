@@ -57,7 +57,7 @@ cargo run --locked
 
 页面由默认启用的官方 `webui` 插件提供。管理员可以通过 `PATCH /api/plugins/webui` 设置 `{"enabled":false}` 关闭页面入口，已有会话仍保存在服务端。
 
-左下角的齿轮打开管理页。总览展示当前账号的运行状态和最近会话，管理导航按身份提供 Agent、插件、工具和调度入口。打开管理页后，可随时回到原会话继续编辑草稿或查看回复。「搜索」（Ctrl K，macOS 上为 ⌘ K）可跳到资源、会话或 OI 接入。官方 WebUI 1.0.0 至 1.10.0 实例会升级到 1.11.0，并沿用原有启停和访问范围。
+左下角的齿轮打开管理页。总览展示当前账号的运行状态和最近会话，管理导航按身份提供 Agent、插件、工具和调度入口。打开管理页后，可随时回到原会话继续编辑草稿或查看回复。「搜索」（Ctrl K，macOS 上为 ⌘ K）可跳到资源、会话或 OI 接入。官方 WebUI 的插件版本对应入口与资源清单。仅修改已有前端资源内容时随镜像发布，不变更插件版本。变更插件契约时按[发布规则](docs/spec/goals/webui.md#webui-release)显式切换。
 
 [Agent 管理](docs/spec/goals/agent-management.md)默认允许新建的 Agent 查看自身配置，所有者可按字段允许它修改。在资源详情点「与 Agent 讨论」，从有相应权限的 Agent 中选择，确认草稿后再发送。管理其他 Agent 需要单独获授 OI Service 的相应操作。[自我管理与 OI 管理契约](docs/spec/reference/agent-management.md)
 

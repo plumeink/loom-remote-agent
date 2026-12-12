@@ -115,6 +115,12 @@ async fn handle(
 ) -> Result<Response, ApiError> {
     let path = uri.path();
     if path == "/health" && method == Method::GET {
+        if !app.catalog.webui_ready() {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "WebUI package unavailable on this replica".into(),
+            ));
+        }
         return Ok(
             Json(json!({"status":"ok","event_bus":app.cfg.event_bus.name()})).into_response(),
         );

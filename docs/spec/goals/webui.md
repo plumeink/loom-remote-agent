@@ -1,8 +1,16 @@
 # Loom Remote Agent 管控台与对话
 
-官方 `webui@1.6.1` 在 `/webui/` 默认打开云端 Agent 对话，左下角齿轮打开管理页。管理员可以通过页面发现 OI Service 并绑定给 Agent，普通用户可以选择会话工作区，从对话展开一次工具执行，核对回执、目标 Host 与 OI 调用号。[复现方法](../../../README.md#验证) · [当前目标](../../goal-shaping/current/webui/design.md) · [封板记录](../../goal-shaping/archive/webui/2026-11-24-product-scope/notes.md)
+官方 `webui` 插件在 `/webui/` 默认打开云端 Agent 对话，左下角齿轮打开管理页。管理员可以通过页面发现 OI Service 并绑定给 Agent，普通用户可以选择会话工作区，从对话展开一次工具执行，核对回执、目标 Host 与 OI 调用号。[复现方法](../../../README.md#验证) · [当前目标](../../goal-shaping/current/webui/design.md) · [封板记录](../../goal-shaping/archive/webui/2026-11-24-product-scope/notes.md)
 
-[Agent 管理](agent-management.md)包括新建、设置、资源讨论和权限核验。工作区范围另见[工作区管理与多选](oi-http-workspaces.md)和[旧版单选流程](../reference/oi-http-workspaces.md#legacy-selection)。
+[Agent 管理](agent-management.md)包括新建、设置、资源讨论和权限核验。工作区范围见[工作区管理与多选](oi-http-workspaces.md)。
+
+<a id="webui-release"></a>
+## WebUI 发布与就绪检查
+
+- WebUI 插件版本标识入口代码和资源清单。只改清单内文件的内容时，随 RA 镜像发布，保持插件版本不变。每个副本只提供自己编译的静态资源。
+- PostgreSQL 部署由共享目录决定启用状态与版本。首次部署初始化目录，重启或扩容不导入副本本地的旧文件，也不按历史版本猜测升级方式。
+- 若入口或清单必须改变，发布前先通过 `POST /api/plugins/webui/versions` 安装与新镜像一致的包，保留原包和实例修订。不同契约不能共用一个启用中的版本。安排切换窗口，停用 WebUI，替换副本后用 `PATCH /api/plugins/webui` 选择新版本、恢复原启用状态，保持原访问范围。回滚时按相反顺序恢复镜像与包。只改前端内容不需要此步骤。
+- 已启用的 WebUI 如与副本不匹配，`GET /health` 返回 503，发布器停止推进。显式停用时，`/webui/` 返回 404，API 仍可就绪。启用后逐副本和经网关核验 `/webui/`、脚本和 `/health`。
 
 ## 目标
 

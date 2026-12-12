@@ -229,6 +229,8 @@ class WebUi(unittest.TestCase):
 
             agent = loom.api("POST", "agents", {"id": "web-reader"})
             loom.api("PATCH", "plugins/webui", {"enabled": False}, token="admin-token")
+            with urlopen(loom.base + "/health") as health:
+                self.assertEqual(health.status, 200)
             for path in assets:
                 with self.assertRaises(HTTPError) as disabled:
                     urlopen(loom.base + path)
@@ -239,6 +241,20 @@ class WebUi(unittest.TestCase):
             loom.api("PATCH", "plugins/webui", {"enabled": True}, token="admin-token")
             with urlopen(loom.base + "/webui") as reopened:
                 self.assertEqual(reopened.headers.get_content_type(), "text/html")
+
+            # A rolling release must reject an enabled UI this binary cannot serve.
+            selected = loom.api("GET", "plugins/webui", token="admin-token")
+            loom.api("POST", "plugins/webui/versions", {
+                "version": "2.0.0", "code": "return function(loom) end",
+            }, token="admin-token")
+            loom.api("PATCH", "plugins/webui", {"version": "2.0.0"}, token="admin-token")
+            with self.assertRaises(HTTPError) as mismatch:
+                urlopen(loom.base + "/health")
+            self.assertEqual(mismatch.exception.code, 503)
+            mismatch.exception.close()
+            loom.api("PATCH", "plugins/webui", {"version": selected["version"]}, token="admin-token")
+            with urlopen(loom.base + "/health") as health:
+                self.assertEqual(health.status, 200)
 
     def test_tool_options_allow_rebinding_without_exposing_the_admin_catalog(self):
         with Instance({"LOOM_ROLE": "api"}) as loom:
