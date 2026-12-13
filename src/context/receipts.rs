@@ -42,6 +42,23 @@ fn prefix(text: &str, mut bytes: usize) -> &str {
     text
 }
 
+fn suffix(text: &str, mut bytes: usize) -> &str {
+    for (at, ch) in text.char_indices().rev() {
+        if cost(ch) > bytes {
+            return &text[at + ch.len_utf8()..];
+        }
+        bytes -= cost(ch);
+    }
+    text
+}
+
+fn batch_key(message: &Value, decision: usize) -> Value {
+    message
+        .get("source_batch")
+        .cloned()
+        .unwrap_or_else(|| Value::from(decision))
+}
+
 /// Apply one allowance to a parallel tool batch, including stored and
 /// asynchronous projections. Small receipts release unused space to larger
 /// ones. Never mutate the ToolCall, transcript, image or provider call ID.
@@ -61,10 +78,7 @@ pub(crate) fn bound_tool_results(
             decision += 1;
         }
         if is_receipt(message) {
-            let key = message
-                .get("source_batch")
-                .cloned()
-                .unwrap_or_else(|| Value::from(decision));
+            let key = batch_key(message, decision);
             add_texts(message, batches.entry(key).or_default());
         }
     }
@@ -106,6 +120,116 @@ pub(crate) fn bound_tool_results(
     Ok(())
 }
 
+/// Try a temporary projection of *old* tool evidence before paying for a
+/// summary. The caller has already checked read_note access and selected a
+/// balanced range. Leave the original messages and all checkpoints intact.
+pub(crate) fn fit_receipts(
+    messages: &[Value],
+    (start, end): (usize, usize),
+    limit: usize,
+    notes: &NoteStore,
+    session: &str,
+) -> io::Result<Option<Vec<Value>>> {
+    let mut remaining = super::input_bytes(messages).saturating_sub(limit);
+    if remaining == 0 || start >= end || end > messages.len() {
+        return Ok(None);
+    }
+    let mut decision = 0;
+    let mut calls: &[Value] = &[];
+    let mut latest = Value::Null;
+    let mut candidates = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if m["role"] == "assistant" {
+            decision += 1;
+            calls = m["tool_calls"].as_array().map_or(&[], Vec::as_slice);
+        }
+        if !is_receipt(m) {
+            continue;
+        }
+        latest = batch_key(m, decision);
+        if !(start..end).contains(&i)
+            || m["context_protected"] == true
+            || m["tool_id"] == "read_note"
+            || calls.iter().any(|c| {
+                c["id"] == m["tool_call_id"]
+                    && matches!(
+                        c["function"]["name"].as_str(),
+                        Some("read_note" | "read_unote")
+                    )
+            })
+        {
+            continue;
+        }
+        // Keep image captions, control pairs and structured parts together.
+        if let Some(text) = m["content"].as_str() {
+            candidates.push((i, latest.clone(), text));
+        }
+    }
+
+    // Plan edits first. A failed fit must not publish a pile of useless Notes.
+    // receipt_note returns a SHA-256 content address, independent of the body size.
+    let reference_size = "note::receipt-".len() + session.len() + 64;
+    let size = |s: &str| s.chars().map(cost).sum::<usize>();
+    let gap = "\n[…]\n";
+    let mut edits = Vec::new();
+    for (i, batch, text) in candidates {
+        if batch == latest {
+            continue;
+        }
+        let body = if messages[i]["source"] == "tool_evidence" {
+            text.strip_prefix("Stored tool result: ").unwrap_or(text)
+        } else {
+            text
+        };
+        let (reference, preview) = match body
+            .strip_prefix("[truncated; read_note ")
+            .and_then(|s| s.split_once("]\n"))
+        {
+            Some((reference, preview)) if reference.starts_with(&format!("note:{session}:")) => {
+                (Some(reference), preview)
+            }
+            _ if body.contains("note_ref") || body.contains("[truncated; read_note ") => continue,
+            _ => (None, body),
+        };
+        if preview.contains("note_ref") && preview.contains("next_cursor") {
+            continue;
+        }
+        let before = size(text);
+        let label = &text[..text.len() - body.len()];
+        let overhead = size("[truncated; read_note ]\n")
+            + reference.map_or(reference_size, size)
+            + size(label)
+            + size(gap);
+        // Leave at least 256 encoded bytes on either side. If only a few
+        // bytes are missing, retain more of this receipt and stop there.
+        let keep = before.saturating_sub(remaining + overhead).max(512);
+        if before <= overhead + keep {
+            continue;
+        }
+        let head = prefix(preview, keep / 2);
+        let tail = suffix(preview, keep - keep / 2);
+        remaining = remaining.saturating_sub(before - overhead - size(head) - size(tail));
+        edits.push((i, reference, body, label, head, tail));
+        if remaining == 0 {
+            break;
+        }
+    }
+    if remaining != 0 {
+        return Ok(None);
+    }
+    let mut result = messages.to_vec();
+    for (i, reference, body, label, head, tail) in edits {
+        let reference = match reference {
+            Some(existing) => existing.to_owned(),
+            None => notes.receipt_note(session, body)?,
+        };
+        result[i]["content"] = Value::String(format!(
+            "[truncated; read_note {reference}]\n{label}{head}{gap}{tail}"
+        ));
+    }
+    Ok((super::input_bytes(&result) <= limit).then_some(result))
+}
+
 /// A summary needs the outcome and Note reference, not a second copy of
 /// every large preview. Include a digest so replay still checks the tail.
 pub(super) fn shorten_summary_receipts(messages: &mut [Value]) {
@@ -130,7 +254,94 @@ pub(super) fn shorten_summary_receipts(messages: &mut [Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::input_bytes;
     use serde_json::json;
+
+    #[test]
+    fn temporary_fit_saves_exact_old_evidence_and_keeps_the_last_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = NoteStore::new(temp.path());
+        let body = format!("START{}FINAL_ERROR", "\n蓝🍎\\\"\0".repeat(500));
+        let messages = vec![
+            json!({"role":"user","content":body}),
+            json!({"role":"user","source":"tool_evidence","source_batch":["r",9],"content":body}),
+            json!({"role":"user","source":"tool_evidence","source_batch":["r",7],
+                   "content":format!("Stored tool result: {body}")}),
+            json!({"role":"user","source":"tool_evidence","source_batch":["r",8],"content":body}),
+            json!({"role":"user","source":"tool_evidence","source_batch":["r",9],"content":body}),
+            json!({"role":"user","content":"latest input"}),
+        ];
+        let before = messages.clone();
+        let limit = input_bytes(&messages) - 1700;
+        assert!(
+            fit_receipts(&messages, (0, 4), 1, &notes, "s")
+                .unwrap()
+                .is_none()
+        );
+        assert!(notes.search("s", None, None, 10).unwrap().items.is_empty());
+        let fitted = fit_receipts(&messages, (0, 4), limit, &notes, "s")
+            .unwrap()
+            .unwrap();
+        assert_eq!(messages, before);
+        assert!(input_bytes(&fitted) <= limit);
+        assert_eq!(messages[..2], fitted[..2]);
+        assert_eq!(messages[3..], fitted[3..]);
+        let preview = fitted[2]["content"].as_str().unwrap();
+        assert!(preview.contains("Stored tool result: START"));
+        assert!(preview.ends_with("FINAL_ERROR"));
+        let items = notes.search("s", None, None, 10).unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert!(preview.contains(&items[0].note_ref));
+        let saved = notes
+            .read("s", &items[0].note_ref, None, None, body.len())
+            .unwrap();
+        assert_eq!(saved.body.unwrap(), body);
+    }
+
+    #[test]
+    fn temporary_fit_reuses_note_and_skips_pages_and_protected_items() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = NoteStore::new(temp.path());
+        let body = "abc".repeat(1000);
+        let reference = notes.write("s", "existing", &body).unwrap().note_ref;
+        let messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read_note"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":body}),
+            json!({"role":"tool","tool_call_id":"b","context_protected":true,"content":body}),
+            json!({"role":"user","source":"tool_evidence","content":format!("Stored tool result: {}",
+                json!({"note_ref":reference,"next_cursor":"resume","body":body}))}),
+            json!({"role":"tool","source_event_id":"control","content":body}),
+            json!({"role":"user","source":"tool_evidence","content":[{"type":"image_url","image_url":{"url":body}}]}),
+            json!({"role":"tool","tool_call_id":"c","content":format!("[truncated; read_note {reference}]\n{body}")}),
+            json!({"role":"assistant","tool_calls":[{"id":"d"},{"id":"e"}]}),
+            json!({"role":"tool","tool_call_id":"d","content":body}),
+            json!({"role":"tool","tool_call_id":"e","content":body}),
+        ];
+        let limit = input_bytes(&messages) - 1000;
+        let fitted = fit_receipts(&messages, (0, 9), limit, &notes, "s")
+            .unwrap()
+            .unwrap();
+        assert_eq!(messages[..6], fitted[..6]);
+        assert_eq!(messages[7..], fitted[7..]);
+        assert!(
+            fitted[6]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("[truncated; read_note {reference}]\n"))
+        );
+        assert!(input_bytes(&fitted) <= limit);
+        assert!(
+            fit_receipts(&messages, (0, 6), limit, &notes, "s")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fit_receipts(&messages, (0, 10), 10, &notes, "s")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(notes.search("s", None, None, 10).unwrap().items.len(), 1);
+    }
 
     #[test]
     fn clip_escaped_text_only_within_the_originating_batch() {

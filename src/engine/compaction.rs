@@ -1,6 +1,17 @@
 use super::*;
 use crate::config::Provider;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+
+// Do not queue optional model requests behind active work. There is also a
+// cross-process single-flight check at the Session boundary.
+static BACKGROUND_SLOTS: Semaphore = Semaphore::const_new(2);
+
+pub(super) struct Background {
+    request: Value,
+    input: [Value; 2],
+    replaced_bytes: usize,
+}
 
 /// Each visible message retains its half-open range in the original request.
 /// This lets a later checkpoint cover an earlier summary without losing provenance.
@@ -8,6 +19,8 @@ pub(super) struct Projection {
     pub messages: Vec<Value>,
     origins: Vec<(usize, usize, Option<String>)>,
     pub revision: Value,
+    pub background: Option<Background>,
+    pub shortened_receipts: bool,
 }
 
 impl Projection {
@@ -61,9 +74,16 @@ pub(super) async fn prepare(
     provider: &Provider,
     mut request: Value,
     messages: &[Value],
-    before_bytes: usize,
-    limit: usize,
+    offered: Option<&[Value]>,
 ) -> Result<Option<Projection>> {
+    let snapshot = &request["ctx_snapshot"];
+    let before_bytes = snapshot["before_bytes"]
+        .as_u64()
+        .context("missing input size")? as usize;
+    let limit = snapshot["limit_bytes"]
+        .as_u64()
+        .context("missing context limit")? as usize;
+    let soft_limit = limit.saturating_mul(7).div_ceil(10);
     let history = app.db.session_compactions(
         s(&w.run, "owner")?,
         s(&w.run, "session_id")?,
@@ -72,7 +92,7 @@ pub(super) async fn prepare(
         s(&w.run, "id")?,
         s(&request, "call_key")?,
     )?;
-    if history.is_empty() && before_bytes <= limit {
+    if history.is_empty() && before_bytes < soft_limit {
         return Ok(None);
     }
     let current = history
@@ -81,10 +101,11 @@ pub(super) async fn prepare(
     if let Some(call) = current.filter(|call| call["status"] == "failed") {
         bail!("{}", call["error"].as_str().unwrap_or("compaction failed"));
     }
-    let strategy = app
-        .catalog
-        .compaction_prompt()
-        .map_err(anyhow::Error::msg)?;
+    let strategy = match app.catalog.compaction_prompt() {
+        Ok(v) => v,
+        Err(_) if before_bytes <= limit && current.is_none() => return Ok(None),
+        Err(e) => bail!("{e}"),
+    };
     if strategy.is_none() && before_bytes <= limit {
         return Ok(None);
     }
@@ -106,6 +127,8 @@ pub(super) async fn prepare(
         messages: messages.to_vec(),
         origins: (0..messages.len()).map(|i| (i, i + 1, None)).collect(),
         revision: strategy["revision"].clone(),
+        background: None,
+        shortened_receipts: false,
     };
     // A reclaimed step must rebuild the input it registered, even if a sibling
     // Run committed another checkpoint while the worker was away. Legacy calls
@@ -128,9 +151,18 @@ pub(super) async fn prepare(
     } else {
         context::input_bytes(&view.messages)
     };
-    if current.is_some() || effective_bytes > limit {
-        let plan = context::plan_compaction(&view.messages, prompt, limit)
-            .map_err(|e| preflight(e.into()))?;
+    let mandatory = current.is_some() || effective_bytes > limit;
+    let plan = if mandatory {
+        Some(
+            context::plan_compaction(&view.messages, prompt, limit)
+                .map_err(|e| preflight(e.into()))?,
+        )
+    } else if effective_bytes >= soft_limit && offered.is_some() {
+        context::plan_background(&view.messages, prompt, limit)
+    } else {
+        None
+    };
+    if let Some(plan) = plan {
         request["ctx_snapshot"]["effective_bytes"] = json!(effective_bytes);
         request["ctx_snapshot"]["summary_input_bytes"] = json!(context::input_bytes(&plan.input));
         request["compaction_revision"] = view.revision.clone();
@@ -138,11 +170,61 @@ pub(super) async fn prepare(
         if !replayed.is_empty() {
             request["base_checkpoint_ids"] = json!(replayed);
         }
-        let call = run(app, w, provider, request, &plan, &view.messages, limit).await?;
-        view.replace(plan.range, s(&call, "summary")?, s(&call, "id")?);
+        // If the window filled while a summary was in flight, a shorter
+        // preview with a readable original can bridge the gap. Never change
+        // the material of an already registered mandatory call.
+        let (start, end) = plan.range;
+        let replaced_bytes = context::input_bytes(&view.messages[start..end]);
+        request["input_hash"] = json!(input_hash(&plan.input)?);
+        if mandatory
+            && current.is_none()
+            && let Some(note) = offered
+                .unwrap_or_default()
+                .iter()
+                .find(|t| t["id"] == "read_note" && t["source"] == "builtin")
+            && app
+                .catalog
+                .authorize(
+                    s(&w.run, "owner")?,
+                    false,
+                    s(&w.run, "agent_id")?,
+                    "read_note",
+                    note,
+                )
+                .is_ok()
+            && let Ok(Some(fitted)) = context::fit_receipts(
+                &view.messages,
+                plan.range,
+                limit,
+                &app.notes,
+                s(&w.run, "session_id")?,
+            )
+        {
+            view.messages = fitted;
+            view.shortened_receipts = true;
+        }
+        if mandatory && !view.shortened_receipts {
+            let call = run(
+                app,
+                w,
+                provider,
+                request,
+                &plan.input,
+                replaced_bytes,
+                limit,
+            )
+            .await?;
+            view.replace(plan.range, s(&call, "summary")?, s(&call, "id")?);
+        } else {
+            view.background = Some(Background {
+                request,
+                input: plan.input,
+                replaced_bytes,
+            });
+        }
     }
     let has_checkpoint = view.checkpoints().next().is_some();
-    Ok(has_checkpoint.then_some(view))
+    Ok((has_checkpoint || view.background.is_some()).then_some(view))
 }
 
 /// Checkpoint the auxiliary provider request separately from the Run's business model calls.
@@ -151,14 +233,13 @@ async fn run(
     app: &App,
     w: &Work,
     provider: &Provider,
-    mut request: Value,
-    plan: &context::CompactionPlan,
-    messages: &[Value],
+    request: Value,
+    input: &[Value; 2],
+    replaced: usize,
     limit: usize,
 ) -> Result<Value> {
     // Keep the short receipt and an identity of the exact source material. The duplicated
     // original history (which may include attachments) need not be copied into telemetry.
-    request["input_hash"] = json!(input_hash(&plan.input)?);
     let call = app.db.record_call(w, "compaction_call", request)?;
     let cid = s(&call, "id")?;
     if call["status"] == "completed" {
@@ -179,47 +260,95 @@ async fn run(
         cid,
         json!({"provider_attempts":attempts}),
     )?;
-    let reply = match context::complete(&app.http, &provider.route(), &plan.input, &[], None).await
-    {
-        Ok(reply) => reply,
-        Err(error) => {
-            app.db.update_call(
-                w,
-                "compaction_call",
-                cid,
-                json!({"status":"failed","error":error.to_string()}),
-            )?;
-            return Err(error.into());
-        }
-    };
-    let mut patch =
-        json!({"usage":reply.usage,"timing":reply.timing,"finish_reason":reply.finish_reason});
-    let shortened = if reply.finish_reason == "stop" && reply.tool_calls.is_empty() {
-        context::apply_compaction(
-            messages,
-            plan.range,
-            reply.content.as_deref().unwrap_or(""),
-            limit,
-        )
-        .map_err(anyhow::Error::from)
-    } else {
-        Err(anyhow!("compaction did not produce a complete summary"))
-    };
-    match &shortened {
-        Ok(output) => {
-            patch["status"] = json!("completed");
-            patch["summary"] = json!(reply.content.unwrap_or_default());
-            patch["ctx_snapshot"] = call["ctx_snapshot"].clone();
-            patch["ctx_snapshot"]["used_bytes"] = json!(context::input_bytes(output));
-        }
-        Err(e) => {
-            patch["status"] = json!("failed");
-            patch["error"] = json!(e.to_string());
-        }
-    }
+    let patch = summarize(app, &provider.route(), &call, input, replaced, limit).await;
     let saved = app.db.update_call(w, "compaction_call", cid, patch)?;
-    shortened?;
+    if saved["status"] != "completed" {
+        bail!("{}", saved["error"].as_str().unwrap_or("compaction failed"));
+    }
     Ok(saved)
+}
+
+async fn summarize(
+    app: &App,
+    route: &context::ModelRoute,
+    call: &Value,
+    input: &[Value; 2],
+    replaced: usize,
+    limit: usize,
+) -> Value {
+    let reply = match context::complete(&app.http, route, input, &[], None).await {
+        Ok(reply) => reply,
+        Err(error) => return json!({"status":"failed","error":error.to_string()}),
+    };
+    let mut patch = json!({"usage":reply.usage,"timing":reply.timing,
+        "finish_reason":reply.finish_reason,"status":"failed"});
+    let summary = reply.content.unwrap_or_default();
+    if reply.finish_reason != "stop" || !reply.tool_calls.is_empty() || summary.trim().is_empty() {
+        patch["error"] = json!("compaction did not produce a complete summary");
+        return patch;
+    }
+    // The byte contribution of the enclosing array cancels out. No need to
+    // pin all messages, images or tool payloads for the duration of the call.
+    let effective = call["ctx_snapshot"]["effective_bytes"]
+        .as_u64()
+        .unwrap_or_default() as usize;
+    let used = effective.saturating_sub(replaced)
+        + context::input_bytes(&[context::summary_message(&summary)]);
+    if used > limit || used >= effective {
+        patch["error"] = json!("compacted model input still exceeds its budget");
+        return patch;
+    }
+    patch["status"] = json!("completed");
+    patch["summary"] = json!(summary);
+    patch["ctx_snapshot"] = call["ctx_snapshot"].clone();
+    patch["ctx_snapshot"]["used_bytes"] = json!(used);
+    patch
+}
+
+impl Background {
+    pub(super) fn start(self, app: &App, work: &Work, provider: &Provider, source: &str) {
+        let Ok(permit) = BACKGROUND_SLOTS.try_acquire() else {
+            return;
+        };
+        let claim = match app
+            .db
+            .begin_background_compaction(work, source, self.request)
+        {
+            Ok(Some(call)) => call,
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("background compaction admission: {e}");
+                return;
+            }
+        };
+        let app = app.clone();
+        let route = provider.route();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let limit = claim["ctx_snapshot"]["limit_bytes"]
+                .as_u64()
+                .unwrap_or_default() as usize;
+            let mut patch = summarize(
+                &app,
+                &route,
+                &claim,
+                &self.input,
+                self.replaced_bytes,
+                limit,
+            )
+            .await;
+            if patch["status"] == "completed"
+                && !matches!(app.catalog.compaction_prompt(),
+                Ok(Some(strategy)) if strategy["revision"]==claim["compaction_revision"])
+            {
+                patch["status"] = json!("cancelled");
+                patch.as_object_mut().unwrap().remove("summary");
+            }
+            if let Err(e) = app.db.settle_background_compaction(&claim, patch) {
+                eprintln!("background compaction receipt: {e}");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +363,8 @@ mod tests {
                 .to_vec(),
             origins: (0..3).map(|i| (i, i + 1, None)).collect(),
             revision: json!("v1"),
+            background: None,
+            shortened_receipts: false,
         };
         let prompt = "summarize";
         let input = context::compaction_input(&view.messages[1..2], prompt);

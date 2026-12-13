@@ -185,7 +185,7 @@ fn report(c: &Connection, owner: &str, id: &str, session_scope: bool) -> Result<
         "SELECT seq,json_object('id',id,'run_id',parent,'model',doc->>'model','reason',doc->>'reason',
           'status',doc->>'status','usage',doc->'usage','timing',doc->'timing','ctx_snapshot',doc->'ctx_snapshot',
           'compressed_ranges',doc->'compressed_ranges','compaction_revision',doc->>'compaction_revision',
-          'preflight_only',doc->'preflight_only'),
+          'preflight_only',doc->'preflight_only','mode',doc->>'mode'),
           max(coalesce(doc->>'provider_attempts',0),
               (SELECT count(*) FROM run_stream WHERE model_call_id=objects.id AND event='attempt_started'))
           FROM objects WHERE owner=?1 AND kind IN ('model_call','compaction_call') AND parent=?2 ORDER BY seq")?;
@@ -217,7 +217,9 @@ fn report(c: &Connection, owner: &str, id: &str, session_scope: bool) -> Result<
             {
                 report.compactions += 1;
             }
-            if session_scope && seq > latest_seq {
+            // Charge background requests, but the gauge describes the input
+            // actually used by the foreground decision.
+            if session_scope && seq > latest_seq && call["mode"] != "background" {
                 latest_seq = seq;
                 report.context_call = Some(call);
                 report.context_run = Some(run.clone());

@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 from threading import Event, Thread
+import time
 import unittest
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -447,6 +448,145 @@ class ContextAcceptance(unittest.TestCase):
         self.app.stop()
         self.app.start()
         self.assertEqual(self.app.api("GET", path)["context"], final["context"])
+
+    def prepare_background_compaction(self):
+        self.app.api("PATCH", "agents/agent", {"context_bytes": 32000})
+        for text in ("first", "PREWARM-ARCHIVE " * 1480, "latest"):
+            self.app.send(self.sid, text, action="attach")
+        return f"sessions/{self.sid}/usage"
+
+    def test_background_compaction_does_not_block_or_duplicate_and_is_reused(self):
+        path = self.prepare_background_compaction()
+        entered, release = Event(), Event()
+        summaries = []
+
+        def respond(payload):
+            messages = payload["messages"]
+            summarizing = "Summarize" in messages[0]["content"]
+            if summarizing:
+                summaries.append(messages[1]["content"])
+                entered.set()
+                if not release.wait(20):
+                    raise TimeoutError("background summary was not released")
+            result = answer("precomputed digest" if summarizing else "ready")
+            prompt = 100 if summarizing else 10
+            result["usage"] = {
+                "prompt_tokens": prompt, "completion_tokens": 1, "total_tokens": prompt + 1,
+            }
+            return result
+
+        self.provider.respond = respond
+        first_id = self.app.send(self.sid, "first question")["run_id"]
+        try:
+            self.assertTrue(entered.wait(5))
+            first = self.app.wait(first_id, timeout=5)
+            self.assertEqual(first["status"], "completed")
+            self.assertEqual(first["output"], "ready")
+            meter = self.app.api("GET", path)["context"]
+            self.assertNotEqual(meter["state"], "compacting")
+            self.assertEqual(meter["run_id"], first_id)
+            self.assertGreaterEqual(meter["used_bytes"], 22400)
+            self.assertLess(meter["used_bytes"], 32000)
+            second = self.run_wait("second question")
+            self.assertEqual(second["output"], "ready")
+            for run in (first, second):
+                self.assertIn("PREWARM-ARCHIVE", str(self.calls(run)[0]["messages"]))
+            self.assertEqual(len(summaries), 1)
+            self.assertIn("PREWARM-ARCHIVE", summaries[0])
+            self.assertNotIn("first question", summaries[0])
+            self.assertEqual(self.app.api("GET", path)["tokens"]["total"], 22)
+        finally:
+            release.set()
+
+        deadline = time.monotonic() + 5
+        while True:
+            settled = self.app.api("GET", path)
+            if settled["tokens"]["total"] != 22 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(settled["tokens"]["total"], 22 + 101)
+        self.assertEqual(settled["calls"]["total"], 3)
+        self.assertEqual(settled["context"]["run_id"], second["id"])
+        self.assertNotEqual(settled["context"]["state"], "compacting")
+        self.assertEqual(self.app.api("GET", f"runs/{first_id}/usage")["tokens"]["total"], 112)
+
+        checkpoint_ids = []
+        for question in ("third question", "fourth question"):
+            call = self.calls(self.run_wait(question))[0]
+            self.assertNotIn("PREWARM-ARCHIVE", str(call["messages"]))
+            self.assertIn("precomputed digest", str(call["messages"]))
+            self.assertIn(question, call["messages"][-1]["content"])
+            self.assertEqual(len(call["compaction_call_ids"]), 1)
+            checkpoint_ids.extend(call["compaction_call_ids"])
+        self.assertEqual(checkpoint_ids[0], checkpoint_ids[1])
+        self.assertEqual(len(summaries), 1)
+        final = self.app.api("GET", path)
+        self.assertEqual(final["tokens"]["total"], 4 * 11 + 101)
+        self.assertEqual(final["context"]["compactions"], 1)
+
+    def test_slow_summary_does_not_stall_a_burst_of_large_tool_results(self):
+        limit = 32000
+        self.app.api("PATCH", "agents/agent", {"context_bytes": limit})
+        release = Event()
+        summaries, turns = [], []
+
+        def respond(payload):
+            if "Summarize" in payload["messages"][0]["content"]:
+                summaries.append(payload)
+                if not release.wait(25):
+                    raise TimeoutError("summary blocked the tool loop")
+                return answer("old tool results")
+            turns.append(payload)
+            if len(turns) <= 9:
+                code = f'return {{n={len(turns)},data=string.rep("x", 27000)}}'
+                return tool("code_exec", {"code": code})
+            return answer("done")
+
+        self.provider.respond = respond
+        try:
+            run = self.run_wait("keep the current receipt")
+            self.assertEqual(run["output"], "done")
+            self.assertEqual(len(summaries), 1)
+            calls = self.calls(run)
+            self.assertTrue(all(c["ctx_snapshot"]["used_bytes"] <= limit for c in calls))
+            last = calls[-1]
+            self.assertTrue(last["ctx_snapshot"]["shortened_receipts"])
+            self.assertIn("keep the current receipt", str(last["messages"]))
+            receipts = [m["content"] for m in last["messages"] if m["role"] == "tool"]
+            self.assertEqual(len(receipts), 9)
+            self.assertLess(len(receipts[0]), len(receipts[-1]))
+            self.assertGreater(len(receipts[-1]), 3900)
+            self.assertEqual(len(last["compaction_call_ids"]), 0)
+            for i, text in enumerate(receipts, 1):
+                ref = text.split("read_note ")[1].split("]")[0]
+                note = self.app.api("GET", f"sessions/{self.sid}/notes/{ref.split(':')[-1]}")
+                self.assertEqual(json.loads(note["body"]), {"n": i, "data": "x" * 27000})
+        finally:
+            release.set()
+
+    def test_failed_background_compaction_leaves_foreground_and_history_intact(self):
+        path = self.prepare_background_compaction()
+        attempted = Event()
+
+        def respond(payload):
+            if "Summarize" in payload["messages"][0]["content"]:
+                attempted.set()
+                return 422
+            return answer("foreground reply")
+
+        self.provider.respond = respond
+        first = self.run_wait("review")
+        self.assertTrue(attempted.wait(5))
+        second = self.run_wait("review again")
+        for run in (first, second):
+            self.assertEqual(run["output"], "foreground reply")
+            call = self.calls(run)[0]
+            self.assertIn("PREWARM-ARCHIVE", str(call["messages"]))
+            self.assertEqual(call["compaction_call_ids"], [])
+        self.assertEqual(self.app.api("GET", f"runs/{first['id']}/usage")["status"], "completed")
+        meter = self.app.api("GET", path)["context"]
+        self.assertEqual(meter["compactions"], 0)
+        self.assertEqual(meter["state"], "observed")
 
     def test_compaction_reuses_history_across_tool_steps_and_runs(self):
         self.app.api("PATCH", "agents/agent", {"context_bytes": 8000})

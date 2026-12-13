@@ -885,14 +885,13 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             let before_bytes = context::input_bytes(request_messages);
             let request = json!({"call_key":format!("compact:{key}"),"model":name,"provider_model":provider.model,
                 "reason":"compaction","ctx_snapshot":{"limit_bytes":limit,"used_bytes":before_bytes,"before_bytes":before_bytes}});
-            let view = compaction::prepare(
+            let mut view = compaction::prepare(
                 app,
                 w,
                 provider,
                 request,
                 request_messages,
-                before_bytes,
-                limit,
+                (!progress && !final_round).then_some(directory.as_slice()),
             )
             .await?;
             let mut covered = Vec::new();
@@ -918,14 +917,22 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             let used_bytes = view
                 .as_ref()
                 .map_or(before_bytes, |v| context::input_bytes(&v.messages));
+            let shortened = view.as_ref().is_some_and(|v| v.shortened_receipts);
             let mut req = json!({"call_key":key,"model":name,"provider_model":provider.model,"reason":reason,"messages":effective,"inference":agent["inference"],
-                "ctx_snapshot":{"limit_bytes":limit,"used_bytes":used_bytes,"before_bytes":(!covered.is_empty()).then_some(before_bytes)},
+                "ctx_snapshot":{"limit_bytes":limit,"used_bytes":used_bytes,"before_bytes":(shortened || !covered.is_empty()).then_some(before_bytes)},
                 "compressed_ranges":covered,"compressed_events":covered_events,"compaction_call_ids":checkpoint_ids,
                 "compaction_revision":view.as_ref().map(|v| &v.revision),"tools":schema,"tool_directory":offered_directory,"goal_policy":policy,"status":"pending"});
             if let Some(reason) = &workspace_diagnostic {
                 req["workspace_diagnostic"] = json!(reason);
             }
-            app.db.record_call(w, "model_call", req)?
+            if shortened {
+                req["ctx_snapshot"]["shortened_receipts"] = json!(true);
+            }
+            let call = app.db.record_call(w, "model_call", req)?;
+            if let Some(task) = view.as_mut().and_then(|v| v.background.take()) {
+                task.start(app, w, provider, s(&call, "id")?);
+            }
+            call
         };
         if call["status"] == "completed" {
             directory = objects(&call["tool_directory"]);

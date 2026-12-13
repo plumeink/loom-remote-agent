@@ -212,6 +212,19 @@ pub fn plan_compaction(
     })
 }
 
+/// Speculation may only summarize uncompressed history. Do not spend a
+/// provider call to rewrite a previous checkpoint or save a few bytes.
+pub fn plan_background(messages: &[Value], prompt: &str, limit: usize) -> Option<CompactionPlan> {
+    let (start, end) = compressible_range(messages, limit / 8 * 3, true)?;
+    if prompt.trim().is_empty() || input_bytes(&messages[start..end]) < limit / 4 {
+        return None;
+    }
+    Some(CompactionPlan {
+        input: compaction_input(&messages[start..end], prompt),
+        range: (start, end),
+    })
+}
+
 pub fn compaction_input(messages: &[Value], prompt: &str) -> [Value; 2] {
     let mut material: Vec<_> = messages
         .iter()
@@ -232,22 +245,6 @@ pub fn compaction_input(messages: &[Value], prompt: &str) -> [Value; 2] {
 
 pub fn summary_message(summary: &str) -> Value {
     json!({"role":"assistant","source":"compaction","content":format!("此前历史摘要：{summary}")})
-}
-
-pub fn apply_compaction(
-    messages: &[Value],
-    (start, end): (usize, usize),
-    summary: &str,
-    max_input_bytes: usize,
-) -> Result<Vec<Value>, ModelError> {
-    let mut output = messages.to_vec();
-    output.splice(start..end, [summary_message(summary)]);
-    if input_bytes(&output) > max_input_bytes {
-        return Err(ModelError::invalid(
-            "compacted model input still exceeds its budget",
-        ));
-    }
-    Ok(output)
 }
 
 #[cfg(test)]

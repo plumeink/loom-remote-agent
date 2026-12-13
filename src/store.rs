@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod compaction;
 mod continuation;
 mod delivery;
 mod dispatch;
@@ -339,6 +340,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS history_session_order ON history(owner,session,seq);
             CREATE INDEX IF NOT EXISTS session_compactions ON objects(owner,json_extract(doc,'$.session_id'),seq)
               WHERE kind='compaction_call' AND json_extract(doc,'$.status')='completed';
+            CREATE INDEX IF NOT EXISTS session_background_compactions ON objects(owner,json_extract(doc,'$.session_id'),seq)
+              WHERE kind='compaction_call' AND doc->>'mode'='background';
             CREATE INDEX IF NOT EXISTS console_recent_objects ON objects(owner,kind,seq)
               WHERE kind='session' OR kind='run';
             CREATE INDEX IF NOT EXISTS console_run_status ON objects(owner,json_extract(doc,'$.status'))

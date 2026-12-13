@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
@@ -52,6 +53,65 @@ class Cluster(unittest.TestCase):
             with urlopen(p.base + "/webui/", timeout=10) as response:
                 self.assertEqual(response.status, 200)
         return pods
+
+    def test_background_compaction_shared_between_workers(self):
+        model = Provider()
+        self.addCleanup(model.stop)
+        a, b, c = self.launch(f"http://127.0.0.1:{model.http.server_port}")
+        entered, release = threading.Event(), threading.Event()
+        summaries = []
+
+        def respond(payload):
+            messages = payload["messages"]
+            summary = "Summarize" in messages[0]["content"]
+            if summary:
+                summaries.append(messages[1]["content"])
+                entered.set()
+                if not release.wait(40):
+                    raise TimeoutError("background summary was not released")
+            result = answer("shared digest" if summary else "ready")
+            result["usage"] = {"total_tokens": 101 if summary else 11}
+            return result
+
+        model.respond = respond
+        a.api("POST", "agents", {"id": "reader", "context_bytes": 32000, "tools": []})
+        sid = a.api("POST", "sessions", {"agent_id": "reader"})["id"]
+        path = f"sessions/{sid}/usage"
+        for text in ("first", "CLUSTER-ARCHIVE " * 1480, "latest"):
+            a.send(sid, text, action="attach")
+        first = b.send(sid, "first question")["run_id"]
+        try:
+            self.assertTrue(entered.wait(10))
+            self.assertEqual(a.wait(first, timeout=10)["status"], "completed")
+            # B owns the pending summary. Bring up another worker on C's own HOME.
+            c.stop()
+            c.env["LOOM_ROLE"] = "all"
+            c.start()
+            second = c.send(sid, "second question")["run_id"]
+            self.assertEqual(a.wait(second, timeout=10)["status"], "completed")
+            self.assertEqual(len(summaries), 1)
+            self.assertIn("CLUSTER-ARCHIVE", summaries[0])
+            self.assertEqual(c.api("GET", path)["tokens"]["total"], 22)
+        finally:
+            release.set()
+
+        deadline = time.monotonic() + 10
+        while True:
+            usage = c.api("GET", path)
+            if usage["context"]["compactions"] or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertEqual(usage["tokens"]["total"], 123)
+        self.assertEqual(usage["context"]["compactions"], 1)
+        b.stop()  # C must execute the next decision using B's durable checkpoint.
+        third = c.send(sid, "third question")["run_id"]
+        self.assertEqual(a.wait(third, timeout=10)["status"], "completed")
+        call = a.api("GET", f"runs/{third}/model-calls")[0]
+        self.assertEqual(len(call["compaction_call_ids"]), 1)
+        self.assertIn("shared digest", str(call["messages"]))
+        self.assertNotIn("CLUSTER-ARCHIVE", str(call["messages"]))
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(model.errors, [])
 
     def test_shared_home_tool_edit_and_package_install(self):
         a, b, c = self.launch("http://127.0.0.1:1")
