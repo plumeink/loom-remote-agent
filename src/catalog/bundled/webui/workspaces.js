@@ -14,6 +14,22 @@ window.LoomWorkspaces = (() => {
     return !p.host || p.host === label ? label : p.host + ' / ' + label;
   };
   const serviceLabel = s => s.name || s.service || s.id;
+  // History carries a small scope snapshot. Live calls can still be waiting
+  // for dispatch, in which case the binding lives in the frozen directory.
+  function toolLabel(call, projects = []) {
+    const id = call.tool_id;
+    if (!id) return call.tool_call_id ? '工具调用 ' + call.tool_call_id.slice(-6) : '工具';
+    const binding = call.binding || call.directory?.find(t => t.id === id)?.binding;
+    const scope = call.tool_scope || binding?.workspace?.alias || binding?.service;
+    const dot = id.lastIndexOf('.');
+    const member = id.slice(dot + 1);
+    if (scope) return scope + ' · ' + member;
+    if (dot === id.indexOf('.')) return id;
+    const set = id.slice(0, dot);
+    // A Service can be shared. Never guess the workspace from the active selection.
+    const matches = projects.filter(p => p.instance + '.' + p.service === set && p.actions?.includes(member));
+    return matches.length === 1 && matches[0].alias ? matches[0].alias + ' · ' + member : member;
+  }
   const projectNote = p => [p.instance, p.alias && (p.alias + '_…')].filter(Boolean).join(' · ');
   const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
 
@@ -626,5 +642,5 @@ window.LoomWorkspaces = (() => {
     }
     return {manage, access};
   }
-  return {projectKey, projectLabel, selected, defaults, changes, equal, indexCatalog, choices, attachDesk};
+  return {projectKey, projectLabel, toolLabel, selected, defaults, changes, equal, indexCatalog, choices, attachDesk};
 })();

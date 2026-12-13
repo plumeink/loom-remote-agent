@@ -1674,7 +1674,7 @@ window.createLoomDesk = function createLoomDesk(client) {
         '工具调用',
         list(
           calls,
-          (c) => [c.tool_id || c.id, c.id, stateTitle(c.status), move('toolcall', c.id)],
+          (c) => [window.LoomWorkspaces.toolLabel(c), c.id, stateTitle(c.status), move('toolcall', c.id)],
           '暂无工具调用',
         ),
       ),
@@ -1760,9 +1760,11 @@ window.createLoomDesk = function createLoomDesk(client) {
       );
     }
     const binding = c.binding || {};
+    const toolName = window.LoomWorkspaces.toolLabel(c);
     return [
       facts([
-        ['工具', c.tool_id],
+        ['工具', toolName],
+        ['工具 ID', toolName === c.tool_id ? undefined : c.tool_id],
         ['状态', stateTitle(c.status)],
         ['时间', time(c.created_at)],
         ['来源', c.source || c.external_dispatch?.service],

@@ -1218,24 +1218,24 @@
     }
     const group = t.work;
     const key = item.tool_call_id || item.event_id || String(group.entries.size);
-    const name = item.tool_id?.split('.').at(-1) || '工具';
+    const name = resources.toolLabel(item, workspace.projects);
     group.entries.set(key,name);
     group.title.textContent = '调用了 ' + group.entries.size + ' 个工具';
-    group.names.textContent = [...new Set(group.entries.values())].join(' · ');
-    group.list.append(toolResult(t,item,text));
+    group.names.textContent = [...new Set(group.entries.values())].join('、');
+    group.list.append(toolResult(t,item,text,name));
     if (item.status === 'failed') group.node.dataset.failed = 'true';
   }
 
-  function toolResult(t, item, text) {
+  function toolResult(t, item, text, name) {
     const details = element('details', 'work-step');
     const summary = element('summary', 'message-label');
     const args = element('div', 'message-content');
     const status = {completed: '已完成', failed: '失败', cancelled: '已取消', accepted: '已受理'};
-    const describe = (name, state) => {
-      summary.textContent = (name || '工具调用 ' + (item.tool_call_id || '').slice(-6))
+    const describe = (title, state) => {
+      summary.textContent = title
         + (state ? ' · ' + (status[state] || state) : '');
     };
-    describe(item.tool_id, item.status);
+    describe(name, item.status);
     details.append(summary,args);
     if (item.tool_call_id) {
       const inspect = element('button', 'desk-button', '查看工具调用');
@@ -1275,7 +1275,7 @@
       try {
         const call = await request(account, 'tool-calls/' + pathId(item.tool_call_id), {signal: t.controller.signal});
         if (t !== thread) return;
-        describe(call.tool_id, call.status);
+        describe(resources.toolLabel(call, workspace.projects), call.status);
         args.textContent = '调用参数\n' + JSON.stringify(call.arguments ?? {}, null, 2);
       } catch (e) {
         if (t === thread) args.textContent = '无法读取调用详情。' + e.message;
@@ -1454,7 +1454,7 @@
     if (t.question || current?.status === 'awaiting_approval') dot.classList.add('paused');
     const description = t.question ? '等待你的回答'
       : current?.status === 'awaiting_approval' ? '等待审批'
-      : current ? '正在调用 ' + current.tool_id
+      : current ? '正在调用 ' + resources.toolLabel(current, workspace.projects)
       : t.active.status === 'running' ? '正在处理' : (runLabels[t.active.status] || t.active.status).replace(/…$/, '');
     line.append(dot,element('span','',description));
     block.append(line);
@@ -1469,7 +1469,7 @@
       action('回答问题',()=>prompt.focus());
     } else if (pending.length) {
       for (const call of pending.filter(c=>c.status==='awaiting_approval')) {
-        action(call.install_review ? '查看安装审批 · '+call.install_review.host : '查看审批 · '+call.tool_id,()=>desk.open('toolcall',call.id));
+        action(call.install_review ? '查看安装审批 · '+call.install_review.host : '查看审批 · '+resources.toolLabel(call, workspace.projects),()=>desk.open('toolcall',call.id));
       }
     }
     if (current?.status !== 'awaiting_approval' && !t.question) action('查看运行',()=>desk.open('runs',t.active.id));

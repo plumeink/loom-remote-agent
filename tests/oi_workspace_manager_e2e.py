@@ -128,6 +128,31 @@ def run(bundle, folder, stack, browser=False):
         offered = {t["function"]["name"] for t in model.models[-1]["tools"]}
         assert {p + "_" + a for p in options for a in FILES + SHELL + SKILLS} <= offered
     print("Verified project-bound Shell writes and interleaved file reads in single and multi selections", flush=True)
+    # Check exactly what reached the provider, including the continuation path.
+    functions = {t["function"]["name"]: t["function"] for t in model.models[-1]["tools"]}
+    for action in ("exec_command", "write_stdin"):
+        function = functions["loom-one_" + action]
+        wait = function["parameters"]["properties"]["yield_time_ms"]
+        assert (wait["minimum"], wait["maximum"]) == (0, 30000)
+        assert "session_id" in function["description"] and 'chars=""' in function["description"]
+    sid = multi["id"]
+    bad = ra.send(sid, "use " + json.dumps(["loom-one_exec_command", {"cmd": "echo invalid", "yield_time_ms": 60000}]))
+    assert ra.wait(bad["run_id"])["status"] == "completed"
+    rejected, = ra.api("GET", "runs/" + bad["run_id"] + "/tool-calls")
+    assert rejected["status"] == "failed" and not rejected.get("oi_call_id")
+    reason = model.models[-1]["messages"][-1]["content"]
+    assert "yield_time_ms" in reason and "30000" in reason, reason
+    history = ra.api("GET", f"sessions/{sid}/context/items")
+    steps = [item for item in history if item["role"] == "tool"]
+    assert {(item["tool_scope"], item["tool_id"].split(".")[-1]) for item in steps} >= {
+        ("loom-one", "read_file"), ("loom-oi", "read_file"), ("loom-one", "exec_command")}
+    assert steps[-1]["tool_id"] == rejected["tool_id"] and "directory" not in steps[-1]
+    cmd = "Start-Sleep -Seconds 1; Write-Output ready" if os.name == "nt" else "sleep 1; echo ready"
+    started = invoke(sid, "loom-one_exec_command", {"cmd": cmd, "yield_time_ms": 0})
+    finished = invoke(sid, "loom-one_write_stdin", {
+        "session_id": started["session_id"], "chars": "", "yield_time_ms": 30000})
+    assert finished["exit_code"] == 0 and "ready" in finished["output"], finished
+    print("Verified wait guidance, pre-dispatch validation, continued execution and scoped history", flush=True)
     ra.stop()
     ra.start()
     eventually(choices)
@@ -150,7 +175,8 @@ def run(bundle, folder, stack, browser=False):
     print("Verified per-project and shared Skills, rejected a sibling Skill reference", flush=True)
     if browser:
         subprocess.run(["node", str(Path(__file__).with_name("oi_workspace_manager_browser.cjs"))],
-                       env={**os.environ, "LOOM_BROWSER_BASE": ra.base}, check=True)
+                       env={**os.environ, "LOOM_BROWSER_BASE": ra.base,
+                            "LOOM_BROWSER_TRACE_SESSION": multi["id"], "LOOM_BROWSER_TRACE_ID": rejected["tool_id"]}, check=True)
         rows = manage("list_workspaces")["workspaces"]
         created = next(p for p in rows if p["name"] == "loom-browser-updated")
         assert sorted(created["apps"]) == sorted(apps) and created["directory"] == "browser"

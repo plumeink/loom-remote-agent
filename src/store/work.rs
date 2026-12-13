@@ -768,6 +768,22 @@ pub(super) fn tool_history(
     }
     let mut item = json!({"role":"tool","tool_call_id":call["id"],"tool_id":call["tool_id"],"run_id":run["id"],"step":call["step"],"status":call["status"],
         "event_id":event["id"],"content":content});
+    // Keep the original scope even if the workspace is renamed or disconnected.
+    // Validation can fail before dispatch attaches the resolved binding.
+    let binding = call.get("binding").filter(|b| b.is_object()).or_else(|| {
+        call["directory"]
+            .as_array()?
+            .iter()
+            .find(|tool| tool["id"] == call["tool_id"])?
+            .get("binding")
+    });
+    if let Some(scope) = binding.and_then(|b| {
+        b["workspace"]["alias"]
+            .as_str()
+            .or_else(|| b["service"].as_str())
+    }) {
+        item["tool_scope"] = json!(scope);
+    }
     if let Some(note) = note {
         item["note_ref"] = note.clone()
     }
