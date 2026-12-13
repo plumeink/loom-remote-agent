@@ -114,6 +114,7 @@ fn read_page(
 }
 
 impl NoteStore {
+    #[cfg(test)]
     pub fn read_tool(
         &self,
         session: &str,
@@ -121,6 +122,25 @@ impl NoteStore {
         opts: &NoteReadOptions,
         max_bytes: usize,
     ) -> io::Result<Value> {
+        self.read_tool_bounded(session, note_ref, opts, max_bytes, usize::MAX)
+    }
+
+    pub fn read_tool_bounded(
+        &self,
+        session: &str,
+        note_ref: &str,
+        opts: &NoteReadOptions,
+        max_bytes: usize,
+        wire_budget: usize,
+    ) -> io::Result<Value> {
+        // A JSON result is itself carried as a JSON string in tool.content.
+        // Count both encodings and the actual cursor, including grep literals.
+        let fits = |page: &Value| {
+            wire_budget == usize::MAX
+                || Value::String(page.to_string()).to_string().len() <= wire_budget
+        };
+        let too_small =
+            || invalid("Note page exceeds the tool budget; request fewer tools at once");
         if opts.cursor.is_some()
             && (opts.start_line.is_some()
                 || opts.end_line.is_some()
@@ -148,7 +168,9 @@ impl NoteStore {
                 let mut result = json!(read);
                 result["truncated"] = json!(false);
                 result["next_cursor"] = Value::Null;
-                return Ok(result);
+                if fits(&result) {
+                    return Ok(result);
+                }
             }
         }
         let (mut reader, meta, size) = self.open_body(session, note_ref)?;
@@ -167,7 +189,7 @@ impl NoteStore {
                 end_line: opts.end_line,
             },
         };
-        let budget = PAGE_BYTES.min(max_bytes);
+        let mut budget = PAGE_BYTES.min(max_bytes).min(wire_budget);
         let last_line = state.end_line.unwrap_or(meta.line_count.max(1));
         let pos = state.position;
         if state.limit == 0
@@ -188,40 +210,84 @@ impl NoteStore {
         if exact {
             result["truncated"] = json!(true);
             result["next_cursor"] = json!(state.encode());
-            return Ok(result);
+            return fits(&result).then_some(result).ok_or_else(too_small);
         }
-        let next = if let Some(query) = &state.grep {
-            if query.len() > MAX_QUERY_BYTES {
-                return Err(invalid("grep literal exceeds the 512-byte maximum"));
+        loop {
+            state.position = pos;
+            let next = if let Some(query) = &state.grep {
+                if query.len() > MAX_QUERY_BYTES {
+                    return Err(invalid("grep literal exceeds the 512-byte maximum"));
+                }
+                let (matches, next) = grep::search(
+                    &mut reader,
+                    body_start,
+                    pos,
+                    query,
+                    state.limit.min(MAX_MATCHES),
+                    budget,
+                )?;
+                result["matches"] = json!(matches);
+                next
+            } else {
+                reader.seek(SeekFrom::Start(body_start + pos.offset))?;
+                let (body, next) = read_page(&mut reader, &state, size, last_line, budget)?;
+                result["body"] = json!(body);
+                next
+            };
+            if let Some(position) = next {
+                state.position = position;
+                result["truncated"] = json!(true);
+                result["next_cursor"] = json!(state.encode());
             }
-            let (matches, next) = grep::search(
-                &mut reader,
-                body_start,
-                pos,
-                query,
-                state.limit.min(MAX_MATCHES),
-                budget,
-            )?;
-            result["matches"] = json!(matches);
-            next
-        } else {
-            reader.seek(SeekFrom::Start(body_start + pos.offset))?;
-            let (body, next) = read_page(&mut reader, &state, size, last_line, budget)?;
-            result["body"] = json!(body);
-            next
-        };
-        if let Some(position) = next {
-            state.position = position;
-            result["truncated"] = json!(true);
-            result["next_cursor"] = json!(state.encode());
+            if fits(&result) {
+                return Ok(result);
+            }
+            // Retry on the same reader at the original offset. Only the
+            // returned bytes advance the cursor, including for multi-byte text.
+            let minimum = state.grep.as_ref().map_or(4, String::len);
+            if budget <= minimum {
+                return Err(too_small());
+            }
+            budget = (budget / 2).max(minimum);
         }
-        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_page_budget_preserves_cursor_and_entire_escaped_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = NoteStore::new(home.path());
+        let body = format!(
+            "{}{}{}",
+            "\\".repeat(992),
+            "\"".repeat(992),
+            "🛠\t\r\n".repeat(100)
+        );
+        let note = store.write("s", "escaped", &body).unwrap();
+        for wire_budget in [4000, 1000] {
+            let mut options = NoteReadOptions::default();
+            let mut recovered = String::new();
+            loop {
+                let page = store
+                    .read_tool_bounded("s", &note.note_ref, &options, 6000, wire_budget)
+                    .unwrap();
+                assert!(Value::String(page.to_string()).to_string().len() <= wire_budget);
+                let text = page["body"].as_str().unwrap();
+                assert!(!text.is_empty());
+                recovered.push_str(text);
+                assert!(body.starts_with(&recovered));
+                let Some(cursor) = page["next_cursor"].as_str() else {
+                    break;
+                };
+                options.cursor = Some(cursor.to_owned());
+            }
+            assert_eq!(recovered, body);
+        }
+    }
 
     #[test]
     fn pages_reconstruct_long_utf8_lines_and_resume_on_another_worker() {

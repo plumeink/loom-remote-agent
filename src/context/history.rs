@@ -110,10 +110,12 @@ pub fn input_bytes(messages: &[Value]) -> usize {
 }
 
 fn protected_positions(messages: &[Value]) -> (Option<usize>, Option<usize>) {
-    let last = messages
-        .iter()
-        .rposition(|m| m["role"] == "user" && m["source"] != "goal");
-    (messages.iter().position(|m| m["role"] == "user"), last)
+    let user =
+        |m: &Value| m["role"] == "user" && m["source"] != "goal" && m["source"] != "tool_evidence";
+    (
+        messages.iter().position(user),
+        messages.iter().rposition(user),
+    )
 }
 
 fn protected(messages: &[Value], i: usize, users: (Option<usize>, Option<usize>)) -> bool {
@@ -133,7 +135,11 @@ pub fn can_replay_range(messages: &[Value], (start, end): (usize, usize)) -> boo
     start < end && end <= messages.len() && !(start..end).any(|i| protected(messages, i, users))
 }
 
-fn compressible_range(messages: &[Value]) -> Option<(usize, usize)> {
+fn compressible_range(
+    messages: &[Value],
+    target: usize,
+    keep_checkpoints: bool,
+) -> Option<(usize, usize)> {
     let users = protected_positions(messages);
     let mut pending = HashSet::new();
     let mut best = None;
@@ -142,7 +148,7 @@ fn compressible_range(messages: &[Value]) -> Option<(usize, usize)> {
     let mut run_size = 0;
     for (i, m) in messages.iter().enumerate() {
         let role = m["role"].as_str();
-        if protected(messages, i, users) {
+        if protected(messages, i, users) || (keep_checkpoints && m["source"] == "compaction") {
             run_start = i + 1;
             run_size = 0;
             pending.clear();
@@ -164,7 +170,10 @@ fn compressible_range(messages: &[Value]) -> Option<(usize, usize)> {
             pending.clear();
             continue;
         }
-        run_size += input_bytes(std::slice::from_ref(m));
+        run_size += input_bytes(std::slice::from_ref(m)) - 1;
+        if pending.is_empty() && run_size >= target {
+            return Some((run_start, i + 1));
+        }
         if pending.is_empty() && run_size > best_size {
             best = Some((run_start, i + 1));
             best_size = run_size;
@@ -176,13 +185,26 @@ fn compressible_range(messages: &[Value]) -> Option<(usize, usize)> {
 /// The limit is the input-message byte allowance after the caller reserves
 /// space for tools and output. Mark unsatisfied waits and required evidence
 /// with context_protected before calling. This never invokes a business tool.
-pub fn plan_compaction(messages: &[Value], prompt: &str) -> Result<CompactionPlan, ModelError> {
+pub fn plan_compaction(
+    messages: &[Value],
+    prompt: &str,
+    limit: usize,
+) -> Result<CompactionPlan, ModelError> {
     if prompt.trim().is_empty() {
         return Err(ModelError::invalid(
             "compaction plugin supplied no summary instruction",
         ));
     }
-    let (start, end) = compressible_range(messages)
+    // Keep the newest half of the window verbatim where possible. A saved
+    // checkpoint is a boundary unless uncovered material alone cannot free
+    // enough space for the new summary.
+    let before = input_bytes(messages);
+    let target = before.saturating_sub(limit / 2);
+    let (start, end) = compressible_range(messages, target, true)
+        .filter(|&(start, end)| {
+            input_bytes(&messages[start..end]) >= before.saturating_sub(limit - limit / 8)
+        })
+        .or_else(|| compressible_range(messages, target, false))
         .ok_or_else(|| ModelError::invalid("required model input exceeds its budget"))?;
     Ok(CompactionPlan {
         input: compaction_input(&messages[start..end], prompt),
@@ -191,7 +213,7 @@ pub fn plan_compaction(messages: &[Value], prompt: &str) -> Result<CompactionPla
 }
 
 pub fn compaction_input(messages: &[Value], prompt: &str) -> [Value; 2] {
-    let material: Vec<_> = messages
+    let mut material: Vec<_> = messages
         .iter()
         .map(|m| {
             let mut item = text_view(m).into_owned();
@@ -201,6 +223,7 @@ pub fn compaction_input(messages: &[Value], prompt: &str) -> [Value; 2] {
             item
         })
         .collect();
+    super::receipts::shorten_summary_receipts(&mut material);
     [
         json!({"role":"system","content":prompt}),
         json!({"role":"user","content":serde_json::to_string(&material).unwrap()}),
@@ -260,7 +283,43 @@ mod tests {
             json!({"role":"assistant","tool_calls":[{"id":"c"}]}),
             json!({"role":"user","content":"current"}),
         ];
-        assert_eq!(compressible_range(&h), Some((1, 4)));
+        assert_eq!(compressible_range(&h, usize::MAX, true), Some((1, 4)));
+    }
+
+    #[test]
+    fn compact_oldest_uncovered_batch_and_keep_recent_context() {
+        let mut history = vec![
+            json!({"role":"user","content":"initial"}),
+            summary_message("previous digest"),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"X".repeat(6000)}),
+            json!({"role":"tool","tool_call_id":"b","content":"second receipt"}),
+            json!({"role":"assistant","content":"recent".repeat(250)}),
+            json!({"role":"user","content":"latest"}),
+        ];
+        let original = compaction_input(&history[2..5], "summarize");
+        assert!(
+            original[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(&"X".repeat(6000))
+        );
+        history[3]["content"] = json!(format!(
+            "[truncated; read_note note:s:receipt-test]\n{}",
+            "X".repeat(6000)
+        ));
+        let plan = plan_compaction(&history, "summarize", 5000).unwrap();
+        assert_eq!(plan.range, (2, 5));
+        let input = plan.input[1]["content"].as_str().unwrap();
+        assert!(input.contains("second receipt"));
+        assert!(!input.contains("previous digest"));
+        assert!(!input.contains("recent"));
+        assert!(input.len() < 3000);
+        history[3]["content"] = json!(format!(
+            "[truncated; read_note note:s:receipt-test]\n{}changed",
+            "X".repeat(6000)
+        ));
+        assert_ne!(plan.input, compaction_input(&history[2..5], "summarize"));
     }
 
     #[test]

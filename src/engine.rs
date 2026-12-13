@@ -133,13 +133,19 @@ fn stored_history(v: &Value) -> Vec<Value> {
             {
                 json!({"role":"user","source":"tool_evidence","content":m["content"].to_string()})
             } else {
-                json!({"role":"user","content":format!("Stored tool result: {content}")})
+                let text = content
+                    .as_str()
+                    .map_or_else(|| content.to_string(), str::to_owned);
+                json!({"role":"user","source":"tool_evidence","content":format!("Stored tool result: {text}")})
             }
         } else {
             json!({"role":role,"content":content})
         };
         if let Some(event) = m.get("event_id") {
             message["source_event_id"] = event.clone();
+        }
+        if role == "tool" && m["step"].is_number() {
+            message["source_batch"] = json!([m["run_id"], m["step"]]);
         }
         history.push(message);
     }
@@ -730,7 +736,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 {
                     json!({"role":"user","source":"tool_evidence","content":item["content"]})
                 } else {
-                    json!({"role":"user","content":format!("Recorded tool result: {}",item["content"])})
+                    json!({"role":"user","source":"tool_evidence","content":format!("Recorded tool result: {}",item["content"])})
                 };
             }
         }
@@ -841,6 +847,8 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     messages = project_tool_images(messages);
     let insert = usize::from(messages.first().is_some_and(|m| m["role"] == "system"));
     messages.splice(insert..insert, frozen);
+    let limit = context::context_limit(agent) as usize;
+    context::bound_tool_results(&mut messages, limit, &app.notes, sid)?;
     let names = routes(app, agent);
     if names.is_empty() {
         bail!("no available model configured for this agent")
@@ -871,7 +879,6 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         };
         let key = format!("model:{step}:{}:{name}", inputs.len());
         let previous = app.db.model_call_by_key(owner, rid, &key)?;
-        let limit = context::context_limit(agent) as usize;
         let call = if let Some(old) = previous {
             old
         } else {
@@ -1050,6 +1057,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             name,
             args,
             &format!("tool:{step}:{}:{i}", inputs.len()),
+            requests.len(),
         )
         .await?;
         if let Some(list) = out["waiting_for"].as_array() {

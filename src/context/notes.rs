@@ -158,6 +158,34 @@ impl NoteStore {
         self.write_once(session, &id, description, body)
     }
 
+    /// Model projections are rebuilt from the same durable receipts on every
+    /// step. Reuse the content-addressed Note without re-uploading the body.
+    pub(super) fn receipt_note(&self, session: &str, body: &str) -> io::Result<String> {
+        component(session)?;
+        let id = format!("receipt-{:x}", Sha256::digest(body.as_bytes()));
+        let exists = if crate::database::shared() {
+            crate::database::cluster()?
+                .query_row(
+                    "SELECT COUNT(*) FROM shared_notes WHERE session_id=? AND id=?",
+                    loom_core::db::params![session, &id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(io::Error::other)?
+                != 0
+        } else {
+            let path = self.directory(session, true)?.join(format!("{id}.md"));
+            match check_type(&path, false) {
+                Ok(()) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            }
+        };
+        if !exists {
+            self.write_once(session, &id, "Tool result", body)?;
+        }
+        Ok(format!("note:{session}:{id}"))
+    }
+
     /// A durable ToolCall/content-part key can be supplied for automatic
     /// externalization. Publishing a fully written file never replaces the
     /// original on receipt replay or concurrent worker recovery.

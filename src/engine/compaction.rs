@@ -129,8 +129,10 @@ pub(super) async fn prepare(
         context::input_bytes(&view.messages)
     };
     if current.is_some() || effective_bytes > limit {
-        let plan =
-            context::plan_compaction(&view.messages, prompt).map_err(|e| preflight(e.into()))?;
+        let plan = context::plan_compaction(&view.messages, prompt, limit)
+            .map_err(|e| preflight(e.into()))?;
+        request["ctx_snapshot"]["effective_bytes"] = json!(effective_bytes);
+        request["ctx_snapshot"]["summary_input_bytes"] = json!(context::input_bytes(&plan.input));
         request["compaction_revision"] = view.revision.clone();
         request["range"] = json!(plan.range);
         if !replayed.is_empty() {

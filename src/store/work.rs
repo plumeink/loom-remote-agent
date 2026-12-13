@@ -766,7 +766,7 @@ pub(super) fn tool_history(
     if call["entry"] == "skill_index" && call["parent_id"].is_string() {
         return Ok(field(&event, "id")?.to_owned());
     }
-    let mut item = json!({"role":"tool","tool_call_id":call["id"],"tool_id":call["tool_id"],"run_id":run["id"],"status":call["status"],
+    let mut item = json!({"role":"tool","tool_call_id":call["id"],"tool_id":call["tool_id"],"run_id":run["id"],"step":call["step"],"status":call["status"],
         "event_id":event["id"],"content":content});
     if let Some(note) = note {
         item["note_ref"] = note.clone()

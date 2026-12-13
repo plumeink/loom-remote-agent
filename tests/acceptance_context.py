@@ -510,8 +510,69 @@ class ContextAcceptance(unittest.TestCase):
         self.assertEqual(len(summary_inputs), 2)
         self.assertIn("ARCHIVE-TWO", summary_inputs[1])
         self.assertNotIn("ARCHIVE-ONE", summary_inputs[1])
+        self.assertNotIn("archive digest 1", summary_inputs[1])
+        self.assertIn("archive digest 1", str(business_inputs[-1]))
         self.assertIn("archive digest 2", str(business_inputs[-1]))
         self.assertIn("review new evidence", business_inputs[-1][-1]["content"])
+
+    def test_tool_batch_bound_survives_history_reassembly(self):
+        limit = 32000
+        self.app.api("PATCH", "agents/agent", {"context_bytes": limit})
+        batch = tool("code_exec", {"code": 'return {data=string.rep("蓝", 50000)}'})
+        other = tool("code_exec", {"code": 'return {data=string.rep("甲", 50000)}'})
+        calls = batch["choices"][0]["message"]["tool_calls"]
+        calls.extend(other["choices"][0]["message"]["tool_calls"])
+        calls[-1]["id"] = "second"
+        replies = iter([batch, answer("done"), answer("reviewed")])
+        self.provider.respond = lambda _: next(replies)
+        run = self.run_wait("read twice")
+        receipts = self.calls(run)[-1]["messages"][-2:]
+        self.assertEqual([r["role"] for r in receipts], ["tool", "tool"])
+        self.assertEqual([r["tool_call_id"] for r in receipts], [c["id"] for c in calls])
+        original = self.calls(run, "tool")
+        for call in original:
+            self.assertGreater(len(str(call["result"])), 49000)
+        review = self.run_wait("review")
+        stored = [m for m in self.calls(review)[-1]["messages"] if m.get("source") == "tool_evidence"]
+        self.assertEqual(len(stored), 2)
+        for items in (receipts, stored):
+            self.assertLessEqual(sum(len(json.dumps(m["content"], ensure_ascii=False).encode()) for m in items), limit // 8)
+            for item in items:
+                self.assertIn("truncated", item["content"])
+                self.assertIn(f"note:{self.sid}:", item["content"])
+        self.assertEqual(len(self.provider.calls), 3)
+        # The small-window page itself must preserve the cursor rather than
+        # externalizing a nested read_note receipt that the model cannot use.
+        ref = receipts[0]["content"].split("read_note ")[1].split("]")[0]
+        self.assertIn(ref, stored[0]["content"])
+        first = self.note_call("read_note", note_ref=ref)
+        self.assertGreater(first["size_bytes"], 149000)
+        self.assertIn(first["next_cursor"], self.provider.calls[-1]["messages"][-1]["content"])
+        second = self.note_call("read_note", note_ref=ref, cursor=first["next_cursor"])
+        self.assertNotEqual(first["next_cursor"], second["next_cursor"])
+
+    def test_parallel_note_pages_fit_the_actual_escaped_receipt_budget(self):
+        body = "\\" * 992 + '"' * 992 + "蓝" * 500
+        ref = self.note_call("write_note", description="escapes", body=body)["note_ref"]
+        self.app.api("PATCH", "agents/agent", {"context_bytes": 32000})
+        for count in (1, 4):
+            code = f'return tools.call("read_note", {{note_ref="{ref}"}})'
+            reply = tool("code_exec", {"code": code})
+            batch = reply["choices"][0]["message"]["tool_calls"]
+            for _ in range(1, count):
+                batch.extend(tool("code_exec", {"code": code})["choices"][0]["message"]["tool_calls"])
+            replies = iter([reply, answer("read")])
+            self.provider.respond = lambda _: next(replies)
+            self.run_wait("read pages")
+            results = self.provider.calls[-1]["messages"][-count:]
+            for item in results:
+                self.assertEqual(item["role"], "tool")
+                self.assertLessEqual(len(json.dumps(item["content"], ensure_ascii=False).encode()), 4000 // count)
+                page = json.loads(item["content"])
+                self.assertEqual(page["note_ref"], ref)
+                self.assertTrue(page["next_cursor"])
+                self.assertTrue(page["body"])
+                self.assertTrue(body.startswith(page["body"]))
 
     def test_c03_c08_compress_evidence_and_fail_when_required_input_cannot_fit(self):
         self.app.api(

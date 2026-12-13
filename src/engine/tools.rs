@@ -94,6 +94,7 @@ async fn referenced_note(
     sid: &str,
     reference: &str,
     options: NoteReadOptions,
+    wire_budget: usize,
 ) -> Result<Value> {
     let mut parts = reference.split(':');
     let source = parts
@@ -130,10 +131,10 @@ async fn referenced_note(
     let reference = reference.to_owned();
     let budget = app.cfg.note_budget;
     // A literal search can scan the whole file even when it returns a single short snippet.
-    Ok(
-        tokio::task::spawn_blocking(move || notes.read_tool(&source, &reference, &options, budget))
-            .await??,
-    )
+    Ok(tokio::task::spawn_blocking(move || {
+        notes.read_tool_bounded(&source, &reference, &options, budget, wire_budget)
+    })
+    .await??)
 }
 
 pub async fn top(
@@ -143,6 +144,7 @@ pub async fn top(
     name: &str,
     args: Value,
     key: &str,
+    batch_size: usize,
 ) -> Result<(String, Value)> {
     let discoverable = || w.run["refresh_base_call_id"].is_string() || discovery::enabled(dir);
     let (id, kind) = match name {
@@ -166,11 +168,12 @@ pub async fn top(
             (native.unwrap_or(""), "direct")
         }
     };
-    let entry = app.db.record_call(
-        w,
-        "tool_call",
-        json!({"call_key":key,"tool_id":id,"arguments":args,"entry":kind,"directory":dir}),
-    )?;
+    let mut request =
+        json!({"call_key":key,"tool_id":id,"arguments":args,"entry":kind,"directory":dir});
+    if batch_size > 1 {
+        request["batch_size"] = json!(batch_size);
+    }
+    let entry = app.db.record_call(w, "tool_call", request)?;
     let cid = s(&entry, "id")?.to_owned();
     let output = if done(&entry) {
         result_of(&entry)
@@ -435,14 +438,19 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             "search_notes"=>Ok(json!(app.notes.search(sid,args["keyword"].as_str(),args["cursor"].as_str(),args["limit"].as_u64().unwrap_or(20) as usize)?)),
             "read_note"=>{
                 let options: NoteReadOptions = serde_json::from_value(args.clone())?;
-                referenced_note(app,owner,sid,s(args,"note_ref")?,options).await
+                // Code Mode members share the originating provider batch.
+                let parent = call["parent_id"].as_str().map(|p| app.db.get(owner, "tool_call",p)).transpose()?;
+                let batch = parent.as_ref().unwrap_or(call)["batch_size"].as_u64().unwrap_or(1) as usize;
+                let allowance = context::context_limit(&w.run["agent_snapshot"]) as usize / 8 / batch;
+                let budget = allowance.saturating_sub("Stored tool result: ".len());
+                referenced_note(app,owner,sid,s(args,"note_ref")?,options,budget).await
             }
             _=>{
                 let mut ctx=json!({"agent_id":agent,"session_id":sid,"run_id":w.run["id"],"tool_call_id":call["id"]});
                 if let Some(r)=args["note_ref"].as_str(){
                     app.catalog.authorize(owner,false,agent,"read_note",&snapshot).map_err(anyhow::Error::msg)?;
                     // Existing Lua plugins receive the exact text (within the configured read budget).
-                    ctx["note"]=referenced_note(app,owner,sid,r,NoteReadOptions{full:true,..Default::default()}).await?;
+                    ctx["note"]=referenced_note(app,owner,sid,r,NoteReadOptions{full:true,..Default::default()},usize::MAX).await?;
                 }
                 let cid=s(call,"id")?;
                 let tracked=tool["effectful"]==true || tool["source"]=="mcp" || matches!(id,"plugins.install"|"plugins.set_enabled"|"settings.update");
