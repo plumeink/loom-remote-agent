@@ -1,8 +1,8 @@
 # Loom Remote Agent
 
-Loom Remote Agent 的项目目标是管理 Agent 和上下文，RA 保留管理自身资源和上下文的内置工具，外部工具和执行环境统一通过 OI 接入。具体设备、应用和工作区的绑定归 OI。[项目目标、职责边界与迁移差距](docs/spec/goals/project.md) · [目标架构：内嵌 OIC SDK 双向接入 OIS](docs/spec/architecture/oi-integration.md)
+Loom Remote Agent 的项目目标是管理 Agent 和上下文，RA 保留管理自身资源和上下文的内置工具，外部工具和执行环境统一通过 OI 接入。具体设备、应用和工作区的绑定归 OI。[项目目标、职责边界与迁移差距](docs/spec/goals/project.md) · [内嵌 OIC SDK 双向接入 OIS](docs/spec/architecture/oi-integration.md)
 
-服务以 Session 保存连续对话，以 Run 承接一次交办。HTTP 客户端可以创建 Agent、提交消息、查询模型与工具调用，重连后读回原结果。[首版范围与验收标准](docs/spec/goals/v1.md) · [按用户身份验收](docs/acceptance/README.md)
+服务以 Session 保存连续对话，以 Run 承接一次交办。HTTP 客户端可以创建 Agent、提交消息、查询模型与工具调用，重连后读回原结果。[现行规范](docs/spec/README.md) · [部署与初始化](deploy/README.md) · [跨仓验收](docs/acceptance/core-oi.md)
 
 完整部署见[组合启动与复用已有 OIS](deploy/README.md)，包含 Docker Compose、平台发行脚本和首次登录。跨仓库的 [Core、OI 与 Remote Agent 联验](docs/acceptance/core-oi.md) 覆盖旧 HOME、设备重连、权限、浏览器和多副本接手。
 
@@ -41,13 +41,13 @@ cargo run --locked
 
 点击 Agent 右侧的「+」，或在尚无会话时直接发送消息、点击「运行」，都会自动使用该 Agent 的默认项。默认项为空时可直接对话。只有已选项目不可用或读取失败时，才会提示重新选择或重试。
 
-点击聊天输入框下方的工作区与服务即可多选或全部清空。首条消息发出前保存的选择优先于默认项。已有会话的调整从下一次运行生效，不影响其他会话或 Agent 默认设置。
+点击聊天输入框下方的工作区与服务即可多选或全部清空。首条消息发出前保存的选择优先于默认项。已有会话的调整从下一次运行生效，不影响其他会话或 Agent 默认设置。在途 Run 仅刷新已选工具目录，原生声明保持稳定。可调用 [`refresh_context`](docs/spec/reference/agent-management.md#refresh-context) 并指定 `scopes: ["tools"]`。
 
 每个工作区用独立的工具名前缀区分执行位置。同一项目的 Shell、文件和项目 Skill 共享项目根，进程的实际权限由 OI 侧的操作系统账户或容器控制。详见[工作区目标和验收](docs/spec/goals/oi-http-workspaces.md)。
 
 本机随装方式见 [本机工作区](deploy/local-workspace/README.md)。预配置的 RA 使用 `LOOM_OI_LOCAL_URL`、`LOOM_OI_LOCAL_INSTANCE_ID` 和 `LOOM_OI_LOCAL_WORKSPACE_TOKEN` 在启动时连接指定的回环 OIS。多个管理员账号共用一个 RA 时，另设 `LOOM_OI_LOCAL_OWNER` 指定工作区所属账号。令牌只保存在服务器端。RA 本身不启动 Shell，也不直接读写项目目录。
 
-若工作区列表为空，检查 Host 是否在线、执行 Service 是否有可用成员，以及当前账号和 Agent 的授权范围。旧版 OIS 仍可用[手工配置](docs/spec/reference/oi-http-workspaces.md#legacy-selection)。
+若工作区列表为空，检查 Host 是否在线、执行 Service 是否有可用成员，以及当前账号和 Agent 的授权范围。排查历史单选数据见[迁移说明](docs/spec/reference/oi-http-workspaces.md#legacy-selection)。
 
 新建 Agent 时默认使用线条猫的二次元头像。新建和「Agent 设置 → 基本信息」里都可以从线条猫、线条狗、线条羊和线条狮子中选择，每个形象都有带帽领的二次元头像和纯头像的豆豆眼版本。切换动物会同步预览全身立绘，切换画风只换头像。保存后侧栏、会话和管理总览会显示同一头像。旧头像和未设置头像的 Agent 会固定显示一款新头像，浏览时不会改写配置。
 
@@ -82,7 +82,7 @@ Lua 插件在 `loom.register_tool({...})` 的同一张工具声明表中设置 `
 
 ### 接入 Loom OI
 
-原生配对后，HTTP 用于发现、配对和目录。工具调用和工作区管理通过内嵌 OIC SDK 与 Core 的定向命令和回执传输。旧的 HTTP 连接可继续使用。已发出的原生请求不会因超时改走 HTTP。需要运行 Lua 程序时，在获准的 OIC 上部署 Code Mode，执行器的权限、Service 清单和宿主内置工具分别控制。已有直连 MCP 工具需要通过 OIS Service 接入。
+原生配对后，HTTP 用于发现、配对和目录。工具调用和工作区管理通过内嵌 OIC SDK 与 Core 的定向命令和回执传输。尚未建立原生绑定时的 HTTP 路径见[调用边界](docs/spec/architecture/oi-integration.md)。已发出的原生请求不会因超时改走 HTTP。需要运行 Lua 程序时，在获准的 OIC 上部署 Code Mode，执行器的权限、Service 清单和宿主内置工具分别控制。已有直连 MCP 工具需要通过 OIS Service 接入。
 
 管理员登录后，工作台会查找 **RA 所在机器** 的 OIS，发现后点「一键连接」。其他地址从「OI 连接 → 连接 Loom OI」输入 URL。公开的 Service 可以直接发现。受保护的 Service 由 OIS 管理员在 OIS 授权页核对验证码、选择范围。连接完成后，点普通 Service 的「连接到 Agent」绑定工具集。旧连接沿用原配置。自定义本机端口可为 RA 设置 `LOOM_OI_LOCAL_URL`。[连接、发现及授权接口](docs/spec/reference/oi-http-workspaces.md#首次接入与多个-ois)
 
@@ -127,7 +127,7 @@ Run 在受理事务中把同一 Agent 当前的基础事件固定为 `Run.system
 
 ## 工具回执和推荐权限
 
-单个 HTTP JSON 请求体上限为 12 MiB。文本工具结果默认超过 8 KiB 就写入 HOME 下的 Note，可用 `LOOM_NOTE_THRESHOLD` 调整。模型调用 `read_note` 默认取前 100 行、最多 8 KiB，可用 `next_cursor` 续页。已知关键词时用 `grep` 在正文里定位，每页默认 10 处命中。显式请求全文（`full: true`）或精确行区间受 `LOOM_NOTE_READ_BUDGET` 限制，默认 64 KiB。[Note 工具契约](docs/spec/reference/contracts.md#notes)
+单个 HTTP JSON 请求体上限为 12 MiB。文本工具结果默认超过 8 KiB 就转存为所属 Session 的 [Note](docs/spec/reference/home.md#persistence)，可用 `LOOM_NOTE_THRESHOLD` 调整。模型调用 `read_note` 默认取前 100 行、最多 8 KiB，可用 `next_cursor` 续页。已知关键词时用 `grep` 在正文里定位，每页默认 10 处命中。显式请求全文（`full: true`）或精确行区间受 `LOOM_NOTE_READ_BUDGET` 限制，默认 64 KiB。[Note 工具契约](docs/spec/reference/contracts.md#notes)
 
 下述 CI 接口用于旧任务回执。原生 OI 调用只接受来自原对端的 Core 回执。
 
@@ -153,7 +153,11 @@ python tests/acceptance_bus.py -v
 
 `DEEPSEEK_API_KEY` 由测试终端的环境提供。测试产物包括每个断言组的结论、可执行文件摘要和脱敏的 HTTP 取证记录。输入框客户端例子在 [examples/composer.mjs](examples/composer.mjs)，上层只在用户点击发送后走正常投递。详细结果见[第一期验收记录](docs/acceptance/results-v1.md)。
 
-本期跨仓联验使用独立 HOME、本机模型夹具、真实 OIS、OIC 和四个已构建的 App。Windows 上从可截图的用户会话运行。将下列环境变量指向对应二进制、App 清单和本地 Playwright 安装目录。测试会在临时目录管理 Service、读取 Skill、截图并验证图片已经送达模型，最后撤下 Service。带 `--browser` 时还会用 Chromium 在页面绑定工具和核对 ToolCall。
+当前发布按 [Core、OI、RA 联验手册](docs/acceptance/core-oi.md)验证原生配对、工具回执和多副本恢复，已采集的证据见[联验记录](docs/acceptance/core-oi-results.md)。
+
+### 历史夹具和专项回归
+
+仅历史 MCP 和本地执行器测试使用 `legacy-fixtures` 调试构建，部署使用默认特性。旧工作区脚本使用独立 HOME、本机模型夹具、真实 OIS、OIC 和四个已构建的 App。Windows 上从可截图的用户会话运行。将下列环境变量指向对应二进制、App 清单和本地 Playwright 安装目录。测试会在临时目录管理 Service、读取 Skill、截图并验证图片已经送达模型，最后撤下 Service。带 `--browser` 时还会用 Chromium 在页面绑定工具和核对 ToolCall。
 
 ```powershell
 python tests/oi_workspace_e2e.py --ois $env:OIS_BIN --oic $env:OIC_BIN --management $env:OI_MANAGEMENT_MANIFEST --skills $env:OI_SKILLS_MANIFEST --capture $env:OI_COMPUTER_USE_MANIFEST --filesystem $env:OI_FILESYSTEM_MANIFEST --browser

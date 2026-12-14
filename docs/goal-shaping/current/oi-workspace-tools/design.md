@@ -2,7 +2,7 @@
 
 ## 从设备接入到直接使用
 
-**已确认目标，待实现与联验。** OI 独立交付。RA 提供手动安装脚本和 Docker Compose，可组合部署 OI 或接入已有 OIS。默认组合由发行程序准备首个可用的 Code Mode 执行器和本机 Workspace Bundle，RA Server 无须托管这些进程。
+OI 独立交付。RA 提供手动安装脚本和 Docker Compose，可组合部署 OI 或接入已有 OIS。默认组合由发行程序准备首个可用的 Code Mode 执行器和本机 Workspace Bundle，RA Server 无须托管这些进程。
 
 - 另一台设备只需安装 OIC，指定 OIS 并确认管理范围。独立 OIC 内置 `oic` 管理 App，OIS 按批准范围自动发布该 Host 的管理 Service。没有 Registry、Shell 或工作区时，获准的 Agent 也能通过它从可信地址安装第一个应用。Registry 按需配在目标机。
 - 用户明确要求安装并使用时，展示一次完整计划。已有授权覆盖时自动执行，否则由有权者确认相应差额。OIC 可按应用声明代申请发布，OIS 核对真实登记、发布权和消费权。RA 按批准范围把实际成员纳入指定 Agent 的可用范围，只自动选入发起 Session，不改默认值、其他会话或其他 Agent。仅安装或发现不能代替使用授权。
@@ -30,4 +30,4 @@ Agent 查看或调整自己的配置使用 RA 内置 `loom.self`。需要管理�
 
 ## 已有接入
 
-已上线的按 Host 准备固定项目、Session 单选和手工登记方式见[兼容路径](../../../spec/reference/oi-http-workspaces.md#legacy-selection)。已有 MCP 连接、用户自建 Service 及 `loom-oi` 管理能力继续按原配置使用。[首轮目标与记录](../../../spec/goals/oi-workspace-tools.md) · [封板快照](../../archive/oi-workspace-tools/2026-11-24-service-toolsets/design.md)
+[升级核对](../../../spec/reference/oi-http-workspaces.md#legacy-selection)只描述已有部署的识别和迁移约束。首轮[按 MCP 登记工具集](../../archive/oi-workspace-tools/2026-11-24-service-toolsets/design.md)已归档。新连接按 OIS 的授权目录与固定来源接入，不能从旧名称或绑定推导额外权限。

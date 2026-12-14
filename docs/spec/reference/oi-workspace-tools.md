@@ -1,6 +1,6 @@
-# 从 OI Service 登记 Toolset
+# 从 OI Service 登记 Toolset（历史 MCP 配置）
 
-本页保留早期 MCP 接入契约及当时的实跑示例。下文的绑定、工具可见性与命名适用于该版配置。HTTP 连接见[现行工作区与迁移](oi-http-workspaces.md#legacy-selection)，后续装配见[工作区和普通 Service 多选](oi-http-workspaces.md#selection)。
+下文仅记录早期 MCP 夹具及当时的实跑示例。发行构建请按[首次接入](oi-http-workspaces.md#首次接入与多个-ois)、[多选与装配](oi-http-workspaces.md#selection)和[原生调用](../architecture/oi-integration.md)配置。
 
 官方 `internal-tools` 插件的每个实例连接一套 OIS。同一套 OIS 可以在不同 Service 中发布一台或多台 Host 的能力。Agent 选择 Service 对应的 Toolset，实际工具身份按实例、Service 和成员定位。本期联验使用 loom-oi 的 `9efec9d`，该版本的 OIS 会在实际派发时校验 MCP 调用携带的固定来源。[目标与验收](../goals/oi-workspace-tools.md) · [现有工具来源契约](tool-sources.md)
 
@@ -33,7 +33,7 @@ grants:
 
 包的声明及入口位于 `packages/internal-tools/1.0.0/plugin.yaml` 和 `plugin.lua`。启用实例后，宿主默认每 30 秒同步。目录身份用于枚举 Service。读取工具签名和执行调用优先取 `service_credentials[service_id]`，其余 Service 使用 `consumer_credential_ref`。上例中的引用 `oi-directory` 从宿主环境变量 `LOOM_MCP_CREDENTIAL_OI_DIRECTORY` 解析。请给执行同步与调用的进程配置相应环境变量。
 
-使用旧版 MCP 目录的管理员可从「OI 连接 → 兼容旧版 OIS」填写本文的目录和凭据设置。新版连接只填 OIS 地址，详见[本机发现和 URL 接入](oi-http-workspaces.md#首次接入与多个-ois)。普通 Service 可从卡片绑定给 Agent。工作区的管理与执行入口按[用途声明](oi-http-workspaces.md#catalog)分别处理。
+旧版目录凭据仅供隔离夹具回归。现行入口填写 OIS 地址，按[用途声明](oi-http-workspaces.md#catalog)区分管理和执行 Service。
 
 同一流程的 API 是 `POST /api/plugins` 创建实例，`PATCH /api/settings/oi-office` 保存设置，`POST /api/plugins/oi-office/refresh` 发起同步，再通过 `GET /api/plugins/oi-office/discovery` 读取各 Service 的 `ready`、成员、错误及 Agent 命名冲突。绑定使用既有的 Agent PATCH，同时更新上例中的授权和工具集选择。Agent 详情也能核对结果。
 

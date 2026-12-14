@@ -21,8 +21,8 @@
 | Message list | 某次模型调用使用的有序输入。从当前 Session 选定的 Event、工具结果、图片等材料组装而成。需要重用的材料和版本可被引用，每次组装允许编辑和排序。 |
 | Section | 由插件贡献并维护的一段系统指令，可注册、刷新和撤出。Agent 的基础指令与适用的 sections 共同形成生效的 system prompt。 |
 | 分支与压缩 | 分支以子 Session 从既有位置独立继续；压缩产物表示一段已选历史。两者都需保留来源关系，原调用的执行与等待仍由其原 Run 承接。 |
-| Tool、Toolset、Skill | Tool 是有参数与结果的可调用操作。工具集组织工具与共用说明。Skill 通过简介和按需读取正文实现渐进式披露，可由工具或插件提供。MCP 是工具接入方式。 |
+| Tool、Toolset、Skill | Tool 是有参数与结果的可调用操作。工具集组织工具与共用说明。Skill 通过简介和按需读取正文实现渐进式披露，可由工具或插件提供。外部能力由 OI 发布。 |
 | 插件包、实例、Settings、ctx | 包版本提供可安装的实现和配置声明。实例选定某一包版本，拥有自己的设置和具名资源。宿主为一次调用构造 ctx，传入身份、作用范围和已生效的配置。 |
 | HOME 与资源修订 | HOME 是一个服务实例的持久目录。Agent、部署者提供的独立 Tool 和 Dispatch 等均可独立维护。一次生效修订标识通过校验的定义及其引用脚本，调用记录可据此还原执行时所用的内容。[HOME 资源规范](../reference/home.md) |
 
-**能力装配。** 部署者的独立 Tool、插件随包工具和 MCP 工具共用注册表，Agent 按稳定 ID 选择。按需开启是候选机制，长期绑定归 Agent，临时开启记录归 Run。包安装、实例启用和当前 Run 的工具可见性各有独立含义。随包文档与工具目录的接口见[技术参考](../reference/contracts.md)。
+**能力装配。** Agent 绑定内置工具、独立 Tool、插件工具和 OI Service，Session 在授权范围内选取工作区与 Service。Run 固定调用依据，可在推理边界[刷新当前上下文](../reference/agent-management.md#refresh-context)。安装、授权、选择和实际可调用性分别验证。[工作区与 Service](../reference/oi-http-workspaces.md)

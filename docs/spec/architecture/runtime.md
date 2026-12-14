@@ -1,8 +1,8 @@
 # 云端执行架构
 
-本页描述首版运行架构。宿主默认通过 SQLite 本地总线分发已提交的事实，部署方也可选择 Redis Streams。下文的 worker 负责推进 Run；工具的执行环境和接入路径遵循[项目目标与职责边界](../goals/project.md)。
+宿主默认用 SQLite 本地总线分发已提交事实，集群使用 PostgreSQL 共享业务状态与资源、Redis Streams 分发事件。worker 推进 Run，外部动作统一经 OI。[存储与启动条件](../../../README.md#事件总线与部署)
 
-**目标架构。** RA 内嵌 Core 承接通用事件、订阅和插件运行机制，保留宿主定义的扩展点、Delivery、Run 与工作队列。下文[本地总线](#event-distribution)在同一部署内分发事实。跨部署由内嵌 OIC SDK 复用 Core，按 [OIS 统一协议](oi-integration.md)收发命令、回执和获准事实。两种范围各自维护身份、授权和进度。
+**通信范围。** RA 内嵌 Core 承接通用事件、订阅和插件运行机制，保留宿主定义的扩展点、Delivery、Run 与工作队列。下文[本地总线](#event-distribution)在同一部署内分发事实。跨部署由内嵌 OIC SDK 复用 Core，按 [OIS 统一协议](oi-integration.md)收发命令、回执和获准事实。两种范围各自维护身份、授权和进度。
 
 <a id="worker-pool"></a>
 
@@ -15,7 +15,7 @@
 | API 入口 | 受理交办、补充和取消，按相应事务持久登记业务状态、Event 和待发布记录后即可返回受理结果。查询从已提交的状态读取。 |
 | 事件分发 | 本地适配器直接消费已提交的事务发件箱。Redis 适配器由后台发布器从同一发件箱向 Stream 转发事实，故障恢复后补发。 |
 | 执行池 | worker 是提供执行能力的 Loom 进程。同一逻辑订阅下的多个 worker 作为同一消费组的成员领取事件，按原 Run 的状态执行已就绪的一步。其他独立订阅各有消费进度。 |
-| 共享状态与文件 | 所有执行进程能读写同一份权威状态，能取得原调用固定的插件与脚本修订，并能通过授权读取同一份 Note 或其他产物。跨机器部署的目标是共享 PostgreSQL 与持久产物存储。[HOME 持久化约定](../reference/home.md#persistence) |
+| 共享状态与文件 | 所有执行进程能读写同一份权威状态，能取得原调用固定的插件与脚本修订，并能通过授权读取同一份 Note 或其他产物。跨副本部署共享 PostgreSQL 与持久产物存储。[HOME 持久化约定](../reference/home.md#persistence) |
 
 worker 可在并发额度内同时处理多个 Run。等待 CI 最终报告或用户批准时，宿主持久登记所等对象并释放执行名额；回执到达后可由任一 worker 接续。在模型请求等待网络响应期间，进程可处理其他已就绪工作。不同 Run 可并行推进；同一 Run 按版本和原等待提交下一步，重投只形成一次有效决定，独立 ToolCall 仍可并行。
 
@@ -25,7 +25,7 @@ worker 可在并发额度内同时处理多个 Run。等待 CI 最终报告或�
 
 ## 多 Pod 访问同一套 WebUI
 
-**本次交付目标，待实现。** 多个 RA Pod 以同一逻辑部署接入 PostgreSQL 和 Redis，共用[同一份 Core 状态](oi-integration.md#storage)，各自保留进程身份。可用同一镜像同时提供 API 和执行能力，也可独立扩容执行池。负载均衡只向就绪的 WebUI/API 副本分配浏览器请求。纯 worker 不接浏览器流量。[验收](../goals/project.md#multi-pod-tests)
+多个 RA Pod 以同一逻辑部署接入 PostgreSQL 和 Redis，共用[同一份 Core 状态](oi-integration.md#storage)，各自保留进程身份。可用同一镜像同时提供 API 和执行能力，也可独立扩容执行池。负载均衡只向就绪的 WebUI/API 副本分配浏览器请求。纯 worker 不接浏览器流量。[验收](../goals/project.md#multi-pod-tests) · [三进程实测与边界](../../acceptance/core-oi-results.md#故障恢复与隔离)
 
 **初始化按部署执行。** 并发启动时，实例协调数据库迁移、初始资源写入及首次接入。已完成的步骤按共享记录复用，接手先核对上次结果，只补缺项。扩容只加载已有身份、授权和生效修订，不能重复配对、重建已删除的默认资源或用镜像文件覆盖配置。单机沿用原 HOME 和 SQLite。两种模式接入原生 OIS 时都需要 Redis。
 
@@ -33,12 +33,12 @@ worker 可在并发额度内同时处理多个 Run。等待 CI 最终报告或�
 
 **一次对话可以跨越多个副本。** A 接收用户消息，在一个事务内保存交办、运行状态与待发记录。B 取得 Run 的执行租约并持续提交输出。C 校验当前用户后按游标读出已提交的内容并提供 SSE。停止或审批可由任一 API 副本提交，由执行方依据同一份状态处理。浏览器连接断开时重连补读，执行租约不随浏览器连接转移。
 
-| 范围 | 现有实现与迁移要求 |
+| 范围 | 副本间必须保持的行为 |
 | --- | --- |
-| 数据与登录 | [运行库](../../../src/store.rs)、[资源目录](../../../src/catalog/store.rs)与[配对存储](../../../src/api/oi_connect/state.rs)都有直接访问本地 SQLite 的路径。多 Pod 需统一接入共享存储，妥善保护凭据。各副本按一致的账号、权限和配置版本校验[浏览器会话](../../../src/api/webui_session.rs)，本机配置未就绪时不能误撤销全局登录。 |
+| 数据与登录 | [数据库适配](../../../src/database.rs)按部署选择 SQLite 或 PostgreSQL，供[运行库](../../../src/store.rs)、[资源目录](../../../src/catalog/store.rs)与[配对存储](../../../src/api/oi_connect/state.rs)使用。多副本设置相同的 `LOOM_DATABASE_URL` 与 `LOOM_NAMESPACE`，按一致的账号、权限和配置版本校验[浏览器会话](../../../src/api/webui_session.rs)。 |
 | 消息和执行权 | 同一 Session 的并发变更需要按版本或事务排定顺序。领取 Run、回复任务及定时触发必须支持多写者竞争。数据库提交时校验有效租约，停止、接管和迟到写入有明确先后。一次外部调用沿原标识核对，不能仅凭租约失效判断未执行。 |
 | 实时输出 | 保留 [Run 输出记录](../../../src/store/stream.rs) 和 [SSE 游标](../../../src/api/stream.rs)。按 Run 与执行尝试识别文本，游标只推进到连续可见的位置。通知用于唤醒读取，遗漏通知后仍能从库中补读。模型请求中断时按尝试和已提交结果恢复，不能承诺续接原生成连接。 |
-| 资源文件 | 定义、插件包、设置和脚本按部署写入 PostgreSQL，副本按修订读取。Agent 经 OIS 访问 [Filesystem · RA HOME](../reference/home.md#ra-home)，WebUI 经 API 进入相同资源服务。两条路径都核对资源权限与期望修订。其他副本也能以原引用按权限取回图片和 Note。 |
+| 资源文件 | 定义、插件包、设置和脚本按部署写入 PostgreSQL，副本按修订读取。内置自我管理、WebUI/API、授权的管理 Service 和按需发布的 [RA HOME 维护入口](../reference/home.md#ra-home)共用资源服务，均核对权限与期望修订。其他副本也能以原引用按权限取回图片和 Note。 |
 | 副本生命周期 | 接流量前核验存储版本、必要配置和 WebUI 资源。滚动退出时停止领取新任务，允许连接重建和未完成工作接管。后台 OIS 同步及首次引导按逻辑连接协调，不能将各 Pod 的回环地址当成同一台工作区主机。 |
 
 ## 从收到消息到发起推理
@@ -82,7 +82,7 @@ flowchart TD
 
 ## 并行、长等待和恢复
 
-下图沿用首版实现，将 Code Mode 和宿主分派合并表示。迁移后由 [`code-mode` OIApp 执行程序](oi-integration.md#code-mode)，RA 保留父子调用记录、授权和 Run 等待。
+[`code-mode` OIApp](oi-integration.md#code-mode)执行模型提交的程序，子调用回到 RA 复核权限，再按已绑定的来源派发。下图省略 OIS 每一跳的传输。
 
 第一轮模型通过 Code Mode 并行查配置和跑测试。测试工具承诺返回报告，因此“已受理”只是进度。哪个结果先到，由调用 ID 决定存放位置。
 
@@ -90,21 +90,26 @@ flowchart TD
 sequenceDiagram
     participant R as 云端 Run
     participant M as 模型
-    participant C as Code Mode 与宿主分派
+    participant C as OI 执行器
+    participant D as RA 委托派发
     participant T as 工具实现
     R->>M: 第一轮，分析构建失败
     M-->>R: 请求并行查配置和跑测试
-    R->>C: 登记外层调用
+    R->>C: 登记外层 ToolCall 并委托程序
     par 子调用 A
-        C->>T: 跑测试
+        C->>D: 子调用 A
+        D->>T: 复核授权后跑测试
     and 子调用 B
-        C->>T: 查配置
+        C->>D: 子调用 B
+        D->>T: 复核授权后查配置
     end
-    T-->>C: A 已受理，返回作业标识
-    T-->>C: B 完成，返回配置
-    C->>R: 交回等待，保存 B 和 A 的关联
+    T-->>D: A 已受理，返回作业标识
+    T-->>D: B 完成，返回配置
+    D-->>C: 返回已完成的子结果 B
+    D->>R: 保存 B 和等待中的 A 与父调用的关联
     Note over R,C: 释放 worker；其他 worker 可读取等待记录
-    T-->>C: A 稍后完成，返回测试报告
+    T-->>D: A 稍后完成，返回测试报告
+    D-->>C: 返回子结果 A
     C-->>R: 按原调用收齐结果，完成外层调用
     R->>M: 第二轮，带报告与配置推理
     M-->>R: 返回待交付结论
@@ -195,7 +200,7 @@ Run 要保存已处理的输入、下一步获准执行的动作和等待的对�
 
 ## Rust 宿主与 Lua 插件
 
-下表中的加载和工具接入说明首版实现。目标架构由 Core 承载受限插件运行库，RA 定义并适配原注册接口。查询和维护 RA 自身状态、上下文及获准资源的[内置工具](../reference/contracts.md#builtin-tools)由 RA 处理。访问项目文件、运行命令、调用外部应用和执行模型提交的程序统一经 OI。迁移要保持[既有插件与调用记录可接续](oi-integration.md#共用-core-时的兼容边界)。
+Rust 宿主通过[插件适配](../../../src/catalog/lua.rs)接入 Core 的受限 Lua 运行库。RA 定义扩展点、授权与[内置工具](../reference/contracts.md#builtin-tools)，通过 OI 访问项目文件、运行命令、调用外部应用和执行模型提交的程序。[旧 HOME 与插件接续](oi-integration.md#共用-core-时的兼容边界)
 
 宿主装配 Agent 时读取已应用的定义。受理 Run 时按顺序绑定 `instructions.owner` 和 `instructions.self`，后续编辑由下个 Run 自动采用。当前 Run 可按[刷新规则](#run-tool-refresh)采用新指令、更新获准工具和 Skill 索引。从模板创建时，按各消费插件实例声明的 `agent_config_schema` 校验属于该实例的配置，随新 Agent 的修订保存。运行时只把该 Agent 修订中属于本次插件实例的值交给它的 `ctx.agent_config`。实例 Settings 保持自己的作用域与生效修订。Run 保留受理时的 Agent 修订及绑定依据，ModelCall 留存当轮实际输入与工具目录，ToolCall 固定本次工具的执行者、修订和配置。替换 worker 后沿原调用恢复，派发前仍检查当前授权。插件随包工具和从 HOME 装载的独立工具走相同的执行路径。[模板与配置归属](../reference/home.md#agent-templates) · [模板验收](../goals/v1.md#agent-template-acceptance)
 
@@ -204,9 +209,9 @@ Run 要保存已处理的输入、下一步获准执行的动作和等待的对�
 | 所有者 | 负责的操作 |
 | --- | --- |
 | Rust 宿主 | 管理 Run 状态及重入、授权、持久记录、定向投递和回执关联。模型执行器与工具分派器按本次绑定调用实现。 |
-| 插件加载器 | 通过 `PluginProvider` 加载和调用扩展。本期使用 `LuaPluginProvider` 在 Rust worker 内运行 Lua，转换宿主类型与 Lua 值。 |
+| 插件加载器 | 在 Rust worker 内用 Core 的 `plugin::vm`、`builder` 和 `initialize` 建立受限环境，RA 适配登记、配置和类型转换。 |
 | 扩展与默认实现 | 插件可消费事件、参与上下文组装和模型调用、提供工具或工具来源、维护 section，并声明 Settings 与对外 REST 路由。宿主提供默认执行路径。 |
 | 一次插件调用 | 宿主把调用相关身份、作用域、已生效的插件配置及获准使用的接口交给 `ctx`。模型或外部调用方提供业务参数。 |
-| 工具调用 | Code Mode 可调用当轮获准的业务工具。`direct` 为同一工具增加模型原生入口。两条路径共用逻辑 Tool ID、宿主授权、执行者绑定和回执处理，每次调用各有独立 ToolCall。MCP 通过 Lua 插件接入同一工具体系。 |
+| 工具调用 | Code Mode 可调用当轮获准的业务工具。`direct` 为同一工具增加模型原生入口。两条路径共用逻辑 Tool ID、宿主授权、执行者绑定和回执处理，每次调用各有独立 ToolCall。第三方 MCP 工具须从 OI Service 接入。 |
 
 自我管理、跨 Agent 管理与插件开发分别授权。当前 Agent 通过内置工具维护自己的定义，通过 [OI 管理入口](oi-integration.md#ra-management)操作其他获准目标。插件开发按版本核对指南并通过真实调用验证。Run 内按需开启、文档注册的具体接口、工具命名和订阅映射仍可在实现时细化。[Agent 操作契约](../reference/contracts.md#agent-操作-harness)

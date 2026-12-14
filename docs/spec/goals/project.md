@@ -22,13 +22,14 @@ Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下�
 | 模型请求调用工具后怎么办？ | Remote Agent 登记 ToolCall，保存工具身份、参数、授权范围与调用标识。内置工具按宿主权限处理，外部调用通过 OI 提交。它按回执推进、等待或结束 Run，并负责把结果或结果引用放回正确的对话。恢复外部调用时沿原请求向 OI 核对已知状态。 |
 | 操作实际在哪里、怎么执行？ | OI 通过 Service 发布 Action，在自身或获授权的受控端执行，也可接入第三方工具。OIS 核验通用授权、登记与绑定。Workspace OIApp 管理项目和实例映射，RA 插件按契约装配工具。凭据、文件系统、进程、命令、沙箱和执行侧恢复由执行端管理。Agent 可另获授权[远程装包](../reference/oi-http-workspaces.md#package-manager)，RA 不承担安装分发。 |
 | 外部应用如何管理或交办？ | RA 通过内嵌 OIC SDK 登记获准开放的 Action。OIS 按授权发布 Service。RA 复核操作和目标，处理资源变更或可靠收件。`call_agent` 交给目标选会话，`send_message` 指向获准的已有会话。 |
+| 谁实际发起调用，能代表谁？ | [目标设计](../architecture/oi-integration.md#actor-identity)采用 Core 的主体引用。RA 核实实际行为主体、资源归属和当前委托，按具体操作授权。允许代理发言不授予对方的工具、会话或管理权限。 |
 | 怎样可靠通信和运行插件？ | RA 嵌入 Loom Core，使用其事件与插件机制。OIC SDK 按 OIS 协议完成双向接入，复用同一份 Core 实例。订阅、归属与重投由 Core 管理，完成条件由宿主解释。 |
 | 谁保存运行与投递状态？ | RA 维护业务表，Core 维护内部表和迁移。嵌入时沿用 RA 的本地事务，业务变更和相应投递记录一起提交或回滚。[存储与部署条件](../architecture/oi-integration.md#storage) |
 
 ## 设计判据
 
 1. **按操作对象划分工具。** [内置工具](../reference/contracts.md#builtin-tools)处理工具搜索与刷新、Note、会话历史、Goal 和用户交互，按 RA 自身权限校验。使用这些能力无需对外发布 Agent。将同一资源开放给外部调用者时，另行通过 OI 发布获准的入口。
-2. **外部执行统一接入。** 设备工具、第三方 MCP、操作外部环境的脚本和插件经 OI 接入。`code_exec` 是固定的模型入口，程序由获准的执行器运行。RA 通过 HTTP 发现、配对和读取授权目录。原生调用经 OIC SDK 和 Core 直连所选 OIS 的 Redis Streams，旧 HTTP 调用沿用兼容路径。[多 OIS 与 Session 工具](oi-http-workspaces.md)
+2. **外部执行统一接入。** 设备工具、第三方 MCP、操作外部环境的脚本和插件经 OI 接入。`code_exec` 是固定的模型入口，程序由获准的执行器运行。RA 通过 HTTP 发现、配对和读取授权目录。原生调用经 OIC SDK 和 Core 直连所选 OIS 的 Redis Streams，仅有 HTTP 接入的存量部署在派发前确定传输方式，已发请求不得改道重试。[多 OIS 与 Session 工具](oi-http-workspaces.md)
 3. **执行环境由 OI 解释。** 工具结果可以含路径、作业号或设备引用，Remote Agent 可以按原样记录和展示。要使用这些引用，仍通过 OI 调用。即使服务与受控端部署在同一台机器，也采用同一条调用路径。
 4. **两个方向独立授权。** 只使用外部工具时无需发布 Agent。对外开放某个入口时，无需另装独立 OIC 或让 OIS 理解会话语义。[统一接入架构与双向时序](../architecture/oi-integration.md)
 
@@ -38,9 +39,9 @@ Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下�
 
 <a id="deployment-tests"></a>
 
-## 部署与首次使用验收（目标，待实现）
+## 部署与首次使用验收
 
-RA 的发行程序可部署 OI 与 RA，也可只部署 RA 并复用独立 OIS。RA Server 专注运行与上下文。参见[部署顺序与组件归属](../architecture/oi-integration.md#deployment)。
+RA 的发行程序可部署 OI 与 RA，也可只部署 RA 并复用独立 OIS。RA Server 专注运行与上下文。参见[部署顺序与组件归属](../architecture/oi-integration.md#deployment)。[部署手册](../../../deploy/README.md) · [跨仓实测与未覆盖项](../../acceptance/core-oi-results.md)
 
 | 环境与操作 | 通过条件 |
 | --- | --- |
@@ -57,9 +58,9 @@ RA 的发行程序可部署 OI 与 RA，也可只部署 RA 并复用独立 OIS�
 
 <a id="multi-pod-tests"></a>
 
-### 本次目标 · 多 Pod 共用一套 RA
+### 多 Pod 共用一套 RA
 
-**待实现与联验。** 同一逻辑部署运行多个 RA Pod，共用 PostgreSQL 与 Redis。通过同一个 WebUI 域名访问任一健康的 API 副本，无需粘性会话。验收时至少启动 A、B、C 三个对外提供 WebUI 的副本，强制切换请求去向，并核对实际接入和执行实例。仅启动多个 worker 不足以验证这一目标。[运行边界与现有差距](../architecture/runtime.md#multi-pod)
+同一逻辑部署运行多个 RA Pod，共用 PostgreSQL 与 Redis。通过同一个 WebUI 域名访问任一健康的 API 副本，无需粘性会话。验收时至少启动 A、B、C 三个对外提供 WebUI 的副本，强制切换请求去向，并核对实际接入和执行实例。仅启动多个 worker 不足以验证这一目标。[运行边界与现有差距](../architecture/runtime.md#multi-pod)
 
 | 操作 | 通过条件 |
 | --- | --- |
@@ -86,11 +87,21 @@ RA 的发行程序可部署 OI 与 RA，也可只部署 RA 并复用独立 OIS�
 | 同库部署 RA 与 OIS，分配不同的 `namespace`。更换 RA 进程，保留 RA 的库和命名空间。 | 新进程以独立实例身份接续 RA 的订阅进度，无法按该命名空间读取 OIS 的记录。跨部署命令与回执仍经 Redis Streams 传递。 |
 | 以原 HOME、原插件及未确认事件升级。分别测试本地总线和原有 Redis 消费组。 | 订阅进度和原待办可接续，旧 Lua 包无需修改。RA 的 Run SSE 继续展示原对话，外部命令不会进入私有运行流。 |
 
+<a id="actor-tests"></a>
+
+### 调用身份联验（目标，待实现）
+
+| 操作 | 预期结果 |
+| --- | --- |
+| 同一 Agent 经直接工具和 Code Mode 子调用管理另一 Agent，换 Pod 重送。随后在同一请求键下替换调用者或被代表方。 | 两条路径均记录真实调用者。每个请求只生效一次，身份冲突被拒，不泄露原结果。模型在参数中自报身份无效。 |
+| 两个 Agent 获准代表同一对外身份发言，分别在相同入口使用同一场合标识交办。撤销其中一方的代发权。 | 对外署名可保持不变。两个实际调用者的私有会话分开，撤权方无法再次代发，另一方不受影响。双方都不能借署名绕过自改限制。 |
+| 用户让助理交办发布，开发 Agent 接手后调用部署服务。另用同名重建的 Agent 重放旧委托。 | 发布调用者是开发 Agent，用户只作为可核验的起因。无发布权或缺少必要审批时拒绝。新 Agent 不能复用旧身份或委托。 |
+
 <a id="code-mode-acceptance"></a>
 
 ### Code Mode 联验
 
-以下用例验收迁移后的行为，需同时核对 RA 的调用记录、OIS 的绑定和目标 App 的实际执行次数。
+以下用例验收 OI 侧执行器的行为，需同时核对 RA 的调用记录、OIS 的绑定和目标 App 的实际执行次数。
 
 | 操作 | 预期结果 |
 | --- | --- |
@@ -99,6 +110,6 @@ RA 的发行程序可部署 OI 与 RA，也可只部署 RA 并复用独立 OIS�
 | 子调用已发出写入，回执丢失，停止 Run 后再收到迟到回执。 | 停止新增子调用，核对原写入。未确认时保留未知状态，不重跑程序。迟到结果可审计，不恢复已停止的 Run。 |
 | 保存、测试并发布程序修订 1。另一个 Session 已有获准的 Code Mode 执行器，业务成员仅授予发布后的程序。原 Session 结束后再调用，期间换到修订 2，随后撤权。 | 仅保存或仅登记实例 Action、尚无相应 Service 发布时，新成员不会出现在模型目录。获准后能搜索调用，无权改源码。已受理的调用仍对应修订 1，核准新来源后可主动刷新或在下一 Run 发现修订 2。失效的旧绑定不能偷偷换版本，撤权后不再派发新调用。 |
 
-## 实现与兼容范围
+## 实现与历史配置
 
-[自我管理](../../../src/catalog/management.rs)、[管理 Service](../../../src/store/native/management.rs) 和[逻辑文件视图](../../../src/catalog/home.rs)共用 RA 的[资源修订](../../../src/catalog/store.rs)。[接入与验收](agent-management.md)列出这三种入口分别适用的场合。涉及外部环境的旧插件、MCP 工具和本机脚本保持明确的迁移边界，具体见[工具派发](../../../src/catalog.rs)、[Code Mode 与宿主工具](../../../src/engine/tools.rs)和[现有 OI 接入契约](../reference/oi-http-workspaces.md#legacy-selection)。
+[自我管理](../../../src/catalog/management.rs)、[管理 Service](../../../src/store/native/management.rs) 和[逻辑文件视图](../../../src/catalog/home.rs)共用 RA 的[资源修订](../../../src/catalog/store.rs)。三种入口的选择见[最小接入](agent-management.md)。默认构建拒绝[直连 MCP](../../../src/catalog/mcp.rs)，不会在缺少执行器时[本机运行模型程序](../../../src/engine/tools/delegation.rs)。历史调试夹具不能作为生产接入方案。已有 OI 的 HTTP 调用和原生接入由[连接绑定](../reference/oi-http-workspaces.md#oi-events)区分，不能通过重试切换来源。

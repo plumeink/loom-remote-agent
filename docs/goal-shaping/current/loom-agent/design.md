@@ -1,18 +1,20 @@
-# loom-harness 设计共识
+# Loom Remote Agent 设计共识
 
-Loom Remote Agent 的整体目标是管理 Agent 与上下文。宿主管理 Agent、Session、Run、事件和每轮模型输入，保留工具检索与刷新、历史、Note、Goal 等自身能力。操作受控端所需的工具统一通过 OI 接入与执行，具体执行环境归 OI 管理。下文“第一期交付目标”及后续章节保留首版设计，涉及工具来源、执行和通信时以统一接入目标为准。[长期目标与现有实现差距](../../../spec/goals/project.md)
+Loom Remote Agent（RA）管理 Agent、Session、Run、投递和每轮模型输入。它保留管理自身资源与上下文的工具，经 OI 使用外部能力。具体设备、工作区、第三方服务和模型提交的程序由 OI 侧执行。`loom-harness` 是宿主程序名。[项目职责边界](../../../spec/goals/project.md)
 
-后续开发以[项目规范](../../../spec/README.md)为入口。[首轮设计归档](../../archive/loom-agent/2026-11-23-initial/overview.md)保存了 2026-11-23 的方案和时序图，2026-11-24 的[普通交办与 Goal 续跑设计](../../archive/loom-agent/2026-11-24-goal-continuation/design.md)补充了交付前的判断。
+[项目规范](../../../spec/README.md)区分目标、实现和待联验内容。[首轮归档](../../archive/loom-agent/2026-11-23-initial/overview.md)仅用于追溯早期方案。
 
 ## 统一接入目标
 
 RA 内嵌 Loom Core 管理通用事件与插件机制，自身保留运行状态、模型与上下文、投递和扩展点的定义。旧 HOME 中的事件、订阅进度、在途工具和既有 Lua 插件需能接续。未接入 OIS 时仍能进行纯文本对话。
 
+跨部署需要辨认行为主体时，RA 采用 Core 的 [ActorRef 与调用上下文](../../../spec/architecture/oi-integration.md#actor-identity)。RA 为实际行动的 Agent 提供稳定身份，保留外部委托与发起来源的区别。多个 Agent 可以获准代表同一身份发言，各自的管理权限和私有 Session 仍然隔离。模型无需填写身份字段。
+
 单机部署继续使用原 HOME 中的 SQLite。RA 管理业务表，Core 管理自己的内部表和迁移，双方在 RA 开启的同一笔事务中保存业务状态与投递记录。进程重启或接手时，沿同一部署的[存储与事务边界](../../../spec/architecture/oi-integration.md#storage)接续。
 
-本次还要支持[多 Pod 部署](../../../spec/architecture/runtime.md#multi-pod)。同一套 RA 的多个 Pod 共用 PostgreSQL 和 Redis。用户通过同一个站点访问 WebUI，请求落到任一健康的 WebUI 副本都能延续登录、对话、运行进度与管理操作，无需固定到某个 Pod。更换或增加副本不会改变已生效的配置。[跨副本验收](../../../spec/goals/project.md#multi-pod-tests)
+支持[多 Pod 部署](../../../spec/architecture/runtime.md#multi-pod)。同一套 RA 的多个 Pod 共用 PostgreSQL 和 Redis。用户通过同一个站点访问 WebUI，请求落到任一健康的 WebUI 副本都能延续登录、对话、运行进度与管理操作，无需固定到某个 Pod。更换或增加副本不会改变已生效的配置。[跨副本验收](../../../spec/goals/project.md#multi-pod-tests)
 
-RA 发行程序可用脚本或 Compose 部署 RA 与 OI，也可复用独立 OI。RA 提供获准的 HOME 文件视图，分布式环境由各副本共用 PostgreSQL 中的资源和修订。Agent 经 OIS 编辑这些文件与 WebUI 使用相同的校验。自动装包、发布和使用的范围见[设备接入共识](../oi-workspace-tools/design.md)。
+RA 发行程序可用脚本或 Compose 部署 RA 与 OI，也可复用独立 OI。RA 提供获准的 HOME 文件视图，分布式环境由各副本共用 PostgreSQL 中的资源和修订。仅在明确按文件维护 Agent 定义时开放 `ra-home`，与 WebUI 使用相同的校验。自动装包、发布和使用的范围见[设备接入共识](../oi-workspace-tools/design.md)。
 
 RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既可使用 Service，也可按授权把自己的能力登记为 App。独立 OIC 负责托管本机应用。两者共用 Service 的固定来源和授权规则，无需按产品或通信方式区分成员。
 
@@ -24,7 +26,7 @@ RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既�
 
 普通用户能通过 API 从模板创建 Agent，在一个 Session 中交办工作、领取基于真实工具结果的答复，断线重连后继续追问。例如查询 T42 得到错误码，稍后问“在哪一行”，新的 Run 能沿原报告读到第 280 行，CI 查询总计一次。用户和获授权的 Agent 可以维护同一服务。长任务、回执丢失和更换 worker 时，用户仍可追踪原交办及其结果。
 
-第一期按用户视角验收。由 Codex 操作可运行测试实例的 HTTP API，用实际请求与响应、关联的运行记录和外部接收方记录验证已确认场景。各用例保留自己的实测结论，失败或受阻时能查明停在哪一步。标准模板省略模型时采用部署默认值。等待用户澄清时保存问题和 Run 的关联，普通 Run 的总轮数上限在受理时固定。[第一期验收标准](../../../spec/goals/v1.md#phase-one-acceptance) · [本轮讨论归档](../../archive/loom-agent/2026-11-24-api-acceptance/design.md)
+验收按使用者视角核对 HTTP 请求、响应、运行记录和外部接收方记录。模板省略模型时采用部署默认值。等待用户澄清时保存问题和 Run 的关联。普通 Run 默认不限轮数，显式设置时在受理时固定上限，最后一轮汇报进展与受阻原因。[运行验收](../../../spec/goals/v1.md#phase-one-acceptance) · [部署与接入验收](../../../spec/goals/project.md#deployment-tests)
 
 ## Agent
 
@@ -32,7 +34,7 @@ RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既�
 
 ### 自己的配置与 RA 管理
 
-- **查看和调整自己。** RA 内置 `loom.self`，运行上下文确定当前 Agent。默认可自查，所有者按字段授权修改。所有者指令与自写指令分别保存，Agent 只维护后者。它可以在获准范围内调整工具绑定和默认选择，预览、查历史、恢复修订。基础指令和模型从下一 Run 生效，工作区与 Service 默认值供以后创建会话时采用。
+- **查看和调整自己。** RA 内置 `loom.self`，运行上下文确定当前 Agent。默认可自查，所有者按字段授权修改。所有者指令与自写指令分别保存，Agent 只维护后者。它可以在获准范围内调整工具绑定和默认选择，预览、查历史、恢复修订。指令可显式[刷新到当前 Run](../../../spec/reference/agent-management.md#refresh-context)，未刷新时由下一 Run 采用。模型从下一 Run 生效，工作区与 Service 默认值供以后创建会话时采用。
 - **管理 RA 的其他资源。** 通过内嵌 OIC SDK 提供 `remote-agent` App。管理员按需发布成员和目标范围，使用者选择获准的 Service 即可。Agent 沿用工具搜索与 Code Mode。管理其他 Agent、投递消息、查询或控制运行、查看目录和管理插件可以分别授权。日常会话历史、直接收件和 Note 仍按当前会话或 Agent 的权限读取。
 - **维护同一份定义。** 内置工具、WebUI/API、OI 管理操作和显式使用的 RA HOME 文件视图共享资源校验、修订和审计。普通项目文件不改变 RA 运行配置。模型无需选择文件路径或重复提交。停用原有特权模板，保留已有 Agent、历史和实际授权。[目标与验收](../../../spec/goals/agent-management.md) · [工具与旧配置迁移](../../../spec/reference/agent-management.md)
 
@@ -40,21 +42,21 @@ RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既�
 
 ### Tool 与工具接入
 
-Agent 可调用的操作统一称为 Tool。harness 支持内置工具。Lua 插件可直接提供工具，也可接入其他来源。例如 MCP 插件负责远程连接与协议交互，将发现的操作登记为 Tool。部署者还可以在实例 HOME 中用 YAML 和 Lua 单独定义工具，由工具管理插件登记。Agent 按稳定 ID 绑定这些工具，各来源使用相同的注册和调用契约。
+Agent 可调用的操作统一称为 Tool。内置工具处理自我管理、会话、历史、Note、Goal 和上下文。宿主插件可在受限扩展点运行 Lua。外部设备、第三方 MCP 和需要操作执行环境的工具由 OI 发布，RA 从授权目录发现成员。模型无需配置传输方式或接触凭据。
 
-本期工具来源接入覆盖 MCP 与自定义 Lua 工具，Skill 接入暂缓。MCP 插件在相同的远端授权范围内完整发现工具后，按连接一次更新目录。HOME 工具的定义与脚本一起形成修订。包内工具由包入口登记。三类来源的 ToolCall 都固定本次执行者与版本，派发时复核当前授权，回执按原调用接回。[工具来源设计归档](../../archive/loom-agent/2026-11-24-tool-sources/design.md)
+工作区与普通 Service 分别多选。默认范围、Session 实选、当前授权和来源状态共同决定可用工具。每个 ToolCall 固定执行者与版本，派发时复核授权，回执按原调用接回。[工作区与 Service](../oi-workspace-tools/design.md)
 
 部署者可以在工具管理实例中维护显式成员表，组合来自不同来源的工具。Agent 可绑定整组或单项。宿主按稳定 ID 去重，并按本轮授权、来源状态与绑定开启状态生成目录。初次应用时，明确不存在的成员使该修订无法生效，待发现的远端引用保留为待解析。生效后某个来源失联，集合保留该引用，其他获准成员仍可使用。撤下集合只撤其绑定与共用说明。[混合工具集规则](../../../spec/reference/tool-sources.md#mixed-toolset)
 
-模型本轮可用的业务工具均可通过 Code Mode 调用。显式标记 `direct` 的工具还会列入原生工具列表。所有来源的工具采用同一规则。Code Mode 自身需要一个模型能直接调用的入口。工具集的登记形式、字段名和模型脚本语言见[工具层方案草稿](../../archive/loom-agent/2026-11-23-initial/tools.md)，细节待评审。
+工作区获准的标准成员默认支持直接调用，有获准执行器时也可在 Code Mode 使用。普通 Service 与工作区扩展成员默认用 `search_tools` 发现，再用 `code_exec`。缺少执行器时不把这些成员改成直接调用。内置工具仍按 RA 权限提供。[装配与命名](../../../spec/reference/oi-http-workspaces.md#tool-exposure)
 
 ### Skill
 
-Skill 留作后续接入需求。已有方向是由插件从本地 `SKILL.md` 读取名称和简介，通过 section 供模型发现，并可提供按需读取正文的工具。Agent 如何关联可用技能仍待细化，官方 `read_skill` 继续暂缓。
+工作区按项目选择获准的 Skills。先用 `list_skills` 获取可见索引，按需用 `read_skill` 读取正文。修改后可用 `refresh_context({"scopes":["skills"]})` 刷新索引，已读正文需要重新读取。项目根、文件和权限由 OI 管理。[Skill 读取](../../../spec/reference/oi-http-workspaces.md#session-skills)
 
 ### System prompt section
 
-Section 是插件贡献给 system prompt 的一段内容，有注册、刷新和撤出三个操作。Tool 和工具集注册时都可以附带 section。每个 Run 受理时固定所有者指令与 Agent 自写指令。system prompt 插件把它们和对该 Session 生效的 section 组装成系统提示。此后每次模型调用前检查 section 变化，已撤出的片段从后续请求移除。Session 内手动切换工具集留待以后。
+Section 是插件贡献给 system prompt 的片段。宿主核对插件实例与适用范围，组装系统指令和动态片段。Run 受理时固定基础指令，获准刷新只影响后续新组装的 ModelCall。已有请求和在途工具保留原记录。[上下文刷新](../../../spec/architecture/runtime.md#run-tool-refresh)
 
 ## 云端运行需要覆盖的场景
 
@@ -68,35 +70,35 @@ Agent 配置、模型每轮看到的消息列表（message list）和 LLM loop �
 
 message list 是一次模型调用的输入。外部可以在从 Event 组装输入时选择材料、排序、编辑、分叉或复制。需要独立延续的历史可由官方 branch 插件创建新 Session。外部编辑的保存协议仍待细化。
 
-loom-harness 提供可组合的上下文与 Agent 管理能力。外部应用决定从工作区的哪些位置发现指令、哪些路径适用，再经 Event 投递材料，或由获准插件贡献 section。宿主按作用域、权限和本轮输入版本完成组装。工作区文件的发现规则由接入方管理。跨 Session 记忆和独立的 outcome 验收插件本期暂缓。
+loom-harness 提供可组合的上下文与 Agent 管理能力。外部应用决定从工作区的哪些位置发现指令、哪些路径适用，再经 Event 投递材料，或由获准插件贡献 section。宿主按作用域、权限和本轮输入版本完成组装。工作区文件的发现规则由接入方管理。跨 Session 的个人记忆由接入方组织。独立的 outcome 验收插件留待后续评估。
 
-本期提供官方上下文压缩插件。模型输入可以采用已选历史的压缩产物，原始事件保留，见[压缩方案](../../archive/loom-agent/2026-11-23-initial/design.md#context-compaction)。
+宿主可以在接近上下文预算前后台准备会话摘要，按覆盖范围复用或增量压缩。保留原事件，不能丢失正在等待的调用或活跃目标。[上下文压缩](../../../spec/architecture/runtime.md#活跃-goal-与上下文压缩)
 
 官方会话分支插件名为 `branch`。它从指定历史位置创建一个可以独立继续的子 Session。见[会话分支设计](../../archive/loom-agent/2026-11-23-initial/design.md#session-branch)。
 
 ### Note 与大段文本
 
-Agent 可用 `write_note(description, body)` 在当前 Session 新建 Markdown Note，保存于实例 HOME。超出存储阈值的工具文本由宿主自动保存为 Note，原回执保留预览和稳定的 `note_ref`。Session 历史和结果 Event 可以引用同一份正文版本，换 worker 后仍可按原引用回读。图片及二进制附件继续按原有附件契约处理。
+Agent 可用 `write_note(description, body)` 在当前 Session 新建 Markdown Note，按部署持久化。超出存储阈值的工具文本由宿主自动保存为 Note，原回执保留预览和稳定的 `note_ref`。Session 历史和结果 Event 可以引用同一份正文版本，换 worker 后仍可按原引用回读。图片及二进制附件继续按原有附件契约处理。
 
 `search_notes(keyword?, cursor?, limit?)` 按描述查找当前 Session 可见的 Note，只返回元数据。取得 `note_ref` 后，模型可用 `read_note` 按页阅读，或用 `grep` 在正文查找字面文本并取得命中附近的原文。普通页默认最多 100 行，搜索页默认最多 10 处命中，两者的正文预算均至多 8 KiB。游标可在同一长行中接着读或搜。显式全文或指定结束行的精确读取受宿主预算约束，超限时返回正文大小和总行数。行号从正文第 1 行起算。读取沿用原引用。[写入、检索与读取契约](../../../spec/reference/contracts.md#notes)
 
 ### Rust 核心与 Lua 插件
 
-harness 的主要运行逻辑由 Rust 实现。核心定义扩展点，并通过 `PluginProvider` 加载插件和调用插件登记的处理函数。扩展点的输入、结果和错误由宿主定义。本期仅交付 `LuaPluginProvider`，在 Rust worker 进程内执行 Lua。Lua 值和解释器状态的转换由这个实现负责。后续可在同一接口下接入其他插件载体。
+Rust 宿主定义扩展点、授权范围和调用结果，内嵌 Core 负责插件通用机制。受限 Lua 插件在宿主扩展点内运行。模型提交的 Code Mode 程序另由 OI 执行，不能从插件运行环境取得设备访问能力。
 
-第三方开发者可以编写 Lua 脚本，在 harness 公开的多个扩展点参与运行。扩展范围涵盖上下文组装、模型调用等步骤，也允许为模型调用本身提供实现。harness 随附可直接使用的默认实现。各扩展点的名称、调用契约和具体清单仍待细化。
+第三方 Lua 插件可参与公开的上下文、模型调用和订阅扩展点。按启用实例与实际授权核对可用能力。[宿主和扩展](../../../spec/architecture/runtime.md#rust-宿主与-lua-插件)
 
-所有插件都可以通过统一入口声明订阅、消费获准可见的事件，官方与第三方插件使用同一机制。推理触发与上下文组装也支持事件驱动。两者之间保留本次推理的依赖顺序。插件订阅接口、阶段事件与其他能力的复用方式见[统一插件事件入口草案](../../archive/loom-agent/2026-11-23-initial/design.md#plugin-events)。
+获准插件按统一的订阅入口消费可见事件。推理和输入组装保留依赖顺序。[事件目录与订阅](../../../spec/reference/event-catalog.md)
 
 ### 对外 REST API 与插件服务
 
-外部动作需要启动、改变或停止 Agent 的工作时，优先通过 Event 上报与定向投递表达。给已有 Run 补充输入、请求取消统一投给所属 Session，并关联原 `run_id`。这两项只提供事件入口。宿主核验目标与操作权限，按实际消费结果更新运行状态。查询以及 Agent、插件、MCP、Settings 的资源管理沿用 REST；配置变更生效后由运行侧消费相应事件。
+外部动作需要启动、改变或停止 Agent 的工作时，优先通过 Event 上报与定向投递表达。给已有 Run 补充输入、请求取消统一投给所属 Session，并关联原 `run_id`。这两项只提供事件入口。宿主核验目标与操作权限，按实际消费结果更新运行状态。查询以及 Agent、插件和 Settings 的资源管理沿用 REST。
 
-外部客户端可以通过 REST 风格的 API 定义和管理 Agent、MCP 接入配置和插件。每个插件都可以选择为自己管理的资源提供对外服务。一个 harness 实例实际提供的 API 随启用的插件而变化。例如，启用任务插件后，客户端可以在同一 harness 服务下创建和查询任务。MCP 接入配置的资源语义由 MCP 插件定义。具体路径、服务的挂载方式和发现接口留待细化。
+客户端通过 REST 管理资源，运行中的实例用 `GET /api/openapi.json` 说明当前身份可用的入口。外部应用向 Agent 交办可以单独获授 `call_agent`，定向投给既有 Session 使用另授的 `send_message`。[接件与交付](../../../spec/architecture/oi-integration.md#inbound)
 
 ### 输入框推荐
 
-客户端可在 Agent 答复送达后向插件请求一条下一句建议。插件只读采样调用者获准查看的当前会话版本，结果可以为空。推荐过期或权限已撤回时不展示。采用建议只填入输入框，用户发送时才产生一次真实投递。[设计与调用示例](../../archive/loom-agent/2026-11-23-initial/design.md#composer-suggestions)
+当前会话正常完成一轮时，WebUI 可自动请求一条下一句建议。推荐受当前用户与会话版本限制，历史会话不补跑。Tab 采纳只填入草稿，发送后才产生真实投递。[推荐契约](../../../spec/reference/contracts.md#输入框推荐)
 
 ### 投递安排
 
@@ -112,15 +114,15 @@ harness 提供统一的 settings 注册与管理机制。插件包声明配置�
 
 ### 实例 HOME 与资源生效
 
-每个 loom-harness 实例有自己的 `LOOM_HOME`。包作者维护带版本的插件实现，部署者在独立实例目录选定包版本、配置 settings 和具名资源。一个 MCP 实例可以有多条独立连接。Agent、独立工具、投递安排各自维护 YAML 定义及引用的脚本。Run 等待、Goal 进度和调用回执由宿主持久保存，大型产物按授权引用读取。[目录与资源归属](../../../spec/reference/home.md)
+单机在 `LOOM_HOME` 管理实例定义和状态。多副本共享逻辑 HOME，生效定义和历史修订由同一部署的 PostgreSQL 维护。模型、工具和插件按生效修订装配，Note 与附件按授权引用读取。[目录与资源归属](../../../spec/reference/home.md)
 
-YAML 文件和 JSON REST 读写同一份资源。宿主按期望修订核对并发修改，校验定义、引用、脚本和权限，成功应用后才切换生效修订。失败时保留原生效版本并提供诊断。可以从 ToolCall 查到实际执行的修订，换 worker 后沿原调用接续。具体分包、示例键名和部署用的存储后端保留选择空间。[原讨论补充](../../archive/loom-agent/2026-11-23-initial/design.md#instance-home)
+资源服务在写入时校验期望修订、内容、引用和权限，成功后才切换生效版本。`ra-home` 的文件路径寻址获准的 Agent 定义，不能访问 Pod 目录。失败时保留原生效版本并提供诊断。ToolCall 可追到实际采用的修订。
 
-## 云端执行的暂定方向
+## 云端执行
 
 一次交办对应一个 Run，归属一个 Session。交办给出要完成的工作，以及在什么条件下需要向谁交付什么。用户当面提问，默认应向发问处答复；后台检查约定“只在失败时通知”，检查成功并保存结果即可完成。把报告作为资料投给一个分支时，该分支只收材料，可以始终没有 Run。
 
-逻辑事件总线承载外部输入与内部运行事实。事件送达后，按目标和关联找到相应的材料、调用或交办。worker 接手已有 Run 时，读取它的当前状态和已到的相关事实，同一 Run 按顺序提交决定。可以一次处理同一等待的多份回执，也可以直接派发已获准的动作、继续等待或完成交付。只有需要模型判断时，才由触发策略申请推理，输入策略据此组装该轮 message list。两项策略都走插件机制。[推理触发与输入组装](../../archive/loom-agent/2026-11-23-initial/design.md#model-event-policies)
+逻辑事件总线承载外部输入与内部运行事实。事件送达后，按目标和关联找到相应的材料、调用或交办。worker 接手已有 Run 时，读取它的当前状态和已到的相关事实，同一 Run 按顺序提交决定。可以一次处理同一等待的多份回执，也可以直接派发已获准的动作、继续等待或完成交付。只有需要模型判断时，才由触发策略申请推理，输入策略据此组装该轮 message list。两项策略都走插件机制。[推理触发与输入组装](../../../spec/architecture/runtime.md)
 
 单机默认以 SQLite 发件箱作为本地事件总线，可在同一 HOME 启动一个服务或多个 worker。需要 Redis Streams 的部署可通过环境变量选用。宿主将业务事实与待发布记录一起持久提交，按稳定的 `event_id` 分发。独立订阅各自记录处理进度，在业务处理结果持久提交后才确认消息。重复送达时，各订阅依自己的处理记录接续。部署可替换总线实现，插件沿用同一套事件订阅接口。对外托管通用订阅的范围仍待定。[事件分发与恢复](../../../spec/architecture/runtime.md#event-distribution)
 
@@ -128,9 +130,9 @@ YAML 文件和 JSON REST 读写同一份资源。宿主按期望修订核对并�
 
 等待工具、定时复查或用户批准时，Run 保留正在等的对象和接下来获准做的动作。真实回执或授权决定通过事件接回原调用，重启后仍可接续同一交办。异步工具按它承诺的结果判定完成，Run 则按交办的交付约定判断何时结束。需要通知时，由答复交付器跟进已准备好的结果，一次交付重试沿用原答复。
 
-换 worker 时，若外部服务可能已创建作业、首个受理回执却丢失，宿主按原 ToolCall 核实。只有外部服务保证同一有效键与原参数仍对应同一作业时才可重交。查询和安全重交均不可行时保留“结果待核实”，Goal 沿用此状态。[首个受理回执丢失的恢复与验收](../../archive/loom-agent/2026-11-23-initial/tools.md#lost-acceptance-receipt)
+换 worker 时，若外部服务可能已创建作业、首个受理回执却丢失，宿主按原 ToolCall 核实。只有外部服务保证同一有效键与原参数仍对应同一作业时才可重交。查询和安全重交均不可行时保留“结果待核实”，Goal 沿用此状态。[首个受理回执丢失的恢复与验收](../../../spec/reference/contracts.md#外部工具的恢复能力)
 
-运行流程和一次版本验收的完整调用时序见[设计草稿中的两张图](../../archive/loom-agent/2026-11-23-initial/design.md#run-diagrams)。
+[运行时序](../../../spec/architecture/runtime.md) · [跨部署时序](../../../spec/architecture/oi-integration.md)
 
 ### 普通交办与 Goal 续跑
 
@@ -140,10 +142,10 @@ YAML 文件和 JSON REST 读写同一份资源。宿主按期望修订核对并�
 
 宿主用原 Run 的内部推理请求 Event 记录续跑决定。为活跃 Goal 工作的每次主模型调用都带上本轮有效的目标和完成条件，即使历史已经压缩。只有 Goal 主动续跑才追加角色为 `user`、来源为 `goal` 的内部说明，随该次 ModelCall 留档。工具回执唤醒原 Run 时，模型按原目标和刚返回的证据判断下一步。摘要完成只恢复对应的输入构建，压缩期间已生效的用户修改和取消仍由原 Run 处理。见[运行规范](../../../spec/architecture/runtime.md#活跃-goal-与上下文压缩)。
 
-## 为什么需要 loom-harness
+## 外部接入边界
 
-受控机器可以与 Agent 分开部署。loom-harness 承担模型调用、工具操作与工作接续中的共性复杂度，支持工作持续推进。具体哪些工作可以自主完成、何时需要参与者介入，留待结合“黑灯工厂”等实际场景确定。
+[Chat](https://github.com/wyw-ai/loom-chat) 维护 Actor 在 Scope 中的成员关系和消息。RA 维护 Agent 与私有 Session，接入方核验参与身份、授权及回复去向。一个聊天空间可以涉及多次工作，Session 的历史不会随对外署名共享。
 
-## 后续对接背景
+### One 的宿主需求
 
-项目起点是构建 Loom 原生 Agent。群聊协作和 Agent 对接 Actor 留作后续对接参考。通过 OI 调用能力遵循上文的统一接入目标。
+One 自己组织 Matter、注意力和个人经历。RA 提供通用的投递、会话和推理能力。接入需要的空闲 Matter、静默入队、标记和领取须与现有按场合接件区分。[现有接件与目标策略](../../../spec/architecture/oi-integration.md#inbound) · [One 的收件要求](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)

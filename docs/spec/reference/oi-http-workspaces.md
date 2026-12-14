@@ -1,6 +1,6 @@
 # 接入 OIS、管理工作区与装配会话工具
 
-本页说明[连接与发现](#connection)、[工作区与 Service 多选](#selection)及[旧部署兼容](#legacy-selection)。现行调用通过 HTTP 执行。[部署与初始化](../architecture/oi-integration.md#deployment)、[OIC SDK 双向接入](#oi-events)、工作区契约、[远程装包](#package-manager)和[显式刷新](#refresh-tools)按目标描述，现有部署保留[兼容路径](#legacy-selection)。[目标与验收](../goals/oi-http-workspaces.md) · [原有 MCP 接入](oi-workspace-tools.md)
+新连接通过 HTTP 发现、配对并同步授权目录。原生绑定完成后，管理和执行请求通过[内嵌 OIC SDK 与 Core](#oi-events)送往 OIS。`transport: oi-http` 是目录适配器配置，不能据此推断实际调用走 HTTP。[工作区与 Service 多选](#selection) · [远程装包](#package-manager) · [显式刷新](#refresh-tools) · [升级核对](#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md)
 
 <a id="connection"></a>
 
@@ -10,7 +10,7 @@
 2. 「连接 Loom OI」只提交 OIS 的 URL。RA 按 OIS 的稳定 `instance_id` 复用连接，从 `GET /api/v1/consumer/services` 读取获准消费的 Service 和成员签名。公开服务可直接连接。需要受保护的 Service 或成员时，管理员在 OIS 的授权页确认验证码及范围。先连接公开部分后也可通过「管理服务授权」补授权。RA 后台兑换并保管消费凭据。RA 登录令牌和 OIS 管理令牌分别留在各自站点。
 3. 同一 Agent 可关联多个 OIS。设为默认仅影响向导预选。普通 Service 可横跨 Host，按「OIS → Host → Service」选择时，只纳入选中 Host 的获授成员。可显式选多台 Host。目录刷新时按原范围重新取交集。
 
-管理 API 为 `GET /api/oi/local`、`POST /api/oi/connect`（`{url}`，主动授权可附 `authorize:true`）和 `POST /api/oi/pairings/{pairing_id}/complete`。RA 通过 HTTP 执行时固定 OIS 实例和 Action 来源。远端配对须使用 HTTPS，本机可用回环 HTTP。已配旧版实例继续使用原有凭据与 Service 授权。
+管理 API 为 `GET /api/oi/local`、`POST /api/oi/connect`（`{url}`，主动授权可附 `authorize:true`）和 `POST /api/oi/pairings/{pairing_id}/complete`。每次调用都固定 OIS 实例和 Action 来源。远端配对须使用 HTTPS，本机可用回环 HTTP。已配旧版实例继续使用原有凭据与 Service 授权。
 
 <a id="catalog"></a>
 
@@ -18,13 +18,14 @@
 
 官方 `internal-tools` 插件按连接同步授权目录，负责鉴权、来源映射和调用适配。官方 `workspace` 插件消费同一份目录，负责工作区视图、管理操作和会话装配。它只向已发现的管理入口查询项目详情，不另扫 Host、不直连设备上的独立 OIC、不在 RA 创建托管 Service。即使没有 RA 在线，OI 也能恢复实例和发布。
 
-| Workspace OIApp 声明的用途 | RA 处理方式 |
+| 授权目录中的用途 | RA 处理方式 |
 | --- | --- |
+| `loom.oic.v1` | OIC 自带的 Host 管理入口。安装和发布权限单独核对，不能由工作区使用权推导。 |
 | `loom.workspace.manager.v1` | 一台受支持的 Host 有一个工作区管理 Service。允许在没有任何执行 Service 时发现 Host、列出空清单并创建首个工作区。管理成员不随工作区执行授权进入 Agent。 |
 | `loom.workspace.v1` | 每个工作区一份聚合执行 Service。按稳定工作区身份与管理记录相联。它进入工作区选择器，不在普通 Service 中再提供一次。仅有执行权时也可以从授权目录选择，管理操作不可用。 |
 | 普通 Service | 无工作区用途声明的普通发布按一个 Service 一个 Toolset 登记。自动同步目录，默认由用户显式选用。 |
 
-目标中，两项声明是 Workspace OIApp 与 RA 插件之间的版本化契约，彼此互斥。OIS 按通用授权核验登记、发布者、成员来源与绑定修订，在目录中传递 `metadata.capabilities` 字符串数组，不推断工作区用途或组装项目。RA 插件核对可信发布者、声明、实际成员签名及来源后解释工作区身份与归属。仅有自报标签、名称前缀、App Code 或文件与终端的组合都不足以认定工作区。已知托管项声明丢失、冲突、版本不支持，或专用插件关闭时，保留可诊断的状态并禁用对应入口，不作为普通 Service 重新导入。旧协议走[明确的兼容路径](#legacy-selection)。
+两项工作区声明是 Workspace OIApp 与 RA 插件之间的版本化契约，彼此互斥。OIS 按通用授权核验登记、发布者、成员来源与绑定修订，在目录中传递 `metadata.capabilities` 字符串数组，不推断工作区用途或组装项目。RA 插件核对可信发布者、声明、实际成员签名及来源后解释工作区身份与归属。仅有自报标签、名称前缀、App Code 或文件与终端的组合都不足以认定工作区。已知托管项声明丢失、冲突、版本不支持，或专用插件关闭时，保留可诊断的状态并禁用对应入口，不作为普通 Service 重新导入。[目录实现](../../../src/catalog/oi_workspace.rs)还可识别先前的固定项目配置，见[升级核对](#legacy-selection)。
 
 - **目录身份。** 以 `(instance_id, service_id)` 识别 Service，以 `(instance_id, workspace_id)` 合并管理与执行视图。地址、显示名、别名、项目路径和列表顺序不参与身份判断。不同地址指向同一 OIS 时复用记录，各账号和凭据保持自己的授权视图，不能把它们的权限相加。另一 OIS 的同名资源独立存在。
 - **刷新。** 首次连接、新 Host 登记、权限或发布变更、周期同步和手动刷新使用同一套更新规则。完整读取所有分页后按修订替换该来源的视图，迟到的旧结果不能覆盖新状态。拉取失败保留最后成功时间和有权查看的旧记录并标为过期。明确撤权优先于缓存，无法验证绑定或当前授权时禁止派发。
@@ -43,7 +44,7 @@
 | 创建或修改 | `create_workspace(name, environment, apps)`、`update_workspace(workspace_id, revision, changes)` | 提交定义或增减 App。过期修订须刷新后确认。按请求身份查回进度，避免超时后重复创建。 |
 | 启停、恢复或删除 | `start_workspace(workspace_id)`、`stop_workspace(workspace_id)`、`delete_workspace(workspace_id)` | 失败时显示具体实例和重试入口。停止后可用原 ID 恢复。删除前展示关联 Session，删除不删项目文件或共享包。 |
 
-管理操作通过管理 Service 交给 Host 上的官方 `workspace` OIApp。现行调用走 `POST /api/v1/exec`，目标是复用[原生调用](#oi-events)，回执按管理请求归位。管理 App 保存项目定义和期望状态，按项目请求 OIC 配置、启动和登记独立实例。由管理 App 申请管理发布，并为各项目选取实际可用的实例成员申请聚合执行发布。OIS 核验登记、成员绑定和发布权限。改名、启停和增减 App 沿用原工作区 ID，删除后同名重建取得新 ID。RA 不持有可独立改写的第二份定义。
+管理操作通过管理 Service 交给 Host 上的官方 `workspace` OIApp。[管理调用](../../../src/catalog/workspace_manager.rs)与工具调用共用[来源和传输选择](#oi-events)，回执按管理请求归位。管理 App 保存项目定义和期望状态，按项目请求 OIC 配置、启动和登记独立实例。由管理 App 申请管理发布，并为各项目选取实际可用的实例成员申请聚合执行发布。OIS 核验登记、成员绑定和发布权限。改名、启停和增减 App 沿用原工作区 ID，删除后同名重建取得新 ID。RA 不持有可独立改写的第二份定义。
 
 管理页可见准备中、部分可用、已停止、离线和失败的项目。新 Session 只能选具有获授权可用成员的工作区。部分可用时仅装配有效成员，标出其余成员的状态。已有 Session 保留失效选择和原因，其他项目及历史仍可访问。即使全部工作区离线，也能继续纯对话。关闭页面、取消选择或停用 RA 插件不停止 Host 实例。
 
@@ -130,15 +131,17 @@
 
 <a id="oi-events"></a>
 
-## OIC SDK 双向接入目标
+## OIC SDK 双向接入
 
-- **提交与收件。** 原生配对后，RA 内嵌 OIC SDK，复用本进程 Core 直连所选 OIS 的 Redis Streams。工具和工作区管理 Action 都用定向命令，回执沿原请求返回。HTTP 保留发现、配对、授权目录和旧版执行兼容。同一请求不会因缺少回执换协议重发。
+- **提交与收件。** 原生配对后，RA 内嵌 OIC SDK，复用本进程 Core 直连所选 OIS 的 Redis Streams。工具和工作区管理 Action 都用定向命令，回执沿原请求返回。[HTTP 适配器](../../../src/catalog/oi_http.rs)处理发现、配对和授权目录。对没有原生绑定的已配置 HTTP 连接，派发前选定 `POST /api/v1/exec`。同一请求不会因缺少回执换协议重发。
 - **回到原 Run。** RA 在同一事务保存工具外发状态与待发命令。回执通过校验后，由本地运行事件推进原 ToolCall 对应的等待。前端仍通过 `GET /api/runs/{run_id}/stream` 读取该 Run 的输出。[完整时序](../architecture/oi-integration.md#outbound)
 - **开放 Agent 入口。** RA 可另行授权，通过同一 SDK 登记自身能力，交由 OIS 发布。外部应用调用获准的 `call_agent` 后，RA 自行决定投递与会话。普通 OI 事实可以刷新目录或由订阅者处理，不自动进入对话。[收件与投递](../architecture/oi-integration.md#inbound)
 
+<a id="session-skills"></a>
+
 ## Session 如何发现和读取 Skills
 
-OI 官方 `skills` App 提供下列两个只读 Action。RA 通过原有 Toolset / Code Mode 工具发现机制暴露获授权的 Action 签名。装配新 Run 时无需扫描或注入 Skill 正文。列举产生的简介和读取产生的正文作为对应 ToolCall 的结果进入发起调用的 Run，之后按该 Session 既有的历史与压缩规则处理。每份 Skill 都是目录中的一项，无须为它单独注册模型工具。[OI Skills 的现有契约](https://github.com/wyw-ai/loom-oi/blob/509526a7dca7da9fa3b9fe055b53356ca8143f13/apps/skills/README.md)
+OI 官方 `skills` App 提供下列两个只读 Action。RA 通过原有 Toolset / Code Mode 工具发现机制暴露获授权的 Action 签名。装配新 Run 时无需扫描或注入 Skill 正文。列举产生的简介和读取产生的正文作为对应 ToolCall 的结果进入发起调用的 Run，之后按该 Session 既有的历史与压缩规则处理。每份 Skill 都是目录中的一项，无须为它单独注册模型工具。[OI Skills 契约](https://github.com/wyw-ai/loom-oi/blob/main/apps/skills/README.md) · [更新当前 Run 的 Skill 索引](agent-management.md#refresh-context)
 
 | Action | 输入与结果 |
 | --- | --- |
@@ -161,11 +164,11 @@ OI 可独立运行。RA 发行层可通过脚本手动部署，也可用 Docker 
 
 ## 现有工作区与迁移
 
-本节保留旧部署配置和 API，供兼容及迁移核对。旧单选字段不能直接提交数组。[当前 Run 的选择与来源快照](../../../src/catalog/run_selection.rs)
+仅供已有部署核对旧绑定。新部署使用[多选](#selection)和[版本化用途声明](#catalog)，不按旧单选字段编写客户端。[Run 的选择与来源快照](../../../src/catalog/run_selection.rs)
 
 ### 旧部署的自动发现
 
-现行 [HTTP 目录适配](../../../src/catalog/oi_workspace.rs)与[管理调用](../../../src/catalog/workspace_manager.rs)仍依赖 OI 平台的工作区专用字段。当前 HTTP 连接在取得工作区授权后，按 `auto_workspaces` 和 `workspace_owner` 为对应账号更新候选，新建连接默认每 5 秒同步。旧 OIS 按 Host 聚合托管 Service，`workspace_ref` 区分项目。RA 按匹配的文件、终端及可选 Skills 成员识别 9 或 11 个工具，旧模型名为 `{host}_{action}`。这些判断只用于旧协议。已有 OIC 的单实例配置可以继续运行。
+当前连接按 `auto_workspaces` 和 `workspace_owner` 更新账号候选，新建连接默认每 5 秒同步。旧目录含 `workspaces` 固定项目时，[目录适配器](../../../src/catalog/oi_workspace.rs)仍有显式识别分支。旧记录可能出现按 Host 聚合的 Service、`workspace_ref` 和 `{host}_{action}`，不可据此推断新版工作区、管理权或服务归属。
 
 [现行本机安装方式](../../../deploy/local-workspace/README.md)以 `LOOM_OI_LOCAL_URL`、`LOOM_OI_LOCAL_INSTANCE_ID`、`LOOM_OI_LOCAL_WORKSPACE_TOKEN` 连接回环 OIS，多管理员环境使用 `LOOM_OI_LOCAL_OWNER` 确定账号。令牌保留在服务端。
 
@@ -173,7 +176,7 @@ OI 可独立运行。RA 发行层可通过脚本手动部署，也可用 Docker 
 
 ### 旧版手工配置与单选 API
 
-已有固定项目可在官方 `internal-tools` 实例设置中手工登记。自动接入的项目无需重复登记。以下是 `PATCH /api/settings/office` 的增量示例，每个项目在 OI 上已有独立的文件根、Shell 实例和 Skills 项目根。
+旧部署曾在官方 `internal-tools` 实例设置中手工登记。新部署不填写该配置。以下仅用于辨认旧版 `PATCH /api/settings/office` 的增量示例，每个项目在 OI 上已有独立的文件根、Shell 实例和 Skills 项目根。
 
 ```json
 {
@@ -194,9 +197,9 @@ OI 可独立运行。RA 发行层可通过脚本手动部署，也可用 Docker 
 ### 升级时保留的行为
 
 - 旧单选迁移为单元素集合，显式清空保持空集，未设置的默认值沿用原语义。保留原 Agent 的 Service 范围和既有 Session 实际可用的选择，不能借升级自动扩权。新旧视图并存时，插件须依据管理 App 提供的明确映射与 OIS 核验的实际来源确认新旧身份，才能合并。
-- 优先沿用不冲突的既有工具别名。旧项目共享同一 Host 前缀而需要同时使用时，先为各项目明确不同别名。无法确定映射时显示待确认，不按名称、路径或列表顺序猜测。用户手工发布的普通 Service 和既有 MCP 连接保留原用途。
+- 优先沿用不冲突的既有工具别名。旧项目共享同一 Host 前缀而需要同时使用时，先为各项目明确不同别名。无法确定映射时显示待确认，不按名称、路径或列表顺序猜测。手工发布的普通 Service 保留原用途。原有直连 MCP 需在 OI 侧发布，再依真实来源重新核验授权。
 - 在途 Run、已保存的 ModelCall、ToolCall 和 OI 回执保留原来源与名称，旧绑定失效时不能重放到新实例。历史项目 Skill 引用若只包含 `root_id/包名` 且无法验证项目归属，要求从目标项目重新列举。
 
 ## 验收
 
-[Windows 安装 Browser 与同一 Run 验证](../goals/oi-http-workspaces.md#windows-bundle) · [MAC-WS-01 与跨仓补充检查](../goals/oi-http-workspaces.md#mac-ws-01)覆盖真实 macOS Host 的双项目交错读写、同名 Skill、单会话多选、同源去重、授权变更和恢复。验收分别记录目录快照、对模型实际暴露的工具、ToolCall、OI 调用号、实例与实际目录。现行单选用例保留为回归基线。
+[Windows 安装 Browser 与同一 Run 验证](../goals/oi-http-workspaces.md#windows-bundle) · [MAC-WS-01 与跨仓补充检查](../goals/oi-http-workspaces.md#mac-ws-01)覆盖真实 macOS Host 的双项目交错读写、同名 Skill、单会话多选、同源去重、授权变更和恢复。验收分别记录目录快照、对模型实际暴露的工具、ToolCall、OI 调用号、实例与实际目录。历史单选用例保留为回归基线。

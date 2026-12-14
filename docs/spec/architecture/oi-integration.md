@@ -2,7 +2,7 @@
 
 RA 通过同一套 OIS 协议消费 Service，并按授权把自身能力作为 App 登记给 OIS。调用者通过 Service 和成员指定获准的操作。RA 核验目标并处理资源变更、Agent 交办或指定会话投递。
 
-[OI HTTP 适配器](../../../src/catalog/oi_http.rs)与[原生 SDK 入口](../../../src/store/native.rs)保留各自兼容范围。下图表示目标数据流，资源管理细节见[统一管理入口](#ra-management)。
+RA 用 [HTTP 适配器](../../../src/catalog/oi_http.rs)发现、配对并读取授权目录。完成原生绑定的调用走[内嵌 SDK](../../../src/store/native.rs)。下图描述这一主路径。管理操作另见[统一管理入口](#ra-management)。
 
 ```mermaid
 flowchart TB
@@ -57,6 +57,26 @@ flowchart TB
 | 独立 OIC | 复用相同协议，提供通用安装和实例托管能力。工作区由 Host 上的 Workspace OIApp 组织。独立 OIC 的内置 `oic` 管理 App 和本机 CLI 共用宿主管理逻辑。Agent 通过该 Host 获准发布的管理 Service 远程配置和安装。 |
 | OIS | 按通用规则核验登记、发布、消费、订阅及调用权限，传递发布者的契约元数据。维护固定来源、绑定修订、调用与反向路径。不解析 Agent 的私有会话。 |
 | Loom Core | 提供事务发件箱、订阅进度、路由、重投、回执关联及插件运行库。RA 定义上下文、Goal 等扩展点与授权，Core 管理插件版本、实例和受限 Lua 调用。 |
+
+<a id="actor-identity"></a>
+
+## 跨部署调用的身份（目标，待实现）
+
+**现状。** [RA 出站代码](../../../src/store/native.rs)在调用指定的 `remote-agent` 和 `ra-home` SDK 目标时注入 `caller`，包含部署、所有者和 Agent ID。OIS 受信转发时带上 `caller_peer`，[目标 RA](../../../src/store/native/management.rs)核对入口绑定及真实归属。下述目标采用 [Core 身份契约](https://github.com/wyw-ai/loom-core/blob/main/docs/spec/identity.md)，切换后只接受统一位置，不并写或回退到上述字段。
+
+**出具身份。** RA 为其管理的 Agent 分配稳定的 `ActorRef = {issuer, subject}`。两项均为区分大小写的非空字符串，不能含空白。发行方在受信范围内唯一，同一发行方不得把一个主体标识分配给不同对象。RA 持久维护该引用到逻辑部署、所有者与 Agent 实体的绑定，所有副本共用。换 Pod、模型或 Session 保留同一身份。删除、转让或同名重建时必须阻止原 Run 和原绑定继续行权。宿主按绑定查归属，不能从显示名或字符串片段推断。
+
+**随调用传递。** 跨部署命令需要主体时，宿主把 `InvocationContext` 放在 `payload.invocation`，与 `arguments` 分离。入口按契约决定是否需要主体，普通命令和事件无需一律携带。模型、Lua、外部消息正文都不能提供可信身份。
+
+| 字段 | 由谁填写，如何解释 |
+| --- | --- |
+| `caller`（必填） | 本次实际行为主体的 ActorRef。RA 从受信 Run 确定 Agent，直接调用和代为派发的 Code Mode 子调用都保留它。透明中转逐跳核验后保留原主体。接件 Agent 独立决定再发起操作时，使用自己的身份。 |
+| `on_behalf_of`（可选） | 此次受托代表的主体引用。按当前操作、目标、范围和期限核验委托。更换代发 Agent 时，对外身份可以保持不变，新调用者须独立获准。接件、转发及引用原消息都不自动产生新委托。 |
+| `initiator`（可选） | 可核实且允许披露的最初发起者引用，只用于追溯。无法确认时省略。 |
+
+**入站核验。** Peer 验签确认相邻端点，`principal` 确定服务调用凭据对应的主体。目标 RA 还须验证发行方、受信转发路径、实际调用者及委托，按入口策略复核 Service 与本地资源权限。需要身份的入口缺乏可信证明时拒绝，不降为服务身份。用实际调用者的部署、所有者和 Agent 绑定识别自改，即使代理他人或经文件入口也执行[相同的字段限制](../reference/agent-management.md#revisions)。
+
+**隔离与重送。** 保留 Core 原请求作用域和 `principal`，将完整调用上下文与目标绑定、参数一起固定。同键改身份或参数即冲突，返回已有结果前复核读取权。交办的 `decision_id` 去重与 `occasion_key` 私有会话选择都要区分受信来源、服务主体、入口、目标范围及实际调用者。不同被代表方也不得共用私有会话。回执沿原请求返回，不按署名或发起人改道。[验收](../goals/project.md#actor-tests)
 
 <a id="deployment"></a>
 
@@ -131,12 +151,12 @@ sequenceDiagram
 
 ## RA 如何接入 Core 存储
 
-[Core 存储契约](https://github.com/wyw-ai/loom-core/blob/main/docs/spec/storage.md)首版覆盖单机 SQLite 和多实例 PostgreSQL。独立使用 Core 时默认 SQLite。嵌入时宿主可以注入 SQL 连接池和事务适配器。RA 单机接入复用[当前 HOME 的数据库](../../../src/main.rs#L31) `LOOM_HOME/state/loom.db` 和[宿主事务](../../../src/store.rs#L419-L427)，无需再为 Core 配置一份数据库。
+[数据库入口](../../../src/database.rs)在单机使用 `LOOM_HOME/state/loom.db`，设置 `LOOM_DATABASE_URL` 时按 `LOOM_NAMESPACE` 接入 PostgreSQL。RA 运行状态与内嵌 Core 复用选定后端和[宿主事务](../../../src/store.rs)。无需再为 Core 配置一份数据库。[Core 存储契约](https://github.com/wyw-ai/loom-core/blob/main/docs/spec/storage.md)
 
 - **表和迁移的归属。** RA 管理 Agent、Session、Run、ToolCall 和 Delivery 等业务表及其迁移。Core 管理自己的内部表、版本和迁移。RA 通过 Core 接口读写通用状态，旧 HOME 升级时沿用[原运行记录和进度](#共用-core-时的兼容边界)。
 - **共同提交。** RA 开启本地事务，将同一事务交给 Core。发送时，ToolCall 与待发命令一起保存。收件时，Core 的去重记录与 RA 的业务结果、待发回执一起保存。由 RA 统一提交或回滚，提交后才允许发布或确认传输。OIS 独立完成自己的本地事务。
 - **按逻辑部署共享。** 同一逻辑部署的实例使用同一权威数据库和稳定的 `namespace` 共享 Core 状态，每个实例保留独立身份。RA 与 OIS 即使共用物理数据库也使用不同的 `namespace`，仍通过 Redis Streams 通信。相同的库地址或 Redis 连接都不授予访问另一部署状态的权限。
-- **多实例前提。** RA 跨机接手还要求相关业务状态、租约、插件修订和文件均可由合格实例一致访问，见[共享状态与文件](runtime.md)。Core 提供 PostgreSQL 适配器并不代表 RA 已完成业务库迁移或具备跨机多副本运行能力。
+- **副本接手。** 同部署各实例还要共享业务状态、租约、插件修订、Note 和附件。见[运行约束](runtime.md#multi-pod)与[浏览器联验](../../acceptance/core-oi-results.md#故障恢复与隔离)。同库的多进程实测不能代替目标环境的故障演练。
 
 <a id="registration"></a>
 
@@ -278,12 +298,16 @@ sequenceDiagram
 1. 微信事实可以同时触发 Today Use 已有的 Action 和独立规则 App。规则命中后经 OIC 调用[已发布的入口](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/ois-access.md#ra-entry)。OIS 保留实际调用主体、原请求、稳定决定标识及获准来源引用。普通事实、目录变化和工具回执均不自行触发新交办。
 2. RA 按可信来源及入口绑定核实租户、目标、材料可见范围与回复依据。调用正文不能指定私有 Session 或覆盖身份。`occasion_key` 只帮助辨认场合。需要追溯来源时，幂等登记获准的来源材料及其引用，无需把全部群消息复制进 RA。
 3. Core 按请求去重。对于同一规则决定的重复提交，RA 再按可信来源、稳定 `decision_id` 和目标范围去重，同键异参拒绝。原子保存收件记录、Delivery、后续可恢复待办和待发回执。**本例的成功条件是已可靠收件**，无需等待模型或 Run 结束。交付最终答复的对象与权限由 RA 另行核验。
-4. 启用 Matter 策略时，已有可信回复关联优先，否则按接收 Agent 与场合复用或创建空闲 Matter，省略场合用该 Agent 的默认范围。同场合并发首次收件只建一份空闲 Matter。忙碌时沿用 Session 收件策略。现行 [Delivery](../../../src/store/delivery.rs) 对无 Session 的 `start_run` 直接新建，按场合选择仍待接入。
+4. [现行 `call_agent` 收件](../../../src/store/native.rs)按所有者、通信域、来源、服务主体、入口、绑定、目标 Agent 与可信调用者信息隔离，`oi_occasions` 在此范围内按 `occasion_key` 保存私有 Session 映射。省略场合时用该范围的默认键。`send_message` 另按权限定位已有 Session。两条路径都在受理事务内核对运行状态，有可补充的 Run 时交给 `add_input`，否则用 `start_run`。
+
+**与 Chat 和 One 的分工。** Chat 维护消息、参与关系与获准的通知，接入方决定是否交办到 RA。Scope、消息作者和 RA 私有 Session 各有独立身份。同一条消息的重投不能制造第二次交办，回复目标与代表权按发送时的授权复核。[Chat 目标契约](https://github.com/wyw-ai/loom-chat/blob/main/docs/spec/README.md#identity)
+
+One 规划的 Matter 插件需要优先按可信回复归属定位，再由空闲 Matter 接待未归类来信。静默入队、标记、领取、转交和重建上下文属于[待实现的宿主扩展](../reference/event-catalog.md#one-inbox)。按场合选到 Session 只解决现有入口的定位问题，不能当作这些能力已通过验收。
 
 ## 共用 Core 时的兼容边界
 
 - **本地与跨部署分离。** RA 内部仍可用 SQLite 或私有 Redis 按事件 ID 分发。跨部署按[统一事件协议](https://github.com/wyw-ai/loom-core/blob/main/docs/spec/protocol.md)发送获准正文或可读取的引用，不能直接写入旧 `runtime` 流。WebUI 的单 Run SSE 继续展示输出。对外事实订阅只发布获准投影，私有回执只回原请求。
 - **保留原运行记录。** 升级旧 HOME 时保留事件 ID、`runtime` 与插件订阅身份、已消费及未确认项、待发记录。Dispatch 的历史位置和发件箱发布顺序分别接续。现有 Lua 插件沿用原包、注册名、设置和调用约定。
-- **区分接入能力。** 支持普通 Action 的 OIS 未必支持受限委托。发现执行器时单独核实相关能力。多执行器的选取配置、委托字段和结果共享策略的配置方式留给实现设计。
+- **区分接入能力。** 支持普通 Action 的 OIS 未必支持受限委托。发现执行器时单独核实相关能力。跨 OIS 返回结果还需来源共享授权。[多凭据与执行器配置](../../../deploy/README.md#一个-ois-上有多组消费凭据)
 
-具体 SDK 签名、插件拆包和对外 Action 清单由实现设计确定。示例没有承诺发布所有 Agent、提供任意 Session 访问或等待最终答复的同步接口。[跨仓验收](../goals/project.md#oi-interop)
+[可发布的管理 Action](../reference/agent-management.md#actions)按入口分别开放，默认不发布全部 Agent 或任意 Session 访问权。收件回执不等待最终答复。[跨仓验收](../goals/project.md#oi-interop)

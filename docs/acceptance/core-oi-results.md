@@ -10,7 +10,7 @@
 
 1. 同一 Run 执行 `plan_install`，浏览器核对目标 Host、来源、包摘要、两个待发布成员及 Agent 和 Session 范围。停止发起进程，换另一个 HOME 完成批准。
 2. 模拟审批响应丢失后重交。只执行一次安装，OIS 调用记录的消息号、请求号与回执关联一致。自动选入发起 Session，另一个 Session 和 Agent 默认选择保持原状。
-3. `refresh_tools` 后在原 Run 查到 Browser，由 Code Mode 使用 Browser 创建的会话打开页面。核对一次 `open_tab`、实际标签页、导航状态与最终 URL。撤 Agent 授权后原会话不能调用，撤 Service 后 OIS 拒绝新请求。
+3. `refresh_tools` 后在原 Run 查到 Browser，由 Code Mode 使用 Browser 创建的会话打开页面。核对一次 `open_tab`、实际标签页、导航状态与最终 URL。撤 Agent 授权后原会话不能调用，撤 Service 后 OIS 拒绝新请求。 这里保留测试当时的工具名，当前调用见 [`refresh_context`](../spec/reference/agent-management.md#refresh-context)。
 
 | 记录 | 实测值 |
 | --- | --- |

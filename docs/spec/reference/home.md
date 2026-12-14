@@ -1,8 +1,8 @@
 # LOOM_HOME 与文件资源
 
-**单机兼容。** 通过 `--home` 或 `LOOM_HOME` 指定本机的持久目录。服务在这里发现定义、应用修订并管理本地数据。**多 Pod 目标。** 一套 RA 部署只有一份逻辑 HOME，资源和修订由 PostgreSQL 统一管理。下文的定义路径在单机可对应实际文件，在集群里用于寻址逻辑资源。Agent 可操作的项目工作区另由 OI 授权。
+**单机。** 通过 `--home` 或 `LOOM_HOME` 指定本机的持久目录。服务在这里发现定义、应用修订并管理本地数据。**多 Pod。** 一套 RA 部署只有一份逻辑 HOME，资源和修订由 PostgreSQL 统一管理。下文的定义路径在单机可对应实际文件，在集群里用于寻址逻辑资源。Agent 可操作的项目工作区另由 OI 授权。
 
-七个顶层目录及其资源归属是首版设计约定。下文的 YAML 展示完整的资源关系，具体键名、标识拼法、插件如何分包仍可在接口定版时调整。仓库当前提供设计规范。[实例目录示例](../../design-review.md#home)
+以下列出资源的逻辑归属。配置示例用于理解资源关系，部署使用[初始化手册](../../../deploy/README.md)，维护 Agent 时按[管理契约](agent-management.md)校验修订与授权。
 
 <a id="layout"></a>
 
@@ -11,9 +11,9 @@
 | HOME 内的位置 | 内容与维护方 |
 | --- | --- |
 | `packages/<plugin-id>/<version>/` | 发布者提供的不可变包版本，包含声明、Lua 入口，可随包提供 schema、Agent 模板、提示模板和文档。相同版本可供多个实例使用。 |
-| `plugins/<instance-id>/` | 部署者选择的包版本、启用状态、实例设置及该插件解释的具名资源，例如 MCP 连接和工具管理实例的 Toolset。 |
+| `plugins/<instance-id>/` | 部署者选择的包版本、启用状态、实例设置及该插件解释的具名资源，例如工具管理实例的 Toolset。 |
 | `agents/<agent-id>/agent.yaml` | 可独立寻址的 Agent 定义，持有角色指令、模型、工具绑定及按消费插件实例区分的扩展配置。可以直接编写或[从模板创建](#agent-templates)。 |
-| `tools/<local-id>/` | 部署者添加的独立 Tool，含 `tool.yaml` 与其引用的处理函数。包自带 Tool 位于相应包版本中，MCP Tool 来自远端发现。 |
+| `tools/<local-id>/` | 部署者添加的独立 Tool，含 `tool.yaml` 与其引用的处理函数。包自带 Tool 位于相应包版本中，外部 Service 成员按 OI 授权目录发现。 |
 | `dispatches/<dispatch-id>/` | 一份投递安排的 `dispatch.yaml` 和可选的 `rule.lua`。触发方式、目标和规则属于该安排。 |
 | `state/` | 宿主管理的运行与应用状态。单机部署可在这里打开或创建 `loom.db`。 |
 | `artifacts/` | 保存本地附件、二进制结果等产物。`notes/<session-id>/<note-id>.md` 保存所属 Session 的文本 Note。宿主按来源及调用者权限解析引用。 |
@@ -68,7 +68,7 @@ line_count: 1
 
 ## Agent、独立 Tool 与投递安排
 
-下列三个 YAML 文档分别保存到注释所指的路径。发布 Agent 可以按稳定 ID 引用单个 Tool 或整个 Toolset。示例选择两个单独的工具。若希望多个 Agent 共用同一份成员表，可改为绑定[混合工具集](tool-sources.md#mixed-toolset)。工具能否出现在本轮模型请求，以及调用时能否真正派发，均受当前授权约束。
+发布 Agent 可以按稳定 ID 引用单个 Tool 或整个 Toolset。下面示例只绑定本地标签格式检查，CI 报告由交办方提供。需要主动向 CI 查报告时，通过 [OI 授权和选择](oi-http-workspaces.md#selection)装配相应 Service。模型可见范围和实际派发均受当前授权约束。
 
 普通交办和 Goal 默认均可执行任意轮推理。要为一个 Agent 设定每个 Run 最多调用主模型的轮数，可在 `agent.yaml` 顶层设置 `max_rounds: 80`，或向 `PATCH /api/agents/{id}` 提交 `{"max_rounds":80}`。提交 `{"max_rounds":null}` 可清除该 Agent 的设置。服务级上限由正整数环境变量 `LOOM_MAX_ROUNDS` 配置，移除该变量并重启服务即可清除。一次 Goal 还可以通过交办的 `goal.max_rounds` 指定上限。创建 Run 时取各项已设置上限中的最小值，上限包含最后一轮收尾。后续修改配置从下一个 Run 生效。
 
@@ -78,14 +78,13 @@ apiVersion: loom/v1alpha1
 kind: Agent
 id: release
 name: 发布验收
-description: 核查发布标签与 CI 报告。
+description: 核查发布标签与收到的 CI 报告。
 instructions:
   owner: 根据实际报告给出发布结论，写明缺失的证据。
   self: ""
 model: {default: chat-primary, fallbacks: [chat-backup]}
 tools:
   - tool: home.check_release_tag
-  - tool: mcp.ci.get_report
 ---
 # tools/check_release_tag/tool.yaml
 apiVersion: loom/v1alpha1
@@ -114,10 +113,10 @@ rule:
   type: fixed
   target: {agent_id: release}
   action: start_run
-  message: 核查发布标签和 CI 报告。
+  message: 核查发布标签和收到的 CI 报告。
 ```
 
-`handler.lua` 与 `tool.yaml` 同目录。工具管理插件加载它，按来源登记为 `home.check_release_tag`。示例中的 `mcp.ci.get_report` 假设连接 `ci` 已发现远端 `get_report`。若安排使用脚本，可把同一文件的 `rule` 换为 `{type: lua, entrypoint: rule.lua, params: {agent_id: release}}`。规则输出投递意图，宿主负责实际投递和入箱。直接提交、定时及来源事件触发复用这项约定。[资源与 Lua 实现示例](../../design-review.md#resources)
+`handler.lua` 与 `tool.yaml` 同目录。工具管理插件加载它，按来源登记为 `home.check_release_tag`。若安排使用脚本，可把同一文件的 `rule` 换为 `{type: lua, entrypoint: rule.lua, params: {agent_id: release}}`。规则输出投递意图，宿主负责实际投递和入箱。直接提交、定时及来源事件触发复用这项约定。[早期资源与 Lua 示例](../../design-review.md#resources)
 
 <a id="agent-templates"></a>
 
@@ -172,65 +171,15 @@ spec:
 
 每个包版本有发布者维护的声明。每个实例有自己的标识、版本选择和部署设置，实例 ID 与包 ID 可以不同。配置字段的默认值与校验约束随包版本声明，宿主将生效值提供给该实例的 `ctx`。资源有独立标识和生命周期时，由插件解释其格式，并由对应资源服务管理。[Settings 与资源接口](contracts.md#资源管理和事件投递)
 
-```yaml
-# packages/mcp/1.0.0/plugin.yaml
-apiVersion: loom/v1alpha1
-kind: PluginPackage
-id: mcp
-version: "1.0.0"
-entrypoint: plugin.lua
-settings_schema:
-  type: object
-  properties:
-    timeout_ms: {type: integer, minimum: 1, default: 5000}
----
-# plugins/mcp/instance.yaml
-apiVersion: loom/v1alpha1
-kind: PluginInstance
-id: mcp
-package: mcp
-version: "1.0.0"
-enabled: true
----
-# plugins/mcp/settings.yaml
-timeout_ms: 8000
----
-# plugins/mcp/connections/ci.yaml
-apiVersion: mcp.loom/v1alpha1
-kind: MCPConnection
-id: ci
-transport: streamable-http
-url: https://ci.example.org/mcp
-credential_ref: ci-read
-```
+插件作者可随包组织 Tool、Toolset、Skill 或文档。来源插件可定义接收外部事实的 EventSource，其身份与引用它的投递安排分开。
 
-再接一台文档服务器时，同一实例可增加 `connections/docs.yaml`，独立设置 `id`、地址和凭据引用。远端工具按连接发现和登记。插件作者也可随包组织 Tool、Toolset、Skill 或文档。来源插件还可定义接收外部事实的 EventSource，其身份与引用它的投递安排分开。[具名资源、包内工具集与来源示例](../../design-review.md#packages)
-
-### 官方能力的目录索引
-
-以下为首版分包示例。目标架构保留 RA 自身资源、上下文与运行管理的[内置工具](contracts.md#builtin-tools)。涉及外部执行的 Lua、MCP 与 Code Mode 示例按兼容路径理解。模型提交的程序由 OI 侧的 [Code Mode 执行器](../architecture/oi-integration.md#code-mode)运行。
-
-以下 17 行覆盖官方能力的一种**候选分包**。包内示例均相对于 `packages/<包名>/<版本>/`，省略共同的 `plugin.yaml`、`plugin.lua`。实例资源相对于 `plugins/<实例标识>/`，省略共同的 `instance.yaml`。花括号给出该实例 `settings.yaml` 的示例值。`{}` 表示使用包默认值，可省略设置文件。完整包树、设置和主备模型、Skill 来源的 YAML 见[逐包目录与示例](../../design-review.md#packages)。
-
-| 建议包名 | 包内代表文件 | 实例设置、其他资源或运行数据的归属 |
+| 配置目标 | 维护入口 | 校验依据 |
 | --- | --- | --- |
-| `system-prompt` | `lua/sections.lua` | `{}`。来源插件贡献 section，宿主可按 Session 和 ModelCall 追溯实际指令。 |
-| `inference-trigger` | `lua/should_invoke.lua` | `{}`。宿主在 Run 上保存推理决定与输入边界。 |
-| `context-builder` | `lua/build.lua` | `{}`。宿主保存出站输入或可还原该输入的引用。 |
-| `model-provider` | `lua/invoke.lua` | `{request_timeout_ms: 60000}`。由该插件登记模型时，`models/chat-primary.yaml`、`models/chat-backup.yaml` 分别提供逻辑 ID、远端部署名、凭据引用与能力。 |
-| `tool-registry` | `lua/catalog.lua`、`tools/activate.lua` | `{}`。实例中的 `toolsets/release_check.yaml` 可显式组合 HOME 与 MCP 工具。长期绑定属于 Agent，临时开启属于 Run。 |
-| `code-mode` | `lua/entry.lua` | `{max_parallel_calls: 4}`。父子 ToolCall、执行进度与回执由宿主关联。 |
-| `mcp` | `lua/connection.lua` | `{timeout_ms: 8000}`。一个实例可管理 `connections/ci.yaml`、`connections/docs.yaml` 等多条连接。Lua 接入方式已定，是否随包默认安装待定。 |
-| `skills` | `lua/discover.lua` | `{}`。可选接入。`sources/team.yaml` 可指向获准读取的 `skill-packs/team/`，各技能自行维护 `SKILL.md`、模板及其他材料。 |
-| `compaction` | `lua/compact.lua`、`prompts/summarize.md` | `{summary_model: chat-primary, target_summary_tokens: 1200}`。摘要保留来源范围及内容和策略版本，已提交输入可还原。 |
-| `branch` | `lua/branch.lua`、`routes/branches.lua` | `{}`。宿主为子 Session 保存来源、不可变前缀引用和幂等结果。 |
-| `goal` | `lua/continue.lua`、`prompts/continue.md` | `{}`。调用方按交办显式选用。目标、完成条件、进度和续跑决定随原 Run 保存。 |
-| `composer-suggestions` | `lua/suggest.lua`、`prompts/suggest.md` | `{enabled: true, model: chat-primary, timeout_ms: 1500}`。插件已装配时，该开关控制可选的只读采样。推荐绑定调用者和回复快照，实际发送才产生用户投递。 |
-| `dispatch` | `lua/evaluate.lua`、`tools/dispatch.lua` | `{}`。安排位于 HOME 顶层的 `dispatches/`。宿主保存求值、投递与收件进度。 |
-| `http-source` | `lua/ingress.lua` | `{max_body_bytes: 1048576}`。HTTP 适配器把请求交给 Dispatch。Webhook 来源是可扩展示例。 |
-| `timer-source` | `lua/timer.lua` | `{default_timezone: Asia/Shanghai}`。安排可以声明自己的时区。一次到期发生标识关联原次求值。 |
-| `tool-results` | `lua/preview.lua` | `{preview_chars: 1600}` 为候选预览设置，只影响模型本轮看到的内容。大文本 Note 由宿主在接纳结果时保存，正文按 [Note 接口契约](contracts.md#notes)读取。二进制结果沿其授权内容引用读取。 |
-| `harness-admin` | `lua/inspect.lua`、`tools/context_preview.lua` | `{}`。自管理及预览复用获准的资源服务。随包文档按版本登记，可重建索引。 |
+| RA 自身资源、上下文和运行 | [内置工具](contracts.md#builtin-tools)与 [Agent 管理](agent-management.md) | 当前身份、获准操作、资源修订与审计记录 |
+| 外部工作区、Skill 和普通 Service | [OI 目录与会话选择](oi-http-workspaces.md) | OIS 当前授权、Agent 范围、Session 选择和来源修订 |
+| 运行模型提交的 Lua 程序 | [Code Mode 执行器](../architecture/oi-integration.md#code-mode) | 执行器授权与子调用委托分别复核 |
+
+首轮候选分包和 MCP 实例示例仅用于[历史追溯](../../design-review.md#packages)。
 
 <a id="apply"></a>
 
@@ -241,14 +190,14 @@ credential_ref: ci-read
 | 发现与应用 | 单机启动扫描或显式应用时校验 schema、引用与操作权限。多 Pod 从共享库读取已应用修订。单个资源的 YAML 和引用的 Lua 作为同一修订应用。`apiVersion` 识别文件结构，`revision` 标识已经应用的内容。 |
 | REST 写入与并发更新 | 文件和已有资源的 REST 表达读写同一份定义，经过同一校验和持久化路径。写入按期望修订检测冲突。多 Pod 在同一事务内保存新修订并切换生效版本。插件实例设置走统一 Settings 服务，独立的连接等资源走所属服务。 |
 | 失败与读回 | 区分待应用内容、上次生效修订及本次错误。校验或装配失败时，已有可用版本继续服务。安装、针对目标启用和模型实际可见是三个分别可查的状态。 |
-| 执行与接续 | Run 保留受理时的 Agent 定义及绑定依据。ModelCall 保存实际输入和工具目录。ToolCall 固定执行者、工具版本与配置修订，同一次调用重试或换 worker 时仍可取回。资源保存本身不改写在途调用。目标架构允许通过 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) 更新原 Run 下一次 ModelCall 的获准目录，实际派发仍复核当前授权。 |
+| 执行与接续 | Run 保留受理时的 Agent 定义及绑定依据。ModelCall 保存实际输入和工具目录。ToolCall 固定执行者、工具版本与配置修订，同一次调用重试或换 worker 时仍可取回。资源保存本身不改写在途调用。在途 Run 可通过 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) 更新原 Run 下一次 ModelCall 的获准目录，实际派发仍复核当前授权。 |
 
 <a id="persistence"></a>
 
 ## 持久化与迁移边界
 
-宿主持久保存 Event、Delivery、Inbox、Run 等待与 Goal 进度、调用、应用记录及其版本引用。[多 Pod 部署目标](../architecture/runtime.md#multi-pod)要求各副本从同一 PostgreSQL 读取有效资源和历史修订，包含可还原的插件包、脚本及设置。Note、附件和二进制结果保留稳定引用，正文须由合格副本共同访问的持久存储承载。单机可继续用本地 `artifacts/`。
+宿主持久保存 Event、Delivery、Inbox、Run 等待与 Goal 进度、调用、应用记录及其版本引用。[多 Pod 部署](../architecture/runtime.md#multi-pod)要求各副本从同一 PostgreSQL 读取有效资源和历史修订，包含可还原的插件包、脚本及设置。Note、附件和二进制结果保留稳定引用，正文须由合格副本共同访问的持久存储承载。单机可继续用本地 `artifacts/`。
 
-服务默认在 `LOOM_HOME/state/loom.db` 保存业务事实、事务发件箱及本地总线的消费进度。同一台机器上的 API 与 worker 共享这一文件，重启后可继续消费。切换到 Redis Streams 时，业务状态和各订阅的处理记录继续保存在原 HOME。[分发与切换](../architecture/runtime.md#event-distribution)
+单机默认在 `LOOM_HOME/state/loom.db` 保存业务事实、事务发件箱及本地总线消费进度。使用 `LOOM_DATABASE_URL` 的多副本从同一 PostgreSQL 读写，Redis Streams 负责分发。切换总线不会迁移业务数据或处理记录。[分发与切换](../architecture/runtime.md#event-distribution)
 
 插件私库、按实例隔离的命名空间、带版本及执行结果的迁移均属候选。迁移或清理后，仍在处理的逻辑调用必须可接续，已发送的输入仍可按记录还原。ZIP 分发、插件迁移脚本与执行任意 SQL 的接口均待评估。简单 Lua 文本可走同一安装、版本登记和启用流程。

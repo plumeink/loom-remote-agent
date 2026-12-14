@@ -6,8 +6,8 @@
 
 | 调用方的意图 | 使用的入口 | 结果如何认定 |
 | --- | --- | --- |
-| 定义或查询 Agent、插件、MCP 连接 | 对应资源的 REST 服务。插件可以登记自己的资源路由，生效接口随安装和启用情况变化 | 读回该资源及生效配置。MCP 连接的配置由 MCP 插件解释 |
-| 从 HOME 或客户端维护同一份定义 | 文件应用和 JSON REST 服务复用同一资源管理入口。多 Pod 目标中，Agent 通过 OIS 调用 [Filesystem · RA HOME](home.md#ra-home)，WebUI 使用 RA API，均按资源权限和期望修订写入 | 成功后各副本可读回同一份已应用定义。修订过期返回冲突，校验失败时旧修订继续生效。独立 Tool 的管理与显式应用的 HTTP 路径待定。 |
+| 定义或查询 Agent、插件与 OIS 连接 | WebUI 使用 RA 授权接口，按各类资源的权限操作 | 读回已生效修订，另核对 OI 的发布、授权和 Session 选择 |
+| 维护同一份 Agent 定义 | 自身用 `loom.self`，跨 Agent 管理使用获准的 `remote-agent` Service。WebUI 使用 RA API，获专门授权时也可使用 [Filesystem · RA HOME](home.md#ra-home) | [管理入口](agent-management.md)复用资源校验，按期望修订写入。版本过期返回冲突，校验失败保留有效定义。 |
 | 按模板创建 Agent | 插件可以声明提供的模板 YAML，也可以声明自己消费的 Agent 配置 schema（候选键 `agent_config_schema`）。创建时由宿主按目标插件实例校验配置、工具绑定及调用者权限 | 生效配置随新 Agent 的修订保存，对应实例通过 `ctx.agent_config` 读取自己的配置。插件实例的 Settings 独立管理。[模板与 Agent 修订](home.md#agent-templates) |
 | 配置插件 | 统一的 `/api/settings/{plugin}` 资源。宿主负责按插件声明校验配置，并把本次生效值交给插件的 `ctx` | 插件以生效版本工作；应能区分配置已提交与运行侧已应用 |
 | 上报、留档或交办 | 上报 Event，再按意图向 Agent 或 Session 定向投递。投递安排支持直接、定时、按条件三种方式，用户可通过 API 配置，也可授权 Agent 管理同一份安排 | 入箱、接收方已处理、Run 已完成是三个可区分的结果。只将资料投给 Session 时可以没有 Run |
@@ -51,15 +51,15 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 | 推理和输入组装 | 是否发起模型调用、哪些材料进入本轮 message list 是两个独立策略。处理本轮请求时先取得推理决定，再构建输入并使用选定的模型实现 |
 | Goal 续跑 | 调用方可在新交办中选择官方 Goal 插件并给出目标和完成条件。插件在交付前可请求原 Run 继续推理，模型核对证据后显式标记目标完成。宿主按 Run 的等待、取消、预算和交付条件执行决定。具体字段和操作名留待接口评审。 |
 | 活跃 Goal 的模型输入 | 主模型每次推理都能读到本轮有效的目标和完成条件，使用压缩历史时同样适用。只有 Goal 主动续跑才加入角色为 `user`、来源为 `goal` 的说明；工具回执唤醒时带入对应结果或可回读的引用。消息封装按提供方协议适配，在模型输入和调用记录中标明续跑说明的来源。见[输入组装与留档](../architecture/runtime.md#goal-续跑时模型收到什么)和[压缩规则](../architecture/runtime.md#活跃-goal-与上下文压缩)。 |
-| 工具执行 | 可用工具默认经 Code Mode 调用，`direct` 成员同时接受原生调用和 Code Mode 子调用。两条路径使用同一逻辑 Tool ID 并复核同一授权。宿主按当前能力提供 `code_exec`、OI 目录查询 `search_tools` 和活跃 Goal 的 `goal_complete`。独立 HOME Tool、插件随包工具、内置和 MCP 来源共用注册、授权、版本绑定及回执语义。 |
-| 混合工具集 | 部署者可在工具管理实例登记一份成员表，引用自定义 Lua 与 MCP 工具。Agent 绑定该集合后，宿主按 Tool ID 去重、按成员授权并固定本轮目录。集合编辑或连接下线后，在途调用仍按原绑定关联回执。[来源、配置与派发契约](tool-sources.md) |
+| 工具执行 | 获准的 `direct` 成员可原生调用。已装配 [Code Mode](../architecture/oi-integration.md#code-mode) 时也可按委托范围调用，复核相同的逻辑身份与授权。无可用执行器时不提供 `code_exec`，仍可使用获准的内置工具。 |
+| 工具集 | Agent 绑定获准的 Toolset。宿主按成员授权、去重并绑定版本。修改集合或下线连接后，在途调用仍按原绑定关联回执。[来源、配置与派发](tool-sources.md) |
 | 外部操作恢复 | 工具适配器声明首次受理回执丢失后，外部服务支持哪些查询或幂等重试方式。宿主对原生和 Code Mode 调用使用同一套[恢复规则](#外部工具的恢复能力)。 |
-| MCP 与自定义 Lua | MCP 插件按连接发现并登记远端操作，独立及随包 Lua 工具按来源登记处理函数。[工具来源契约](tool-sources.md) |
-| OI Service 接入 | 目标契约按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [旧版单选契约](oi-http-workspaces.md#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md) |
-| 系统指令 | Run 受理时绑定 Agent 的所有者指令和自写指令。工具、工具集及其他插件可注册、刷新、撤出 section，后续每次模型调用前核对 section 的变化 |
+| 自定义 Lua | 独立及随包 Lua 工具按来源登记处理函数。旧直连 MCP 示例仅供[历史回归](tool-sources.md)。 |
+| OI Service 接入 | 按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [目标与验收](../goals/oi-http-workspaces.md) |
+| 系统指令 | Run 受理时绑定 Agent 的所有者指令和自写指令，显式[刷新](agent-management.md#refresh-context)后从下一次模型调用采用变更。工具、工具集及其他插件可注册、刷新、撤出 section，后续每次模型调用前核对 section 的变化 |
 | 压缩和分支 | 官方能力覆盖上下文压缩和 `branch`。压缩需要保留对所覆盖历史的追溯；分支从指定历史位置产生独立 Session，可引用原 Event。父 Run 中已经派发的工具及其迟到结果仍按原调用关联 |
 
-Tool 和 Toolset 的具体登记字段、Code Mode 脚本语言、扩展点名称、官方组件的独立分包均可在实现设计中细化。分支切点与压缩复用可对照[归档中的分支契约](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#session-branch)和[压缩流程](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#context-compaction)。
+Code Mode 的 Lua 执行环境由 OI 提供。分支切点与压缩复用可对照[归档中的分支契约](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#session-branch)和[压缩流程](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#context-compaction)。
 
 <a id="notes"></a>
 
@@ -138,7 +138,7 @@ Tool 和 Toolset 的具体登记字段、Code Mode 脚本语言、扩展点名�
 
 ## 完整评审索引
 
-[整体设计总览](../../design-review.md)把接口、订阅、HOME 目录及各插件的 YAML 放在同一份导航中。下列八项清单可追溯首轮归档的职责、候选名称、消费者和分工理由。
+下列八项仅用于追溯[首轮设计评审](../../design-review.md)的职责、候选名称和分工理由。
 
 | 要核对的问题 | 归档入口 |
 | --- | --- |

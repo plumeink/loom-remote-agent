@@ -1,13 +1,13 @@
 # 多 OIS 接入、工作区管理与会话多选
 
-本页描述接入和工作区行为。现有 [管理调用](../../../src/catalog/workspace_manager.rs) 与 [Run 多选](../../../src/catalog/run_selection.rs)是接入迁移时的核对依据。[部署与初始化](../architecture/oi-integration.md#deployment)、OIC 内置管理入口、工作区契约迁出 OI 平台和同一 Run 刷新工具均为待实现与联验的目标。[现有部署与迁移](../reference/oi-http-workspaces.md#legacy-selection) · [项目职责边界](project.md) · [接入与装配规范](../reference/oi-http-workspaces.md)
+本页列出部署、接入和多选的验收条件。对照[部署脚本与 Compose](../../../deploy/README.md)、[管理调用](../../../src/catalog/workspace_manager.rs)、[Run 多选](../../../src/catalog/run_selection.rs)和[主动刷新](../../../src/engine/tools/refresh.rs)核对实现。Windows 安装和多副本等已有[实测记录](../../acceptance/core-oi-results.md)。真实 Mac 和其他环境按下文分别验收。[职责边界](project.md) · [接入规范](../reference/oi-http-workspaces.md)
 
 ## 管理员只需接入一次
 
 | 时机 | 预期结果 |
 | --- | --- |
 | 部署 | OI 可独立部署。RA 发行包支持脚本手动部署和 Docker Compose 自动部署，既能组合启动所需服务，也能复用已有 OIS。重复初始化不覆盖已配对的连接、已有项目和授权。 |
-| 首次打开 RA | 单机可扫描本机 OIS 并一键连接，也可直接提交 URL。组合部署使用初始化时配置的地址。受保护能力在 OIS 授权。可连接多个 OIS，默认连接只影响预选。关闭 MCP 发布不影响发现和调用。原生配对后，RA 通过内嵌 OIC SDK 与 Core 调用管理和执行 Service，旧版 OIS 保留 HTTP 兼容。 |
+| 首次打开 RA | 单机可扫描本机 OIS 并一键连接，也可直接提交 URL。组合部署使用初始化时配置的地址。受保护能力在 OIS 授权。可连接多个 OIS，默认连接只影响预选。关闭 MCP 发布不影响发现和调用。原生配对后，RA 通过内嵌 OIC SDK 与 Core 调用管理和执行 Service，已有仅限 HTTP 的配置按原绑定使用。 |
 | Host 配对 | 独立 OIC 自带 `oic` 管理 App。配对时一次确认管理范围，按实际授权自动发布该 Host 的管理 Service。未获授权的 Agent 不能调用。无需另装管理应用或配置 Registry。 |
 | 本机工作区 | 单机标准安装随附独立 OIC，通过工作区 Bundle 交给 Workspace OIApp 初始化本机默认项目。Host 获准发布、RA 获准消费后自动发现。重启、增加 worker 和重复同步均不增建，尊重用户后续的停用或删除。 |
 | 新 Host 接入 | 独立的「工作区管理」按 OIS 和 Host 汇总获授权的工作区。有工作区管理入口的空 Host 可以创建第一个项目。自动接入开启时，范围内的已有项目自动出现，无需手填 Service、目录映射或另建连接。 |
@@ -61,4 +61,4 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 | 安装与恢复 | 确认后替换地址所指的包，摘要改变时旧批准失效。安装或发布回执中断时按原请求核对，已完成步骤不重做。未发布、未授权、未选用或执行器不可用时分别报告原因，刷新不补权。未核实导航结果时不得报告已打开。 |
 | 刷新与在途操作 | 后台同步不改 Run。显式刷新与旧工具同批发起，再换 Pod 重试。原调用、审批、在途脚本及迟到回执保持原绑定，下一次模型调用才使用新目录。刷新失败保留原修订，撤权后立即禁止新派发。同名新实例不能顶替旧目标。 |
 
-Windows 与 Mac 联验分别记录实测结论，包括实际打开网页和原生双项目读写。以下回归用例覆盖现有路径，不能替代新增验收。[RA API](../../../tests/acceptance_internal_tools.py) · [托管工作区](../../../tests/acceptance_managed_workspaces.py) · [双仓联验](../../../tests/oi_managed_e2e.py) · [本机安装](../../../deploy/local-workspace/README.md)
+Windows 与 Mac 联验分别记录实测结论，包括实际打开网页和原生双项目读写。以下首轮回归用于历史对照，涉及本机执行器时仅使用隔离的历史夹具。[RA API](../../../tests/acceptance_internal_tools.py) · [托管工作区](../../../tests/acceptance_managed_workspaces.py) · [双仓联验](../../../tests/oi_managed_e2e.py) · [本机安装](../../../deploy/local-workspace/README.md)

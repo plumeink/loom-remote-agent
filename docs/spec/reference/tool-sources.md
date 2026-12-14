@@ -1,8 +1,8 @@
-# MCP 与自定义 Lua 工具的接入
+# 工具来源与历史 MCP 夹具
 
-本页描述首版工具来源与既有配置。RA 的[内置工具](contracts.md#builtin-tools)处理宿主自身资源，外部工具统一由 OI 发布和执行，既有来源按[项目目标与职责边界](../goals/project.md)迁移。
+RA 的[内置工具](contracts.md#builtin-tools)处理宿主自身资源。外部能力通过 [OI 原生接入](../architecture/oi-integration.md)发布和执行。下文的 MCP 配置、发现及混合 Toolset 仅供 `legacy-fixtures` 调试回归，生产迁移见[项目边界](../goals/project.md)。
 
-MCP 连接、HOME 独立 Lua 工具和插件自带 Lua 工具通过同一注册与派发契约进入 Loom。Agent 可以绑定一个 Tool，也可以绑定跨来源的 Toolset。每个 Tool 有唯一执行者，每次 ToolCall 都能查回所用的来源、配置、参数和结果。首版覆盖 MCP 与 Lua，内部工具插件的 OI Service 自动接入另有独立规范。协议组合、配置键名和实例级 Toolset 的物理路径均保留为候选。[HOME 资源规范](home.md) · [工具接入设计归档](../../goal-shaping/archive/loom-agent/2026-11-24-tool-sources/design.md) · [OI Service 与工作区目标](../goals/oi-http-workspaces.md)
+Agent 可以绑定单个 Tool 或跨来源的 Toolset。每次 ToolCall 固定一个执行者，可查回当时采用的来源、配置、参数和结果。[HOME 资源规范](home.md) · [OI Service 与工作区目标](../goals/oi-http-workspaces.md) · [早期接入设计](../../goal-shaping/archive/loom-agent/2026-11-24-tool-sources/design.md)
 
 ## 工具身份与注册
 
@@ -10,8 +10,8 @@ MCP 连接、HOME 独立 Lua 工具和插件自带 Lua 工具通过同一注册�
 | --- | --- | --- |
 | HOME 独立 Lua 工具 | 工具管理插件装载 `tools/<local-id>/tool.yaml` 及其同目录处理函数。`home` 是保留的来源命名空间，例如 `home.check_release_tag`。 | 工具定义、处理函数及其共同的代码修订。 |
 | 插件自带 Lua 工具 | 插件入口登记工具，身份包含插件实例和本地名，例如 `release-tools.report`。包的多个实例可以分别装配。 | 所属实例、包版本、处理函数及实例配置修订。 |
-| MCP 工具 | MCP 插件按连接发现并转换。身份包含插件实例、连接和区分大小写的远端原名，例如 `mcp.ci.get_report`。 | 来源内部身份、连接修订、实例配置版本、远端原名和发现时的签名。 |
-| OI Service 成员 | 逻辑 ID 由实例、Service 和发布成员定位，例如 `oi-office.workbench.capture_a`。普通 Service 用 `search_tools` 发现 `workbench_capture_a`，再由 Lua 调用。现行单选沿用 Host 前缀。多选目标按工作区别名区分各实例的标准成员，默认支持原生调用和 Lua。 | 固定来源、签名及调用时的远端绑定。新连接使用原生 HTTP，旧连接沿用 MCP。[OI 工具命名与装配](oi-http-workspaces.md#tool-exposure) |
+| MCP 工具（历史夹具） | MCP 插件按连接发现并转换。身份包含插件实例、连接和区分大小写的远端原名，例如 `mcp.ci.get_report`。 | 来源内部身份、连接修订、实例配置版本、远端原名和发现时的签名。 |
+| OI Service 成员 | 逻辑 ID 由实例、Service 和发布成员定位，例如 `oi-office.workbench.capture_a`。普通 Service 用 `search_tools` 发现 `workbench_capture_a`，再由 Lua 调用。多选按工作区别名区分各实例的标准成员，默认支持原生调用和 Lua。 | 固定来源、签名及调用时的远端绑定。HTTP 负责发现和配对，原生调用走 Core。[OI 工具命名与装配](oi-http-workspaces.md#tool-exposure) |
 
 宿主保存标识的原始分量，可读 ID 的编码须能区分分量内的点号等分隔符。不同服务都叫 `search` 时，注册表可按各自的实例和连接定位。MCP 的展示标题变化不改变工具身份，远端原名变化则撤下旧名并登记新名。删除并以同名重建连接产生新的来源身份，历史调用仍指向原来源。模型供应商限制函数名时，ModelCall 保存可逆的名称映射。[MCP 工具命名](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names)
 
@@ -19,7 +19,7 @@ MCP 连接、HOME 独立 Lua 工具和插件自带 Lua 工具通过同一注册�
 
 一次包启用、一次独立工具应用或一批 MCP 发现结果按来源提交。宿主校验所有者、标识冲突、schema 与执行绑定后，原子发布该来源的完整修订。并发刷新须核对来源配置修订和刷新顺序。过时结果、未完成的分页及相互矛盾的候选条目不能替换已生效目录。只在有效目录实际变化时更新目录版本，订阅者可据通知刷新视图。
 
-## MCP 发现与 Lua 装载
+## MCP 发现（历史夹具）与 Lua 装载
 
 **MCP 连接。** 部署者将地址、凭据引用和可选导入策略写入 `plugins/<instance-id>/connections/<id>.yaml`。MCP 插件负责转换远端工具，宿主向它提供获准的协议客户端能力、调用身份与请求期限。建议首批验证 Streamable HTTP 与 MCP `2026-07-28` 的组合。其他协议版本由相应适配器处理并公开兼容状态，stdio 接入可独立排期。
 
@@ -32,9 +32,13 @@ MCP 连接、HOME 独立 Lua 工具和插件自带 Lua 工具通过同一注册�
 
 <a id="mixed-toolset"></a>
 
-## 一个混合 Toolset 如何绑定和调用
+## 混合 Toolset 的绑定与调用
 
-发布 Agent 需要按团队规则核对标签，再向 CI 读取报告。前者使用 `tools/check_release_tag/tool.yaml` 及同目录的 `handler.lua`，后者通过 `plugins/mcp/connections/ci.yaml` 从 CI 导入 `get_report`。对于部署者维护的集合，建议放在工具管理实例的 `toolsets/` 中。包作者自己的成员表仍由包入口解释。下面两个 YAML 文档分别写入注释所示文件。[本地工具的参数与结果定义](home.md#resources) · [含连接导入、本地工具与处理函数的完整配置](../../goal-shaping/archive/loom-agent/2026-11-24-tool-sources/design.md)
+集合列出成员的稳定标识。装配时与单项绑定一起去重，分别核对实际来源和授权。组内某项不可用时，其余获准成员仍能工作。把 OI 工具加入集合不会扩大 Agent 范围或代替 Session 的选择。成员变更的生效时点见[目录快照与派发](#目录快照与派发)。
+
+### 仅供调试回归的历史示例
+
+发布 Agent 需要按团队规则核对标签，再向 CI 读取报告。前者使用 `tools/check_release_tag/tool.yaml` 及同目录的 `handler.lua`，后者通过 `plugins/mcp/connections/ci.yaml` 从 CI 导入 `get_report`。对于部署者维护的集合，建议放在工具管理实例的 `toolsets/` 中。包作者自己的成员表仍由包入口解释。以下 YAML 展示旧夹具的文件布局。[本地工具的参数与结果定义](home.md#resources) · [含连接导入、本地工具与处理函数的完整配置](../../goal-shaping/archive/loom-agent/2026-11-24-tool-sources/design.md)
 
 ```yaml
 # plugins/tool-registry/toolsets/release_check.yaml
@@ -72,7 +76,7 @@ Agent 只绑定这个集合时，两项默认工具都可以在 Code Mode 中发
 - **装配。** 先装载来源，再解析 Toolset 成员和 Agent 绑定。明确不存在的成员或引用拼写错误使候选配置应用失败。已配置的连接仍在首次发现时，标记相关引用待解析。两种情况都保留已有生效修订。已生效集合中的远端成员后来失联或消失时，保留该成员引用和原因，让其他获准成员继续可用。[混合工具集验收](../goals/v1.md#mixed-toolset-acceptance)
 - **可见性。** 展开已开启的集合和单项绑定，按 Tool ID 去重，再与当前身份、授权、来源健康及启用状态取交集。显式成员表只吸收部署者选定的工具。候选绑定方式 `on_demand` 将临时开启记录在对应 Run 上。上述通用集合的开启或修订随下一次模型调用刷新，共用 section 遵循集合的开启和可见范围。[按需开启](../../goal-shaping/archive/loom-agent/2026-11-23-initial/tools.md#on-demand-tools)
 - **OI 选择。** [多选契约](oi-http-workspaces.md#selection)按连接授权、Agent 范围、Session 选择与实际可用成员取交集，再按实例、Action、执行范围与有效权限[判断重复](oi-http-workspaces.md#tool-exposure)。当前 ModelCall 和父委托固定各自的映射。新增和改选可通过 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) 在原 Run 的下次模型调用生效，未刷新时由下个 Run 装配。撤权立即限制后续搜索与派发。
-- **调用入口。** 所有获准的业务工具均可在 Lua 中按完整 Tool ID 调用。`direct` 工具另外提供模型原生入口，其原生函数名也可用于 Lua 的 `tools.call` 和 `tools.parallel`。Code Mode 目录用 `id` 标识逻辑工具，用 `native` 标识其原生函数名。若原生名恰好等于另一成员的逻辑 Tool ID，Lua 优先按逻辑 Tool ID 解析，可用目标工具的完整 ID 消除歧义。模型原生调用在 ToolCall 上记录 `entry: direct`，Lua 子调用记录 `entry: program` 及父调用 ID。两条路径共用授权与派发规则。ModelCall 固定实际目录、签名、名称映射和绑定版本。派发前复核该快照、当前权限与所需批准，校验参数并持久登记派发意图。已撤权或已知远端签名变化时返回原绑定失效，通用来源在后续推理读取新版本，OI 在获准刷新后或下一 Run 重新装配。Loom 可固定已发现的契约与远端身份，远端代码版本由服务方控制。
+- **调用入口。** 已授权并装配 OI Code Mode 时，进入本次委托范围的工具可在 Lua 中按完整 Tool ID 调用。`direct` 工具另外提供模型原生入口，其原生函数名也可用于 Lua 的 `tools.call` 和 `tools.parallel`。Code Mode 目录用 `id` 标识逻辑工具，用 `native` 标识其原生函数名。若原生名恰好等于另一成员的逻辑 Tool ID，Lua 优先按逻辑 Tool ID 解析，可用目标工具的完整 ID 消除歧义。模型原生调用在 ToolCall 上记录 `entry: direct`，Lua 子调用记录 `entry: program` 及父调用 ID。两条路径共用授权与派发规则。ModelCall 固定实际目录、签名、名称映射和绑定版本。派发前复核该快照、当前权限与所需批准，校验参数并持久登记派发意图。已撤权或已知远端签名变化时返回原绑定失效，通用来源在后续推理读取新版本，OI 在获准刷新后或下一 Run 重新装配。Loom 可固定已发现的契约与远端身份，远端代码版本由服务方控制。
 - **可查性。** 面向 Agent 的目录仅显示当前可用的工具。获准的配置诊断可进一步说明来源、绑定路径、可见入口、修订和不可用原因。ToolCall 记录实际调用者、可选父调用、来源绑定、参数、状态和回执。[目录与操作契约](contracts.md)
 
 ## 等待、撤回与跨 worker 恢复

@@ -1,10 +1,10 @@
 # Remote Agent 事件目录与监听契约
 
-现行契约对照本仓库 `28a17e4` 的事件写入点与实际消费者。末两节给出为本期 One 对接新增的接口设计，供实现及联调验收。本文使用 `字段?:类型` 表示键可省略，`类型|null` 表示键可取空值，其余字段必有。ID 都是不透明字符串。表内 `json` 可为任意 JSON 值。
+现行契约以本仓库的实际写入点与消费者为准。末尾单列 One 收件、定时投递和授权订阅的待实现设计。本文使用 `字段?:类型` 表示键可省略，`类型|null` 表示键可取空值，其余字段必有。ID 都是不透明字符串。表内 `json` 可为任意 JSON 值。
 
 ## 一条 Event 的三种表示
 
-本节描述 RA 部署内的 Event。跨部署采用 [OIC SDK 与 Core 双向接入](../architecture/oi-integration.md)的目标契约，携带获准的正文或可读引用。外部命令和私有回执须经 RA 验证与关联，再由宿主记录本地事实。
+本节描述 RA 部署内的 Event。跨部署采用 [OIC SDK 与 Core 双向接入](../architecture/oi-integration.md)的接入契约，携带获准的正文或可读引用。外部命令和私有回执须经 RA 验证与关联，再由宿主记录本地事实。
 
 | 位置 | 结构和约束 |
 | --- | --- |
@@ -12,7 +12,7 @@
 | 持久记录及查询 | 宿主在原对象顶层写入 `id:string`、`event_id:string`（同一 ID）、`owner:string`（可信租户）、`created_at:integer`（Unix UTC 秒，入库时间）。`GET /api/events/{event_id}` 在调用者的 owner 下读回对象。宿主内生事件另有 `source:"loom"`、`type:string`，下表的业务字段也位于顶层。调用方定义的 `payload` 如存在则保持原层级。 |
 | 运输和消费 | Redis Streams 的一条记录只有 `event_id:string`，Stream 条目的 ID 用作该组的传输回执。本地总线从 SQLite outbox 按组领取待办，使用组内序号和租约确认。两种传输均先按事件 ID 回库读权威 Event，再过滤和消费。 |
 
-发布 API 允许来源身份绑定自己的 `source`。普通用户请求写入 `source:"user"`。来源省略时须区分存储和幂等查找，后者按 `source`、`source_id`、默认 `user` 顺序取值。幂等范围为 owner 和有效来源；优先用 HTTP `Idempotency-Key`，否则用 `source_event_id`。同键同请求返回原 Event，同键异参冲突。公开入口拒绝 `source:"loom"`、`agent.system_prompt_updated` 及 `run.`、`tool.`、`model.`、`delivery.`、`goal.`、`approval.` 名称空间；消费者应一并核对可信来源与类型。外部上报工具结果另走已授权的 `POST /api/tool-calls/{id}/results`，由宿主签发终态事实。[发布入口](../../../src/api.rs) · [持久化、去重与 outbox](../../../src/store.rs) · [Redis 运输](../../../src/bus.rs)
+发布 API 允许来源身份绑定自己的 `source`。普通用户请求写入 `source:"user"`。来源省略时须区分存储和幂等查找，后者按 `source`、`source_id`、默认 `user` 顺序取值。幂等范围为 owner 和有效来源；优先用 HTTP `Idempotency-Key`，否则用 `source_event_id`。同键同请求返回原 Event，同键异参冲突。公开入口拒绝 `source:"loom"`、`agent.system_prompt_updated`、`agent.revision_applied` 及 `run.`、`tool.`、`model.`、`delivery.`、`goal.`、`approval.` 名称空间；消费者应一并核对可信来源与类型。外部上报工具结果另走已授权的 `POST /api/tool-calls/{id}/results`，由宿主签发终态事实。[发布入口](../../../src/api.rs) · [持久化、去重与 outbox](../../../src/store.rs) · [Redis 运输](../../../src/bus.rs)
 
 例如外部报告经过宿主写入后，消费者可以读到以下原记录。示例 ID 为缩写。
 
@@ -28,10 +28,17 @@
 
 ## 宿主目前发布哪些事件
 
-表内列出正常产品写入路径生成的各类型，均继承上面的持久信封。**同步后续**列说明随原业务事务推进或按记录读取的步骤；只有标明 **runtime 总线消费** 的路径靠事件再次推进 Run。每个有名称的类型都可由授权 Lua 实例显式订阅。
+表内列出正常产品写入路径生成的主要类型，均继承上面的持久信封。**同步后续**列说明随原业务事务推进或按记录读取的步骤。只有标明 **runtime 总线消费** 的路径靠事件再次推进 Run。每个有名称的类型都可由授权 Lua 实例显式订阅。
+
+[原生收件](../architecture/oi-integration.md#inbound)中，`call_agent` 记录 `oi.invocation`，保留外部来源、`content`、`occasion_key`、`principal` 和 `source_ref`。`send_message` 定向投递使用下表的 `oi.message`。两者都由已校验的调用路径决定投递权限，公开入口的同名事件不产生这项权限。
 
 | `type` | 生产者和发生时机 | 顶层附加字段 | 必需处理或同步后续 |
 | --- | --- | --- | --- |
+| `agent.revision_applied` | [更新已有 Agent 修订](../../../src/catalog/management.rs) | `agent_id, revision, previous_revision, source_kind` | 记录修改来源，已绑定的 Run 仍按刷新边界采用。 |
+| `session.configuration_updated` | [原生管理入口写入 Session 配置](../../../src/store/native/management/sessions.rs) | `session_id, agent_id, revision, previous_revision, principal, request` | 保留版本和请求依据。 |
+| `oi.message` | [定向发送](../../../src/store/native/management/sessions.rs) | `session_id, agent_id, content, principal` | 同事务创建 Delivery。 |
+| `run.control` | [会话控制](../../../src/store/delivery.rs) | `session_id, agent_id, run_id, action, reason, source_event_id?` | 保留控制动作及来源，按控制输入投递。 |
+| `tool.delegated_result` | [委托调用结果归集](../../../src/store/native/delegation.rs) | `run_id, session_id, call_id, parent_id, status` | 关联父调用与子调用的状态。 |
 | `agent.system_prompt_updated` | Catalog 激活 Agent 修订，首次建立提示或有效文本变化；旧 HOME 缺提示头时可补记 | `agent_id:string, agent_revision:string, content:string, previous_event_id:string\|null` | Catalog 同事务更新提示头。新 Run 从提示头绑定。当前 Run [刷新指令](agent-management.md#refresh-context)后，实际采用它的 ModelCall 另以 `instruction_event_id` 引用该版本。 |
 | `run.system_prompt_updated` | 模型请求组装完毕，本轮有效 system 文本与上一份不同 | `run_id:string, session_id:string, agent_id:string, content:string, base_system_prompt_event_id:string\|null, previous_event_id:string\|null` | ModelCall 同事务引用该 Event。相同文本复用已有 ID。 |
 | `delivery.received` | Delivery 服务接受目标和 action | `delivery_id:string, target:object, source_event_id:string`；target 至少含 `agent_id:string` 或 `session_id:string`，来源 ID 指向被投递的 Event | `attach/start_run/add_input/request_cancel` 的受理已在原事务内落实；按 delivery_id 查结果。 |
@@ -78,7 +85,7 @@
 
 ## 本期拟新增的定时投递事实
 
-**`wakeup.due`** 由 Remote Agent 宿主发布，专供 `set_wakeup` 的有效修订到期时投递给指定 Session。沿用上面的顶层信封，固定 `source:"loom"`。实现时将此类型列入公开发布入口的保留名单；只接受宿主自己的计时记录产生此事件。调度程序读取本地持久计时记录，在同一个事务中复核修订仍有效、写到期 Event 和待发记录、登记定向 Delivery，再标记该修订已投递。按 `(owner,agent_id,wakeup_key,revision)` 去重。订阅者可观察该事实；实际投递由宿主完成，One 无须靠 watch 再投一次。
+**`wakeup.due`** 由 Remote Agent 宿主发布，专供 `set_wakeup` 的有效修订到期时投递给指定 Session。沿用上面的顶层信封，固定 `source:"loom"`。实现时将此类型列入公开发布入口的保留名单；只接受宿主自己的计时记录产生此事件。调度程序读取本地持久计时记录，在同一个事务中复核修订仍有效、写到期 Event 和待发记录、登记定向 Delivery，再标记该修订已投递。按 `(owner,agent_id,wakeup_key,revision)` 去重。订阅者可观察该事实；实际投递由宿主完成，One 的注意力机制无需重复投递。
 
 | 字段 | JSON 类型 | 含义 |
 | --- | --- | --- |
@@ -100,7 +107,11 @@
 
 设置、改期、撤销可在工具已有的 `tool.result_received` 记录中回查业务回执。拟定成功时其 `result` 含 `wakeup_id:string, wakeup_key:string, revision:integer, state:"scheduled"|"cancelled", due_at:string|null, agent_id:string, session_id:string`。撤销修订的 due_at 为 null，未投递的旧修订失效；已经完成的投递保留其记录。
 
-本期 Matter 插件接收的是**指定目标的来信或转交**。它沿原 Event、Delivery 和可信回复绑定定位目标，队列按原事件与目标去重，普通入队保持静默。有明确标记时宿主在合法推理边界执行一次收件状态工具；`pull_messages` 才把被领取条目交给该 Run。认领、打标和领取各自的事务记录与工具回执已经能够查证，系统不为每次资源修改再发布一条需被另一组件收听的指令。[One 的收件和转交设计](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md) · [定时工具约定](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/tool-catalog.md)
+<a id="one-inbox"></a>
+
+## One 需要的收件扩展（待实现）
+
+拟由 Matter 插件接收**指定目标的来信或转交**。它沿原 Event、Delivery 和可信回复绑定定位目标，队列按原事件与目标去重，普通入队保持静默。有明确标记时宿主在合法推理边界执行一次收件状态工具；`pull_messages` 才把被领取条目交给该 Run。认领、打标和领取各自的事务记录与工具回执应可查证，系统不为每次资源修改再发布一条需被另一组件收听的指令。以上为设计要求，现行 `call_agent` 和 `send_message` 行为见[原生收件](../architecture/oi-integration.md#inbound)。[One 的收件和转交设计](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md) · [定时工具约定](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/tool-catalog.md)
 
 ## 本期拟新增的授权订阅 SSE
 
