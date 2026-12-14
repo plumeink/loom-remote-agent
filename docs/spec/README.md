@@ -14,6 +14,7 @@
 | 谁执行 `code_exec`，组合跨 OIS 工具时由谁审批？怎样让另一个 Session 复用程序？ | [Code Mode 委托与程序发布](architecture/oi-integration.md#code-mode) · [联验](goals/project.md#code-mode-acceptance) |
 | 怎样在多个 OIS 上管理工作区、用同一个包运行多个项目？ | [当前设计](../goal-shaping/current/oi-workspace-tools/design.md) · [Windows 工作区](goals/oi-http-workspaces.md#windows-workspace) · [Mac 双项目验收](goals/oi-http-workspaces.md#mac-ws-01) · [远程装包](reference/oi-http-workspaces.md#package-manager) · [工作区管理](reference/oi-http-workspaces.md#management) · [现有部署与迁移](reference/oi-http-workspaces.md#legacy-selection) |
 | Service 如何自动发现和去重？Agent、Session 怎样同时选用多个项目和普通 Service？ | [目录与插件](reference/oi-http-workspaces.md#catalog) · [多选、默认与撤权](reference/oi-http-workspaces.md#selection) · [工具命名、搜索与 Code Mode](reference/oi-http-workspaces.md#tool-exposure) |
+| 同一项目怎样共享文件或按身份分配目录？如何找回成果、归档与交付？ | [目录绑定与 Agent 体验](reference/oi-http-workspaces.md#directory-binding) · [跨会话验收](goals/oi-http-workspaces.md#directory-tests)。目标设计，待联验。 |
 | 完整 WebUI 覆盖哪些管理操作？如何核对界面、聊天和真实运行操作的是同一份资源？ | [WebUI 目标与验收](goals/webui.md) · [工作台入口与运行说明](../../README.md#浏览器工作台)。 |
 | 工作区 Skill 索引如何刷新、读取与隔离？ | [工作区 Skill](reference/oi-http-workspaces.md#session-skills) · [当前 Run 采用的索引与正文](reference/agent-management.md#refresh-context) |
 | 如何编写 Agent spec、添加独立 Tool，或配置同一插件实例的多个连接？ | [HOME 资源规范](reference/home.md)和[配置生效与恢复的验收](goals/v1.md#home-acceptance) |

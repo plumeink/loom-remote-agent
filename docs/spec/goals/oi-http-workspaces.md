@@ -21,6 +21,18 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 
 每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_context({"scopes":["tools"]})`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
 
+<a id="directory-tests"></a>
+
+## 目标验收 · 同一会话使用共享代码与专属报告目录
+
+这组用例验证[目录绑定](../reference/oi-http-workspaces.md#directory-binding)，需要 RA 与 OI 共同实现。已有工作区多选和文件读写的实测不覆盖这些条件。
+
+1. **无需准备目录。** 让同一 Agent 的两个 Session 同时选用共享的 `dev` 和按 Session 分配的 `office`。浏览、选择、刷新与查询状态都不创建目录。让 Agent “读开发项目的 README，在办公项目保存 report.md”。核对模型只需工具别名与业务参数，无须传主机路径、身份或绑定标识。两个会话都能读同一份代码，各自只能读到自己的同名报告。
+2. **多选和接续。** 在首个 Session 增选第二个按 Session 分配的工作区。两个项目的同名报告分别可读。切换 RA 副本、重连或重选原项目后仍能按原路径继续。并发首次使用只产生一份对应绑定。另测按 Agent、按用户分配，只有同一可信主体且仍获授权的调用才复用对应目录。
+3. **拒绝串用。** 通过直接工具和 Code Mode 分别尝试伪造主体、复用另一绑定的路径、进程句柄、项目 Skill 引用或游标。核对越权请求均被拒绝。缺少可信证明时不得降为共享访问。撤权后旧工具和审批失效，其他已选项目仍可用。
+4. **成果可找回。** 未启用 WebDAV 时可按相对路径保存和读取。启用后仅向有权者交付有效入口。入口故障时能分清文件是否已写入，不能重复写入或泄露凭据。
+5. **归档可核查。** 取消选择不会归档。在发起会话预览归档范围并明确确认。回执中断后查原操作，核实原资料保留、另一会话不受影响。普通写入不能自动恢复已归档目录。显式开启空目录后同名文件不再可见，旧批准不能用于新绑定。
+
 <a id="windows-bundle"></a>
 
 ## 跨仓验收 · 在 canfuu-windows 安装 Browser 并打开 GitHub

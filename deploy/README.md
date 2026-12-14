@@ -2,6 +2,12 @@
 
 这份发行脚本负责初始化和启动。RA Server 管理 Agent、对话和上下文，OIS 管理授权与路由，独立 OIC 运行工作区和 Code Mode。Core 随各进程加载。
 
+## 受管部署的目标边界
+
+RA 保留本页的独立发行入口、就绪检查和[副本接管](../docs/spec/architecture/runtime.md)。多项目环境可交给 [Loom DevOps](https://github.com/wyw-ai/loom-devops-use) 管理版本、切换和恢复。同一目标移交后，原安装入口不得并发替换受管副本。跨服务组合维护升级顺序和联验，RA 不内置发布器。
+
+维护 Agent 按授权复现问题、修复代码或请求部署。工作区写入、生产发布和目标 Service 调用分别授权。发布受理后保存操作标识，发起 Session 断开时由目标执行者继续已核准的步骤。重连后先查原结果。验收时中断发起请求的 RA 副本，核对同一操作、其余副本、Session 接续和工作区访问，再单独验证发布失败后的恢复。
+
 ## 自动部署
 
 源码构建时将 `loom-remote-agent`、`loom-core` 和 `loom-oi` 放在同一父目录下，从 `loom-remote-agent` 执行。使用 Linux 预构建发行包时，从包含 `compose.yaml`、`scripts` 和 `release` 的发行目录执行同一命令。

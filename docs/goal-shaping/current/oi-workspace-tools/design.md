@@ -18,6 +18,12 @@ Agent 查看或调整自己的配置使用 RA 内置 `loom.self`。需要管理�
 
 管理员在 RA 连接一次 OIS，就能在「工作区管理」看到该连接获准管理的 Host，包括已发布管理入口但还没有项目的 Host。选择环境和 App 创建项目后，项目就能出现在有权限的 Agent 和 Session 的选择器里。一个会话可以同时使用同一台机器上的多个项目，也可以跨机器、跨 OIS 配合普通 Service 工作。
 
+## 同一个工作区可以共享资料，也可以按身份分配目录
+
+开发项目默认共享目录。办公项目可由管理员选择按 Session、Agent 或用户分配目录。一个会话同时选中两者时，Agent 用项目别名和相对路径即可读代码、写报告，换副本后仍能找到原文件。无需模型填写主体、主机路径或预先建目录。每个项目仍有一份执行 Service，个人目录不会变成新的工作区或工具集。
+
+RA 从已核验的调用上下文提供身份依据，官方 `workspace` App 管理目录绑定、归档和可选的 WebDAV 访问。取消选择或结束会话保留资料。归档需单独授权、预览和明确确认。RA HOME 继续只用于管理配置。详见[目录使用契约](../../../spec/reference/oi-http-workspaces.md#directory-binding)和[跨会话验收](../../../spec/goals/oi-http-workspaces.md#directory-tests)。
+
 ## 已确认的目标分工
 
 - Host 上的官方 `workspace` OIApp 管理项目、请求 OIC 启停各项目实例，并申请每台 Host 一份管理 Service、每个工作区一份聚合执行 Service。OIS 按通用规则核验登记和发布权限。工作区含义由该 App 与 RA 工作区插件约定。项目改名、增减 App、重启和重复连接沿用原身份。
