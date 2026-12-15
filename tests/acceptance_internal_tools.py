@@ -431,11 +431,25 @@ class InternalTools(unittest.TestCase):
             for agent, grants in [
                 ("whole", {"toolsets": [set_id]}),
                 ("single", {"tools": [set_id + ".view_on_a"]}),
-                ("none", {}),
             ]:
                 admin(
                     "POST", "agents", {"id": agent, "tools": binding, "grants": grants}
                 )
+
+            # A rejected selection must neither create an Agent nor overwrite
+            # an existing one. Member-level grants remain narrower than a set.
+            with self.assertRaises(HTTPError) as denied:
+                admin("POST", "agents", {"id": "none", "tools": binding, "grants": {}})
+            with denied.exception as error:
+                self.assertEqual(error.code, 400)
+                self.assertIn(set_id, json.load(error)["error"])
+            unbound = admin("POST", "agents", {"id": "none", "tools": [], "grants": {}})
+            with self.assertRaises(HTTPError) as denied:
+                app.api("PATCH", "agents/none", {"tools": binding})
+            with denied.exception as error:
+                self.assertEqual(error.code, 400)
+                self.assertIn(set_id, json.load(error)["error"])
+            self.assertEqual(app.api("GET", "agents/none"), unbound)
 
             def names(agent):
                 return [
@@ -446,6 +460,7 @@ class InternalTools(unittest.TestCase):
             self.assertEqual(names("none"), [])
             peer.services["workbench"].append("new_tool")
             refresh()
+            self.assertEqual(names("none"), [])
             self.assertEqual(names("single"), ["workbench_view_on_a"])
             self.assertEqual(names("whole"), ["workbench_new_tool", "workbench_view_on_a"])
             sid = app.api("POST", "sessions", {"agent_id": "whole"})["id"]

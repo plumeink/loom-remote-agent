@@ -201,6 +201,15 @@ async fn route(
         }
         return oi_connect::handle(app, who, method, rest, &body).await;
     }
+    if let ("POST", ["replies", id, "retry"]) = (method, p) {
+        if !who.admin {
+            return Err(deny());
+        }
+        if !body.as_object().is_some_and(|o| o.is_empty()) {
+            return Err(bad("retry uses the original reply and takes no parameters"));
+        }
+        return Ok(db.retry_reply(o, id, key)?);
+    }
     if matches!(p.first(), Some(&"dispatches") | Some(&"replies"))
         && let Some(v) = crate::dispatch::routes(app, who, method, p, body.clone(), key).await?
     {
@@ -283,7 +292,7 @@ async fn route(
             app.cfg
                 .models
                 .iter()
-                .map(|(k, v)| json!({"id":k,"model":v.model,"images":v.images}))
+                .map(|(k, v)| json!({"id":k,"model":v.model,"images":v.images,"replay_reasoning":v.route().requires_reasoning()}))
                 .collect::<Vec<_>>()
         )),
         ("GET", ["agent-templates"] | ["templates"]) => {
@@ -342,6 +351,10 @@ async fn route(
             .create_agent(o, who.admin, body)
             .map_err(catalog_err),
         ("GET", ["agents", id]) => app.catalog.get_agent(o, who.admin, id).map_err(catalog_err),
+        ("DELETE", ["agents", id]) => app
+            .catalog
+            .delete_agent(o, who.admin, id, &body)
+            .map_err(catalog_err),
         ("PATCH", ["agents", id]) => app
             .catalog
             .patch_agent(o, who.admin, id, body)
@@ -545,6 +558,11 @@ async fn route(
             if p[0] == "sessions" {
                 item = crate::store::native::session_doc(&item);
                 item["version"] = json!(db.history(o, id)?.as_array().map(Vec::len));
+                // A missing/offline catalog must not make history unreadable.
+                item["unselected_toolsets"] = app
+                    .catalog
+                    .unselected_toolsets(o, &item)
+                    .unwrap_or(Value::Null);
             }
             Ok(item)
         }

@@ -42,7 +42,7 @@ fn summary(item: &Value) -> Option<Value> {
 }
 
 // Large JSON results are automatically externalized by store_parts. Only
-// unwrap this child call's own text block, never a reference supplied by OI.
+// unwrap this child call's own receipt, never a reference supplied by OI.
 async fn listing(app: &App, child: &Value) -> Result<Value> {
     let result = &child["result"];
     if let Some(data) = result.get("structuredContent") {
@@ -63,7 +63,14 @@ async fn listing(app: &App, child: &Value) -> Result<Value> {
             .await??
             .body
             .context("oversize skill index")?;
-    Ok(serde_json::from_str(&body)?)
+    let mut saved: Value = serde_json::from_str(&body)?;
+    if saved["structuredContent"].is_object() {
+        return Ok(saved["structuredContent"].take());
+    }
+    if let Some(text) = saved["content"][0]["text"].as_str() {
+        return Ok(serde_json::from_str(text)?);
+    }
+    Ok(saved)
 }
 
 fn changes(previous: &Value, index: &[Value]) -> (usize, usize, usize) {

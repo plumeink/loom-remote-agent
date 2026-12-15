@@ -123,7 +123,7 @@ impl Catalog {
         }
         let package = self.package_for(&plugin)?;
         let ctx = json!({"agent_id":agent_id,"agent_config":agent["extensions"][instance],"settings":self.get("settings",instance).unwrap_or(json!({}))});
-        let value = lua::call_hook(string(&package, "code")?, kind, &ctx, input)?;
+        let value = lua::call_hook(string(&package, "code")?, instance, kind, &ctx, input)?;
         if (kind == "trigger" && !value.is_boolean()) || (kind == "context" && !value.is_array()) {
             return Err("invalid: hook result".into());
         }
@@ -467,17 +467,13 @@ impl Catalog {
             }
             let key = leaf(&dir)?;
             let f = dir.join("agent.yaml");
-            // Retired declarations can be retained for audit without resurrecting them.
-            if self
-                .db()?
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_retired WHERE agent=?)",
-                    [key],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(err)?
-            {
-                continue;
+            match self.cleanup_retired_agent(key) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    self.diagnose("agent", key, &e, &json!({"path":f}))?;
+                    continue;
+                }
             }
             if let Err(e) = self.reload_agent(key, &f) {
                 self.diagnose("agent", key, &e, &json!({"path":f}))?

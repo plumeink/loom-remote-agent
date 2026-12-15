@@ -56,7 +56,75 @@ def events(response):
             fields[name] = value.removeprefix(" ")
 
 
+class ProtocolModel(BaseHTTPRequestHandler):
+    markup = '<｜DSML｜ calls><｜DSML｜ invoke name="write">hidden-arg</｜DSML｜ invoke></｜DSML｜ calls>'
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(200)
+        if len(self.server.requests) == 1:
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for part in ["progress ", "<", "｜D", "SM", self.markup[5:]]:
+                chunk = {"choices": [{"delta": {"content": part}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":7}}\n\ndata: [DONE]\n\n')
+        else:
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            message = {"role": "assistant", "tool_calls": [], "content": self.server.second}
+            self.wfile.write(json.dumps({"choices": [{"message": message, "finish_reason": "stop"}],
+                                         "usage": {"total_tokens": 11}}).encode())
+
+
 class RunStream(unittest.TestCase):
+    def test_protocol_markup_never_reaches_stream_history_or_dispatch(self):
+        for recovery in (True, False):
+            with self.subTest(recovery=recovery), ThreadingHTTPServer(("127.0.0.1", 0), ProtocolModel) as server:
+                server.requests = []
+                server.second = "safe answer" if recovery else ProtocolModel.markup
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                route = {"model": "gateway-alias", "replay_reasoning": True,
+                         "base_url": f"http://127.0.0.1:{server.server_port}"}
+                try:
+                    with Instance(env={"LOOM_MODEL_ROUTES": json.dumps({"fixture": route})}) as app:
+                        self.assertTrue(app.api("GET", "models")[0]["replay_reasoning"])
+                        app.api("POST", "agents", {"id": "reader", "model": {"default": "fixture"}})
+                        sid = app.api("POST", "sessions", {"agent_id": "reader"})["id"]
+                        rid = app.send(sid, "test")["run_id"]
+                        run = app.wait(rid, timeout=10)
+                        self.assertEqual(len(server.requests), 2)
+                        self.assertEqual(server.requests[0], server.requests[1])
+                        req = Request(f"{app.base}/api/runs/{rid}/stream", headers={"Authorization": "Bearer user-token"})
+                        with urlopen(req, timeout=5) as response:
+                            rows = list(events(response))
+                        self.assertEqual(sum(kind == "attempt_discarded" for _, kind, _ in rows), 1 if recovery else 2)
+                        self.assertEqual("".join(p["text"] for _, k, p in rows if k == "text_delta"),
+                                         "progress " + ("safe answer" if recovery else ""))
+                        self.assertEqual(app.api("GET", f"runs/{rid}/tool-calls"), [])
+                        history = app.api("GET", f"sessions/{sid}/context/items")
+                        self.assertNotIn("hidden-arg", json.dumps([run, rows, history]))
+                        call, = app.api("GET", f"runs/{rid}/model-calls")
+                        self.assertEqual(call["retry_count"], 1)
+                        usage = app.api("GET", f"runs/{rid}/usage")
+                        self.assertEqual(usage["calls"], {"total": 2, "reported": 2})
+                        self.assertEqual(usage["tokens"]["total"], 18)
+                        errors = call["protocol_errors"]
+                        self.assertEqual(len(errors), 1 if recovery else 2)
+                        self.assertEqual(errors[0]["response"]["choices"][0]["message"]["content"],
+                                         "progress " + ProtocolModel.markup)
+                        if recovery:
+                            self.assertEqual(run["output"], "safe answer")
+                        else:
+                            self.assertEqual(run["status"], "failed")
+                            self.assertIn("DSML", call["error"])
+                            self.assertNotIn("message", call)
+                finally:
+                    server.shutdown()
+
     def test_live_first_text_and_resumed_stream_across_processes(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), GatedModel)
         server.release = threading.Event()
@@ -102,7 +170,14 @@ class RunStream(unittest.TestCase):
 
             server.release.set()
             with connect(cursor=cursor) as response:
-                tail = list(events(response))
+                feed = events(response)
+                delta = next(feed)
+                finished = next(feed)
+                self.assertEqual(finished[1], "attempt_finished")
+                call = app.api("GET", f"model-calls/{finished[2]['model_call_id']}")
+                self.assertEqual((call["status"], call["finish_reason"]), ("completed", "stop"))
+                self.assertEqual(call["message"]["content"], "hello world")
+                tail = [delta, finished, *feed]
             self.assertEqual(
                 [event for _, event, _ in tail],
                 ["text_delta", "attempt_finished", "run_end"],

@@ -11,4 +11,4 @@ pub use history::*;
 pub use metrics::*;
 pub use model::*;
 pub use notes::*;
-pub(crate) use receipts::{bound_tool_results, fit_receipts};
+pub(crate) use receipts::{bound_tool_results, fit_receipts, is_note_page};

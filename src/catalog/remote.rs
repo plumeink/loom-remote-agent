@@ -3,7 +3,7 @@
 //! or grants from the action body.
 use super::management::{self, history, page, project, receipt};
 use super::*;
-use loom_core::db::{Connection, params};
+use loom_core::db::Connection;
 
 // Settings can also be changed by the operator without changing the instance YAML.
 fn plugin_view(p: &Value, settings: &Value) -> Value {
@@ -178,25 +178,7 @@ impl Catalog {
                     return Err("conflict: stale Agent revision".into());
                 }
                 if action == "delete_agent" {
-                    let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE kind='run' AND owner=? AND json_extract(doc,'$.agent_id')=? AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled'))",params![owner,key],|r|r.get(0)).map_err(err)?;
-                    if busy {
-                        return Err("conflict: Agent has active runs".into());
-                    }
-                    if c.execute(
-                        "DELETE FROM catalog_current WHERE kind='agent' AND id=? AND rev=?",
-                        params![key, expected],
-                    )
-                    .map_err(err)?
-                        != 1
-                    {
-                        return Err("conflict: stale revision".into());
-                    }
-                    c.execute(
-                        "INSERT INTO agent_retired(agent,details) VALUES(?,?)",
-                        params![key, audit.to_string()],
-                    )
-                    .map_err(err)?;
-                    return Ok(json!({"id":key,"deleted":true}));
+                    return Self::retire_agent_locked(c, &a, audit);
                 }
                 let restore = action == "restore_agent";
                 let patch = if restore {

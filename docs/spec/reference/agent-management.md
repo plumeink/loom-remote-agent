@@ -12,6 +12,20 @@
 
 `ra-home` 是 RA 资源的文件视图。需要维护已有 YAML 或对接文件脚本时，维护者可单独使用它。常规 Agent 无需挂载它，也不把它列为项目候选或自我管理的备用路径。用户通过 WebUI 管理同一份资源。任何入口成功一次即完成变更，无需同步写另一份文件。
 
+## HTTP 管理、授权与已有 Session
+
+创建或修改 Agent 时，`context_plugin` 必须指向调用了 `loom.register_context` 的插件实例。只提供压缩提示的 `compaction` 包不能用作上下文选择器。保存时校验实际注册结果，调用时再次检查当前版本，缺少钩子时返回插件 ID 和 `loom.context`。
+
+对已发现的 OI Service，`tools` 中选择 `{"toolset":"office.browser"}` 还需要 `grants.toolsets` 授权，或有权使用其中的部分成员。没有任何成员授权时，创建或修改选择会返回 `invalid:` 并列出缺少授权的集合 ID。单项授权只展开对应成员。普通用户不能通过选择集合扩大权限。
+
+**已有 Session 固定自己的 Service 选择。** 给 Agent 新增授权或刷新目录不会改变已选集合。需要让旧 Session 使用新 Service 时，按以下步骤操作。
+
+1. 读取 `GET /api/sessions/{id}` 的 `revision`、`services` 和 `unselected_toolsets`。最后一项列出当前 Agent 已选择、有权使用，但该 Session 未选的普通 OI Toolset。空数组表示没有差异，`null` 表示当前无法核对目录。它不包含工作区和需显式开启的管理 Service。
+2. 从差异中选出需要的集合，`PATCH /api/sessions/{id}` 提交完整选择和 `expected_revision`。例如 `{"services":["office.docs","office.browser"],"expected_revision":"s-…"}`。只传新增项会移除原选择，`[]` 会清空选择。遇到 409 时重新读取后合并。
+3. 新 Run 按新选择生成目录。若 Code Mode 返回 `TOOL_NOT_IN_DIRECTORY`，先核对工具名及该 Session 的选择。只有实际权限拒绝才按 `FORBIDDEN` 排查。
+
+**删除未使用的 Agent。** 所有者或管理员可调用 `DELETE /api/agents/{id}`，可在 JSON 请求体中传 `expected_revision`。过期修订或已有任何 Session、Run 引用都会返回 409。成功后删除目录项、配置版本与动态管理授权，保留审计事件和退役标记，该 ID 不可再用。单机 HOME 清理对应的 `agent.yaml`，如本地文件有未应用的修改则保留并返回 `declaration_retained: true`。
+
 <a id="self"></a>
 
 ## 当前 Agent 的七项操作
@@ -104,7 +118,7 @@ RA 通过内嵌 OIC SDK 登记 `remote-agent`，由 OIS 按批准范围发布普
 | `get_agent` | `agent_id, fields?` | 返回可读字段和当前修订。 |
 | `create_agent` | `name, spec` | 校验新定义和调用者可授出的范围，返回新 ID 与修订。 |
 | `update_agent` | `agent_id, patch, expected_revision` | 按目标和字段核权，提交局部修改。 |
-| `delete_agent` | `agent_id, expected_revision` | 要求独立删除权限并核对修订。 |
+| `delete_agent` | `agent_id, expected_revision` | 要求独立删除权限并核对修订。和 HTTP 共用退役流程，有 Session 或 Run 引用时拒绝。 |
 | `list_agent_revisions` | `agent_id, cursor?, limit?` | 列出可见变更历史。 |
 | `restore_agent` | `agent_id, revision, expected_revision` | 按当前权限和可用资源恢复为新修订。 |
 | `preview_agent` | `agent_id, patch?` | 只读预览有效配置与可用能力。 |

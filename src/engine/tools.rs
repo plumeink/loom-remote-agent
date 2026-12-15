@@ -376,7 +376,7 @@ fn settle(app: &App, w: &Work, call: &Value, result: Result<Value>) -> Result<Va
                     };
                 }
             }
-            if !matches!(tool, "read_note" | "code_exec" | "search_notes") {
+            if !matches!(tool, "read_note" | "search_notes") {
                 v = store_parts(app, call, v)?;
             }
             // Commit the remote correlation, result, and terminal state together.

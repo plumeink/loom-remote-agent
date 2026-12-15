@@ -524,7 +524,14 @@ class ContextAcceptance(unittest.TestCase):
         self.assertEqual(final["tokens"]["total"], 4 * 11 + 101)
         self.assertEqual(final["context"]["compactions"], 1)
 
+    def restart_with_note_threshold(self, threshold):
+        self.app.stop()
+        self.app.env["LOOM_NOTE_THRESHOLD"] = str(threshold)
+        self.app.start()
+
     def test_slow_summary_does_not_stall_a_burst_of_large_tool_results(self):
+        # Exercise the model batch budget independently of storage folding.
+        self.restart_with_note_threshold(200000)
         limit = 32000
         self.app.api("PATCH", "agents/agent", {"context_bytes": limit})
         release = Event()
@@ -656,6 +663,7 @@ class ContextAcceptance(unittest.TestCase):
         self.assertIn("review new evidence", business_inputs[-1][-1]["content"])
 
     def test_tool_batch_bound_survives_history_reassembly(self):
+        self.restart_with_note_threshold(200000)
         limit = 32000
         self.app.api("PATCH", "agents/agent", {"context_bytes": limit})
         batch = tool("code_exec", {"code": 'return {data=string.rep("蓝", 50000)}'})
@@ -1635,6 +1643,62 @@ class ContextAcceptance(unittest.TestCase):
             result_event=record["event_id"],
             note=ref,
         )
+
+    def test_structured_tool_results_store_full_json_and_replay_stable_previews(self):
+        rows = [{"n": n, "value": "苹果" * 10} for n in range(55)]
+        for data in [
+            {"structuredContent": {"rows": rows}, "content": [{"type":"text","text":"ok"}]},
+            {"content": {"rows": rows}},
+            rows,
+            {"content": [{"type": "text", "text": "苹果" * 12} for _ in rows]},
+        ]:
+            with self.subTest(shape=str(data)[:28]):
+                run, call = self.start_ci()
+                self.provider.respond = lambda _: answer("received")
+                result = self.receipt(call, data, "report-" + call["id"])["result"]
+                self.assertEqual(self.receipt(call, data, "report-" + call["id"])["result"], result)
+                self.assertEqual(self.app.wait(run["id"], timeout=8)["status"], "completed")
+                ref = result["note_ref"]
+                self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), 1000)
+                self.assertLessEqual(len(result["preview"]), 180)
+                note = self.app.api("GET", f"tool-calls/{call['id']}/results/0/content")
+                self.assertEqual(json.loads(note["body"]), data)
+                stored = next(m for m in self.history() if m.get("note_ref") == ref)
+                self.assertEqual(stored["content"], result)
+                self.assertEqual(self.app.api("GET", "events/" + stored["event_id"])["result"], result)
+                self.assertIn(ref, self.provider.calls[-1]["messages"][-1]["content"])
+        sequence = iter([tool("code_exec", {"code": 'return {data=string.rep("a",3000)}'}), answer("done")])
+        self.provider.respond = lambda _: next(sequence)
+        run = self.run_wait("try Code Mode")
+        receipt = self.calls(run, "tool")[0]["result"]
+        self.assertIn("note_ref", receipt)
+        self.assertIn(receipt["note_ref"], self.provider.calls[-1]["messages"][-1]["content"])
+
+    def test_old_structured_history_folds_below_batch_budget_without_rewriting_it(self):
+        self.restart_with_note_threshold(50000)
+        raw = {"data": "a" * 3200 + "PRIVATE-TAIL"}
+        for data in [raw, [raw]]:
+            run, call = self.start_ci()
+            self.provider.respond = lambda _: answer("received")
+            self.assertEqual(self.receipt(call, data)["result"], data)
+            self.assertEqual(self.app.wait(run["id"], timeout=8)["status"], "completed")
+        original = self.history()
+        for _ in range(2):
+            self.restart_with_note_threshold(1000)
+            preview = self.app.api("POST", f"sessions/{self.sid}/context/previews", {})
+            self.assertNotIn("PRIVATE-TAIL", str(preview["messages"]))
+            self.run_wait("review previous evidence")
+            messages = self.provider.calls[-1]["messages"]
+            self.assertNotIn("PRIVATE-TAIL", str(messages))
+            self.assertEqual(original, self.history()[:len(original)])
+            notes = self.app.api("GET", f"sessions/{self.sid}/notes")["items"]
+            self.assertEqual(len(notes), 2)
+            for note in notes:
+                ref = note["note_ref"]
+                self.assertIn(ref, str(messages))
+                self.assertIn(ref, str(preview["messages"]))
+                content = self.app.api("GET", f"sessions/{self.sid}/notes/{ref.split(':')[-1]}")
+                self.assertIn(json.loads(content["body"]), (raw, [raw]))
 
     def test_c13_mixed_result_parts_keep_origin_type_order_and_bytes(self):
         r, c = self.start_ci()

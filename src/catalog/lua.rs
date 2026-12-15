@@ -129,11 +129,28 @@ pub(super) fn extensions(code: &str) -> R<(Vec<Value>, Vec<Value>)> {
     }
     Ok((rr, ss))
 }
-pub(super) fn call_hook(code: &str, kind: &str, ctx: &Value, input: &Value) -> R<Value> {
+fn registered_hook(lua: &Lua, instance: &str, kind: &str) -> R<Function> {
+    lua.named_registry_value::<Option<Function>>(&format!("loom.{kind}"))
+        .map_err(err)?
+        .ok_or_else(|| {
+            format!(
+                "invalid: {kind} plugin {instance} does not register loom.{kind} (register_{kind})"
+            )
+        })
+}
+pub(super) fn validate_context(code: &str, instance: &str) -> R<()> {
     let (lua, _, _) = package(code)?;
-    let hook: Function = lua
-        .named_registry_value(&format!("loom.{kind}"))
-        .map_err(err)?;
+    registered_hook(&lua, instance, "context").map(drop)
+}
+pub(super) fn call_hook(
+    code: &str,
+    instance: &str,
+    kind: &str,
+    ctx: &Value,
+    input: &Value,
+) -> R<Value> {
+    let (lua, _, _) = package(code)?;
+    let hook = registered_hook(&lua, instance, kind)?;
     invoke(&lua, hook, ctx, input)
 }
 pub(super) fn run_route(

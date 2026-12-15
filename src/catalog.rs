@@ -1,4 +1,6 @@
 //! Versioned HOME resources, agent templates and dispatch-time tool authorization.
+#[cfg(test)]
+mod agent_selection_tests;
 mod bundled;
 mod home;
 mod management;
@@ -8,9 +10,11 @@ pub(crate) mod lua;
 mod mcp;
 mod oi;
 pub(crate) mod oi_http;
+mod oi_reply;
 mod oi_workspace;
 mod remote;
 mod resources;
+mod retirement;
 mod run_selection;
 mod store;
 mod workbench;
@@ -420,6 +424,12 @@ impl Catalog {
         }
         crate::config::validate_max_rounds(&a["max_rounds"])
             .map_err(|e| format!("invalid: {e}"))?;
+        if !a["context_plugin"].is_null() {
+            let instance = id(string(a, "context_plugin")?)?;
+            let plugin = self.get("plugin", instance)?;
+            let package = self.package_for(&plugin)?;
+            lua::validate_context(string(&package, "code")?, instance)?;
+        }
         if let Some(e) = a.get("extensions") {
             for (inst, config) in e.as_object().ok_or("invalid: extensions object")? {
                 let src = self.package_for(&self.get("plugin", id(inst)?)?)?;

@@ -11,6 +11,21 @@ pub struct ModelRoute {
     pub base_url: String,
     pub model: String,
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub replay_reasoning: bool,
+}
+
+impl ModelRoute {
+    pub fn requires_reasoning(&self) -> bool {
+        self.replay_reasoning
+            || self
+                .model
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .starts_with("deepseek-")
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -47,6 +62,8 @@ pub struct ModelTiming {
 pub struct ModelError {
     pub message: String,
     pub retryable: bool,
+    /// Invalid assistant responses are audit evidence, never tool instructions.
+    pub rejected_response: Option<Box<Value>>,
 }
 
 impl ModelError {
@@ -54,6 +71,7 @@ impl ModelError {
         Self {
             message: message.into(),
             retryable: false,
+            rejected_response: None,
         }
     }
 }
@@ -112,14 +130,7 @@ pub(super) fn wire_message(message: &Value) -> Value {
 }
 
 fn request_messages(route: &ModelRoute, messages: &[Value], tools: &[Value]) -> Vec<Value> {
-    let deepseek_tools = !tools.is_empty()
-        && route
-            .model
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .starts_with("deepseek-");
+    let replay_reasoning = !tools.is_empty() && route.requires_reasoning();
     messages
         .iter()
         .map(|message| {
@@ -127,7 +138,9 @@ fn request_messages(route: &ModelRoute, messages: &[Value], tools: &[Value]) -> 
             // Host summaries, Session history and control markers can have no model
             // reasoning. DeepSeek requires the string even then on tool-enabled turns.
             // Normalize only on the wire so saved checkpoints and their hashes still replay.
-            if deepseek_tools && wire["role"] == "assistant" && wire["reasoning_content"].is_null()
+            if replay_reasoning
+                && wire["role"] == "assistant"
+                && wire["reasoning_content"].is_null()
             {
                 wire["reasoning_content"] = json!("");
             }
@@ -219,6 +232,7 @@ pub async fn complete_streaming(
         }
         .into(),
         retryable: e.is_timeout() || e.is_connect() || e.is_request(),
+        rejected_response: None,
     })?;
     let status = response.status();
     if !status.is_success() {
@@ -226,6 +240,7 @@ pub async fn complete_streaming(
         return Err(ModelError {
             message: format!("model provider returned HTTP {}", status.as_u16()),
             retryable: status.is_server_error() || matches!(status.as_u16(), 408 | 429),
+            rejected_response: None,
         });
     }
     let is_stream = response
@@ -265,6 +280,14 @@ fn required_text<'a>(v: &'a Value, key: &str) -> Result<&'a str, ModelError> {
         .ok_or_else(|| ModelError::invalid(format!("model response is missing {key}")))
 }
 
+// These reserved provider tags must only occur inside the provider's decoder.
+// Never infer executable calls or arguments from free-form assistant text.
+const DSML_PREFIXES: [&str; 4] = ["<｜DSML｜", "</｜DSML｜", "<|DSML|", "</|DSML|"];
+
+fn contains_dsml(text: &str) -> bool {
+    DSML_PREFIXES.iter().any(|prefix| text.contains(prefix))
+}
+
 fn parse_reply(body: &Value, mut timing: ModelTiming) -> Result<ModelReply, ModelError> {
     timing
         .response_completed_us
@@ -282,6 +305,13 @@ fn parse_reply(body: &Value, mut timing: ModelTiming) -> Result<ModelReply, Mode
         None | Some(Value::Null) => None,
         _ => return Err(ModelError::invalid("invalid provider message content")),
     };
+    if content.as_deref().is_some_and(contains_dsml) {
+        return Err(ModelError {
+            message: "invalid model response: DSML tool markup in assistant content; expected structured tool_calls".into(),
+            retryable: false,
+            rejected_response: Some(Box::new(body.clone())),
+        });
+    }
     let mut calls = Vec::new();
     if let Some(raw) = message.get("tool_calls").filter(|v| !v.is_null()) {
         let raw = raw
@@ -410,6 +440,7 @@ mod tests {
             model: "deepseek-flash".into(),
             base_url: String::new(),
             api_key_env: None,
+            replay_reasoning: false,
         };
         let messages = [
             json!({"role":"user","content":"question"}),
@@ -432,6 +463,15 @@ mod tests {
         route.model = "another-model".into();
         assert!(
             request_messages(&route, &messages, &tools)[1]
+                .get("reasoning_content")
+                .is_none()
+        );
+        route.replay_reasoning = true;
+        let wire = request_messages(&route, &messages, &tools);
+        assert_eq!(wire[1]["reasoning_content"], "");
+        assert_eq!(wire[2]["reasoning_content"], "opaque-provider-field");
+        assert!(
+            request_messages(&route, &messages, &[])[1]
                 .get("reasoning_content")
                 .is_none()
         );
@@ -497,6 +537,7 @@ mod tests {
             base_url: format!("http://{addr}/v1"),
             model: "fixture".into(),
             api_key_env: None,
+            replay_reasoning: false,
         };
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a25kAAAAASUVORK5CYII=").unwrap();
         let part = image_part("image/png", &png).unwrap();

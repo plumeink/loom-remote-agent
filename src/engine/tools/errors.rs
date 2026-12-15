@@ -56,10 +56,23 @@ pub(in crate::engine) fn model_result(error: &Value) -> Value {
         return json!({"error":"tool failed"});
     };
     let message = error["message"].as_str().unwrap_or_default();
+    let code = if code == "PROGRAM_ERROR"
+        && message.starts_with("request failed: \"TOOL_NOT_IN_DIRECTORY\"")
+    {
+        "TOOL_NOT_IN_DIRECTORY"
+    } else {
+        code
+    };
     let hint = match code {
+        "TOOL_NOT_IN_DIRECTORY" => {
+            "This tool is absent from the current directory. Check search_tools and the Session's unselected_toolsets. If needed, reselect the Session services and start a new Run.".into()
+        }
         "INVALID_ARGUMENT" | "INVALID_ARGUMENTS" => range(message).unwrap_or_else(|| {
             "Check parameter names, types and limits against the tool schema.".into()
         }),
+        "PROGRAM_ERROR" if message.contains("tools.parallel expects") => {
+            "Pass one array to tools.parallel, for example tools.parallel({ {id='a'}, {id='b'} }).".into()
+        }
         "PROGRAM_ERROR" if message.starts_with("syntax error:") => {
             "Invalid Lua syntax. Use key=value in tables.".into()
         }
@@ -79,6 +92,29 @@ pub(in crate::engine) fn model_result(error: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_directory_misses_from_permission_failures() {
+        for error in [
+            json!({"code":"TOOL_NOT_IN_DIRECTORY","message":"secret"}),
+            json!({"code":"PROGRAM_ERROR","message":"request failed: \"TOOL_NOT_IN_DIRECTORY\"\nstack traceback: secret"}),
+        ] {
+            let out = model_result(&error);
+            assert_eq!(out["error"]["code"], "TOOL_NOT_IN_DIRECTORY");
+            assert!(
+                out["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unselected_toolsets")
+            );
+            assert!(!out.to_string().contains("secret"));
+        }
+        let denied = model_result(
+            &json!({"code":"PROGRAM_ERROR","message":"request failed: \"FORBIDDEN\""}),
+        );
+        assert!(denied.to_string().contains("FORBIDDEN"));
+        assert!(!denied.to_string().contains("unselected_toolsets"));
+    }
 
     #[test]
     fn validation_reports_public_constraint_without_input_values() {

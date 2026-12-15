@@ -10,6 +10,7 @@ fn open_app(home: &Path, endpoint: &str) -> App {
         base_url: endpoint.to_owned(),
         model: "fixture".into(),
         api_key_env: None,
+        replay_reasoning: false,
         images: false,
     };
     let cfg = Config {

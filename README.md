@@ -110,6 +110,10 @@ curl.exe -N -H "Authorization: Bearer $env:LOOM_TEST_TOKEN" "$api/runs/$($delive
 
 Run 会从受理推进到完成或失败，重复查询同一 ID 可取得最终状态。配置 `LOOM_MODEL_ROUTES` 可以使用其他与 Chat Completions 兼容的提供方。例如 `{"local":{"base_url":"http://127.0.0.1:9000","model":"test","images":true}}`。每条路由可用 `api_key_env` 指向该提供方的凭据环境变量，多个模型可用 `LOOM_DEFAULT_MODEL` 选定默认项。设置 `--home` 或 `LOOM_HOME` 选择持久目录，`--role api`、`--role worker` 可在同一主机、同一 HOME 中分别启动入口与执行进程。默认 `all` 同时启动二者。
 
+网关使用模型别名且要求工具轮次回传推理时，在对应的路由中设置 `"replay_reasoning":true`。`GET /api/models` 返回实际启用值。DeepSeek 原名路由默认启用。仅在提供工具的请求发出前补齐缺失的 `reasoning_content`，保留提供方已有值，不改写历史。
+
+收到 `attempt_finished` 时，按 `model_call_id` 查询即可读到已提交的 `finish_reason`。提供方把 DSML 工具标记写入正文时，该次输出作废，原响应及诊断保存到 ModelCall 的 `protocol_errors`，流式响应按合并后的消息保存。系统在重试预算内重试一次，仍然异常就以明确错误结束。只有结构化的 `tool_calls` 能触发执行。
+
 ## 从 system prompt 追溯模型请求
 
 Agent 创建或基础 `system_prompt` 的生效文本变化时，Loom 写入一条 `agent.system_prompt_updated` Event，`content` 保存完整指令。API 修改、Agent 自修改和 HOME 应用走同一套规则。将 A 改为 B 再改回 A，会得到三条按生效顺序排列的 Event。
@@ -125,9 +129,30 @@ Run 在受理事务中把同一 Agent 当前的基础事件固定为 `Run.system
 
 升级已有 HOME 时，Loom 按 Agent 当时生效的修订创建基线。升级前已受理的 Run 继续按原快照工作，已有 ModelCall 可从其 `messages` 回看原文。
 
+## 通知投递与恢复
+
+通过 `delivery_contract` 发送的最终答复在首次投递前固定内容、目标和 Reply ID。`GET /api/replies/{id}` 可查尝试次数 `attempt` 和重试时的 `next_attempt_at`（Unix 秒）。HTTP 目标须列在 `LOOM_NOTIFICATION_TARGETS` 中。暂时无法确认时，`idempotent` 接收方按原键重试，`query_by_key` 接收方先查原键，仅在返回 404 时重发。其他接收方不会自动重发。
+
+也可把答复交给 Session 已选的 OI Service。以下示例中的工具 ID 取自实际目录，发送和查收必须属于同一 Service。创建 Run 时校验选择，投递前重新核对授权和绑定。管理、工作区和需审批的操作不能用作回信目标。
+
+```json
+{
+  "delivery_contract": {
+    "target": {"tool_id": "office.mail.send", "query_tool_id": "office.mail.lookup"},
+    "capability": "query_by_key"
+  }
+}
+```
+
+发送 Action 声明并接收 `delivery_id` 和 `content`，以 Reply ID 作为固定投递键，接收方应在持久落账后返回 `{"confirmed":true}`。使用 `idempotent` 时只传 `tool_id`，重复发送由接收方按 `delivery_id` 去重。使用 `query_by_key` 时，重试前调用 `query_tool_id`，只传 `delivery_id`。查到已确认即完成，仅明确返回 `{"found":false}` 才再次发送。
+
+使用 Core 传输时，本地等待超时后，原命令可能还在执行。RA 会先查原命令的持久回执。收到迟到的成功确认就结束投递，原命令尚无终态时不会另发一条发送命令。确认状态不明时保留原投递键，便于管理员核对。
+
+各执行副本用 `LOOM_NOTIFICATION_RETRY_SECONDS` 配置每次重试前的最短等待秒数，默认 `[1,5,30]`，最多 32 项，每项 1 到 86400 秒，`[]` 关闭自动重试。数据库保存到期时间，重启后继续计时。耗尽后仍未确认的 Reply 进入 `unknown`。同一所有者的管理员可对上述两种可恢复的接收方调用 `POST /api/replies/{id}/retry`（空请求体，可带 `Idempotency-Key`）。此操作只重新排队原答复，复用原投递键并累计次数。已停止或已完成的 Run 不再投递。
+
 ## 工具回执和推荐权限
 
-单个 HTTP JSON 请求体上限为 12 MiB。文本工具结果默认超过 8 KiB 就转存为所属 Session 的 [Note](docs/spec/reference/home.md#persistence)，可用 `LOOM_NOTE_THRESHOLD` 调整。模型调用 `read_note` 默认取前 100 行、最多 8 KiB，可用 `next_cursor` 续页。已知关键词时用 `grep` 在正文里定位，每页默认 10 处命中。显式请求全文（`full: true`）或精确行区间受 `LOOM_NOTE_READ_BUDGET` 限制，默认 64 KiB。[Note 工具契约](docs/spec/reference/contracts.md#notes)
+单个 HTTP JSON 请求体上限为 12 MiB。文本工具结果和序列化后的 JSON 对象、数组默认超过 8 KiB 就转存为所属 Session 的 [Note](docs/spec/reference/home.md#persistence)，可用 `LOOM_NOTE_THRESHOLD` 调整。混合媒体保留原图片与分块顺序。旧历史里的大回执在推理和压缩前生成可复用的 Note 引用和短预览，历史原文保持不变。模型调用 `read_note` 默认取前 100 行、最多 8 KiB，可用 `next_cursor` 续页。已知关键词时用 `grep` 在正文里定位，每页默认 10 处命中。显式请求全文（`full: true`）或精确行区间受 `LOOM_NOTE_READ_BUDGET` 限制，默认 64 KiB。[Note 工具契约](docs/spec/reference/contracts.md#notes)
 
 下述 CI 接口用于旧任务回执。原生 OI 调用只接受来自原对端的 Core 回执。
 

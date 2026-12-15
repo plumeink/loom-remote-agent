@@ -273,27 +273,67 @@ fn externalize(app: &App, call: &Value, part: usize, text: &str) -> Result<Value
     Ok(val)
 }
 pub fn store_parts(app: &App, call: &Value, mut value: Value) -> Result<Value> {
-    if let Some(text) = value.as_str().filter(|t| t.len() > app.cfg.note_threshold) {
+    let threshold = app.cfg.note_threshold;
+    if let Some(text) = value.as_str() {
+        return if text.len() > threshold {
+            externalize(app, call, 0, text)
+        } else {
+            Ok(value)
+        };
+    }
+    // A Code Mode program can return a read_note page directly. Its cursor
+    // and budget were computed for this model batch; do not wrap it again.
+    if call["tool_id"] == "code_exec" && context::is_note_page(&value) {
+        return Ok(value);
+    }
+    let blocks = value.get("content").and_then(Value::as_array);
+    let media = |b: &Value| matches!(b["type"].as_str(), Some("image" | "audio" | "resource"));
+    if blocks.is_some_and(|parts| parts.iter().any(media)) {
+        // Media stays addressable by its original block index. Store any
+        // parallel structured payload separately, after the block indices.
+        let blocks = value["content"].as_array_mut().unwrap();
+        for (index, block) in blocks.iter_mut().enumerate() {
+            if block["type"] == "text"
+                && let Some(text) = block["text"].as_str().filter(|t| t.len() > threshold)
+            {
+                *block = externalize(app, call, index, text)?;
+                block["type"] = json!("text");
+                block["text"] = block["preview"].clone();
+            } else if !media(block)
+                && let data = block.to_string()
+                && data.len() > threshold
+            {
+                *block = externalize(app, call, index, &data)?;
+            }
+        }
+        let index = blocks.len();
+        if let Some(data) = value.get("structuredContent").map(Value::to_string)
+            && data.len() > threshold
+        {
+            let reference = externalize(app, call, index, &data)?;
+            value["note_ref"] = reference["note_ref"].clone();
+            value["structuredContent"] = reference;
+        }
+        return Ok(value);
+    }
+    if let Some([block]) = blocks.map(Vec::as_slice)
+        && block["type"] == "text"
+        && let Some(text) = block["text"].as_str().filter(|s| s.len() > threshold)
+        && value.get("structuredContent").is_none()
+    {
         return externalize(app, call, 0, text);
     }
-    let Some(blocks) = value.get_mut("content").and_then(Value::as_array_mut) else {
-        return Ok(value);
-    };
-    let single = blocks.len() == 1;
-    for (index, block) in blocks.iter_mut().enumerate() {
-        if block["type"] == "text"
-            && let Some(text) = block["text"]
-                .as_str()
-                .filter(|t| t.len() > app.cfg.note_threshold)
-        {
-            let reference = externalize(app, call, index, text)?;
-            if single {
-                return Ok(reference);
-            }
-            *block = reference;
-            block["type"] = json!("text");
-            block["text"] = block["preview"].clone();
+    // Count the complete serialized JSON, including arrays of small values
+    // and envelopes carrying both a short description and structured data.
+    let data = value.to_string();
+    if data.len() > threshold {
+        let mut reference = externalize(app, call, 0, &data)?;
+        if value["isError"] == true {
+            reference["isError"] = json!(true);
+            reference["preview"] =
+                tools::errors::model_result(&value["structuredContent"]["error"]);
         }
+        return Ok(reference);
     }
     Ok(value)
 }
@@ -390,7 +430,7 @@ fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
-        let mut description = "Run a Lua program. Use return tools.call('name', {key=value}), or return tools.parallel({{id='name',args={}}}). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Parallel results are ordered and may individually contain error. Check them before reporting success. Return values become the tool result.".to_owned();
+        let mut description = "Run a Lua program. Use return tools.call('name', {key=value}). tools.parallel accepts ONE array of 1-16 entries, not varargs: local batch = { {id='a',args={}}, {id='b',args={}} }; return tools.parallel(batch). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Parallel results are ordered and may individually contain error. Check them before reporting success. Return values become the tool result.".to_owned();
         if discoverable {
             description.push_str(" Use search_tools to discover additional OI Service operations and their signatures.");
         }
@@ -566,7 +606,14 @@ fn preview_change(
             .map_err(anyhow::Error::msg)?
     };
     let directory = objects(&directory);
-    let history = chat_history(&app.db.history(owner, sid)?);
+    let mut history = chat_history(&app.db.history(owner, sid)?);
+    context::bound_tool_results(
+        &mut history,
+        context::context_limit(&agent) as usize,
+        app.cfg.note_threshold,
+        &app.notes,
+        sid,
+    )?;
     let conversation = select_context(app, owner, agent_id, &history, None)?.unwrap_or(history);
     let sections = sections_for(app, owner, agent_id, &directory, &session["workspace"])?;
     let mut preview = json!({"messages":context::build_messages(agent["system_prompt"].as_str().unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT),&sections,&conversation,None,false),"tools":executable_schemas(app,owner,agent_id,&directory,false)});
@@ -848,7 +895,13 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let insert = usize::from(messages.first().is_some_and(|m| m["role"] == "system"));
     messages.splice(insert..insert, frozen);
     let limit = context::context_limit(agent) as usize;
-    context::bound_tool_results(&mut messages, limit, &app.notes, sid)?;
+    context::bound_tool_results(
+        &mut messages,
+        limit,
+        app.cfg.note_threshold,
+        &app.notes,
+        sid,
+    )?;
     let names = routes(app, agent);
     if names.is_empty() {
         bail!("no available model configured for this agent")
@@ -941,13 +994,15 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         }
         if call["status"] == "failed" {
             last_error = call["error"].as_str().unwrap_or("model failed").into();
+            if call["retryable"] == false {
+                break;
+            }
             continue;
         }
         let cid = s(&call, "id")?;
         let response = model_request::complete(app, w, cid, &call, &provider.route()).await?;
         match response {
             Ok(reply) if matches!(reply.finish_reason.as_str(), "stop" | "tool_calls") => {
-                app.db.update_call(w,"model_call",cid,json!({"status":"completed","message":reply.message,"finish_reason":reply.finish_reason,"usage":reply.usage,"timing":reply.timing}))?;
                 directory = objects(&call["tool_directory"]);
                 accepted = Some(reply.message);
                 break;
@@ -963,12 +1018,15 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             }
             Err(e) => {
                 last_error = e.to_string();
-                app.db.update_call(
-                    w,
-                    "model_call",
-                    cid,
-                    json!({"status":"failed","error":last_error}),
-                )?;
+                // A protocol rejection was committed with attempt_discarded.
+                if e.rejected_response.is_none() {
+                    app.db.update_call(
+                        w,
+                        "model_call",
+                        cid,
+                        json!({"status":"failed","error":last_error}),
+                    )?;
+                }
                 if !e.retryable {
                     break;
                 }
@@ -1016,12 +1074,15 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 json!(answer)
             };
             let contract = &run["delivery_contract"];
-            if let Some(target) = contract["target"].as_str().filter(|_| {
-                contract["when"] != "failure"
+            let target = &contract["target"];
+            if !target.is_null()
+                && (contract["when"] != "failure"
                     || result["success"] == false
-                    || result["status"] == "failed"
-            }) {
-                if !app.cfg.notification_targets.iter().any(|t| t == target) {
+                    || result["status"] == "failed")
+            {
+                if let Some(url) = target.as_str()
+                    && !crate::dispatch::allowed_reply_target(app, url)
+                {
                     bail!("delivery target is not configured")
                 }
                 app.db.prepare_reply(

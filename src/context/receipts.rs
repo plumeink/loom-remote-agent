@@ -59,12 +59,22 @@ fn batch_key(message: &Value, decision: usize) -> Value {
         .unwrap_or_else(|| Value::from(decision))
 }
 
+pub(crate) fn is_note_page(page: &Value) -> bool {
+    page.get("next_cursor").is_some()
+        && page["size_bytes"].is_u64()
+        && page["line_count"].is_u64()
+        && page["note_ref"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("note:"))
+}
+
 /// Apply one allowance to a parallel tool batch, including stored and
 /// asynchronous projections. Small receipts release unused space to larger
 /// ones. Never mutate the ToolCall, transcript, image or provider call ID.
 pub(crate) fn bound_tool_results(
     messages: &mut [Value],
     limit: usize,
+    threshold: usize,
     notes: &NoteStore,
     session: &str,
 ) -> io::Result<()> {
@@ -87,22 +97,38 @@ pub(crate) fn bound_tool_results(
         fields.sort_by_cached_key(|text| text.chars().map(cost).sum::<usize>());
         let count = fields.len();
         for (index, text) in fields.into_iter().enumerate() {
-            let cap = (remaining / (count - index)).saturating_sub(2);
-            if prefix(text, cap).len() < text.len() {
-                let body = text.strip_prefix("Stored tool result: ").unwrap_or(text);
+            let mut cap = (remaining / (count - index)).saturating_sub(2);
+            let body = text.strip_prefix("Stored tool result: ").unwrap_or(text);
+            let over_budget = prefix(text, cap).len() < text.len();
+            // Old ToolCalls and frozen continuations can predate storage
+            // thresholds. Bound each one independently of the batch budget.
+            if over_budget || body.len() > threshold {
                 // A saved Code Mode child and its parent may both contain
                 // the same page. Never externalize an existing Note page
                 // as a new Note when replaying a smaller history allowance.
-                let page = body
-                    .contains("\"next_cursor\"")
+                let saved = body
+                    .contains("\"note_ref\"")
                     .then(|| serde_json::from_str::<Value>(body).ok())
                     .flatten()
-                    .filter(|p| {
-                        p.get("next_cursor").is_some()
-                            && p["size_bytes"].is_u64()
-                            && p["line_count"].is_u64()
+                    .filter(|v| {
+                        is_note_page(v)
+                            || (v["note_ref"]
+                                .as_str()
+                                .is_some_and(|r| r.starts_with("note:"))
+                                && v["created_at"].is_string()
+                                && v["line_count"].is_u64()
+                                && v.get("preview").is_some()
+                                && v.get("content").is_none()
+                                && v.get("structuredContent").is_none())
                     });
-                let reference = match page.as_ref().and_then(|page| page["note_ref"].as_str()) {
+                if !over_budget && (saved.is_some() || body.starts_with("[truncated; read_note ")) {
+                    remaining = remaining.saturating_sub(2 + text.chars().map(cost).sum::<usize>());
+                    continue;
+                }
+                if body.len() > threshold {
+                    cap = cap.min(512);
+                }
+                let reference = match saved.as_ref().and_then(|v| v["note_ref"].as_str()) {
                     Some(reference) => reference.to_owned(),
                     None => notes.receipt_note(session, body)?,
                 };
@@ -258,6 +284,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn storage_threshold_does_not_create_notes_of_notes() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = NoteStore::new(temp.path());
+        let mut saved = json!(notes.externalize("s", "call", 0, "data", "x").unwrap());
+        saved["preview"] = json!("x");
+        let mut messages = [json!({"role":"tool","content":saved.to_string()})];
+        bound_tool_results(&mut messages, 32000, 100, &notes, "s").unwrap();
+        assert_eq!(messages[0]["content"], saved.to_string());
+        assert_eq!(notes.search("s", None, None, 10).unwrap().items.len(), 1);
+    }
+
+    #[test]
     fn temporary_fit_saves_exact_old_evidence_and_keeps_the_last_batch() {
         let temp = tempfile::tempdir().unwrap();
         let notes = NoteStore::new(temp.path());
@@ -362,7 +400,7 @@ mod tests {
             user.clone(),
             json!({"role":"user","source":"tool_evidence","source_batch":["r",2],"content":body}),
         ];
-        bound_tool_results(&mut messages, 8192, &notes, "s").unwrap();
+        bound_tool_results(&mut messages, 8192, usize::MAX, &notes, "s").unwrap();
         assert_eq!(messages[2], user);
         assert_eq!(messages[4], control);
         assert_eq!(messages[3]["content"], "ok");

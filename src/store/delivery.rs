@@ -281,6 +281,13 @@ fn apply_delivery(
                     .map_err(StoreError::Invalid)?,
                 None => session.clone(),
             };
+            let contract = &body["delivery_contract"];
+            if !contract["target"].is_null() && !contract["target"].is_string() {
+                catalog
+                    .ok_or_else(|| StoreError::Invalid("OI delivery requires a catalog".into()))?
+                    .reply_actions(&snapshot, &selection, contract)
+                    .map_err(StoreError::Invalid)?;
+            }
             // Keep the original settings version addressable for audit. The
             // execution fence in each pin only covers the transport binding.
             if let Some(projects) = selection["workspaces"].as_array_mut() {
@@ -366,6 +373,7 @@ fn apply_delivery(
                             "cancelled"
                         };
                         reply["status"] = json!(status);
+                        reply.as_object_mut().unwrap().remove("next_attempt_at");
                         save(c, "reply", &reply)?;
                         run["delivery_status"] = json!(status);
                     }

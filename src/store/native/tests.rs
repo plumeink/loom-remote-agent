@@ -84,6 +84,51 @@ fn consume(store: &Store) {
 }
 
 #[tokio::test]
+async fn reply_timeout_cannot_race_a_pending_core_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let db = &app.db;
+    let (_, _, work) = setup(db);
+    let ep = endpoint("east");
+    db.prepare_reply(&work,json!({"target":{"tool_id":"east.project.reply"},"content":"x","capability":"query_by_key"})).unwrap();
+    let first = db.claim_reply("first", 120).unwrap().unwrap();
+    let key = db.submit_reply_oi(&first, &ep, body(), None).unwrap();
+    db.settle_reply(&first, "retry", json!("timeout"), &[1])
+        .unwrap();
+    db.tx(|c| {
+        c.execute("UPDATE replyq SET expires=0", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let second = db.claim_reply("second", 120).unwrap().unwrap();
+    assert!(!db.renew_reply(&first, 120).unwrap());
+    assert!(db.renew_reply(&second, 120).unwrap());
+    assert_eq!(second.run["oi_request_id"], key);
+    assert!(db.submit_reply_oi(&first, &ep, body(), None).is_err());
+    assert!(db.submit_reply_oi(&second, &ep, body(), None).is_err());
+    assert!(db.reply_oi_receipt(&ep, &key).unwrap().is_none());
+    assert!(db.reply_oi_receipt(&endpoint("west"), &key).is_err());
+    let cmd = db
+        .read(|c| Ok(ep.existing(c, &db.journal, &key).unwrap().unwrap().0))
+        .unwrap();
+    receive(
+        &app,
+        &ep,
+        &cmd.receipt(
+            1,
+            "succeeded",
+            json!({"call_id":"c","result":{"confirmed":true}}),
+        )
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        db.reply_oi_receipt(&ep, &key).unwrap().unwrap()["payload"]["result"]["confirmed"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn two_ois_reversed_results_wrong_peer_duplicate_and_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());

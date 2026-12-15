@@ -1,4 +1,4 @@
-use super::{ModelError, ModelReply, ModelTiming, parse_reply};
+use super::{DSML_PREFIXES, ModelError, ModelReply, ModelTiming, contains_dsml, parse_reply};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -73,6 +73,8 @@ fn fragment<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>, ModelEr
 #[derive(Default)]
 struct Choice {
     content: Option<String>,
+    forwarded: usize,
+    blocked: bool,
     reasoning: Option<String>,
     tools: BTreeMap<u64, ToolParts>,
     finish: Option<String>,
@@ -142,7 +144,26 @@ impl Choice {
                 if !content.is_empty() {
                     timing.first_content_us.get_or_insert(now);
                     timing.first_output_us.get_or_insert(now);
-                    on_text(content);
+                    // Hold only a possible tag prefix across deltas. Once a tag
+                    // is recognized, retain the rest solely for parse diagnostics.
+                    if !self.blocked {
+                        let pending = &self.content.as_deref().unwrap()[self.forwarded..];
+                        self.blocked = contains_dsml(pending);
+                        if !self.blocked {
+                            let end = pending
+                                .rfind('<')
+                                .filter(|&start| {
+                                    DSML_PREFIXES
+                                        .iter()
+                                        .any(|tag| tag.starts_with(&pending[start..]))
+                                })
+                                .unwrap_or(pending.len());
+                            if end > 0 {
+                                on_text(&pending[..end]);
+                                self.forwarded += end;
+                            }
+                        }
+                    }
                 }
             }
             if !delta["tool_calls"].is_null() {
@@ -216,12 +237,20 @@ pub(super) async fn receive(
             .ok_or_else(|| ModelError {
                 message: "model stream interrupted before [DONE]".into(),
                 retryable: timing.first_content_us.is_none(),
+                rejected_response: None,
             })?;
         let now = chrono::Utc::now().timestamp_micros();
         if decoder.push(&bytes, |kind, data| {
             choice.ingest(kind, data, now, &mut timing, &mut on_text)
         })? {
-            return choice.finish(timing);
+            let forwarded = choice.forwarded;
+            let reply = choice.finish(timing)?;
+            if let Some(text) = &reply.content
+                && text.len() > forwarded
+            {
+                on_text(&text[forwarded..]);
+            }
+            return Ok(reply);
         }
     }
 }
@@ -238,6 +267,30 @@ mod tests {
             response_completed_us: None,
             first_output_us: None,
             generation_ended_us: None,
+        }
+    }
+
+    #[test]
+    fn reserved_markup_is_withheld_at_every_delta_boundary() {
+        for prefix in DSML_PREFIXES {
+            let text = format!("{prefix} invoke>private argument");
+            for (split, _) in text.char_indices() {
+                let mut choice = Choice::default();
+                let mut times = timing();
+                let mut visible = String::new();
+                for part in ["数学：2 < 3，文本 <div>。", &text[..split], &text[split..]] {
+                    let chunk = json!({"choices":[{"delta":{"content":part}}]});
+                    choice
+                        .ingest("", &chunk.to_string(), 8, &mut times, &mut |delta| {
+                            visible.push_str(delta)
+                        })
+                        .unwrap();
+                }
+                choice.finish = Some("stop".into());
+                let error = choice.finish(times).unwrap_err();
+                assert_eq!(visible, "数学：2 < 3，文本 <div>。");
+                assert!(error.rejected_response.is_some());
+            }
         }
     }
 

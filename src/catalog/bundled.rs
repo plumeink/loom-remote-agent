@@ -296,6 +296,7 @@ impl Catalog {
         ]));
         let result = lua::call_hook(
             string(&package, "code")?,
+            instance,
             registration,
             &json!({"instance":instance,"settings":settings}),
             input,

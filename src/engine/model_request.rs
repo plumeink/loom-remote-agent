@@ -24,6 +24,10 @@ pub(super) async fn complete(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let mut retries = call["retry_count"].as_u64().unwrap_or_default();
+    let mut rejected = call["protocol_errors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     loop {
         // Opening each attempt checks the Run lease again after any backoff.
         let mut stream = app.db.start_text_stream(work, call_id)?;
@@ -42,28 +46,52 @@ pub(super) async fn complete(
             },
         )
         .await;
-        let accepted = stream_error.is_none()
-            && response
-                .as_ref()
-                .is_ok_and(|reply| matches!(reply.finish_reason.as_str(), "stop" | "tool_calls"));
-        stream.finish(accepted)?;
+        if stream_error.is_none()
+            && let Ok(reply) = &response
+            && matches!(reply.finish_reason.as_str(), "stop" | "tool_calls")
+        {
+            stream.commit(work, reply)?;
+            return Ok(response);
+        }
         if let Some(error) = stream_error {
+            stream.discard()?;
             return Err(error);
         }
         let Err(error) = &response else {
+            stream.discard()?;
             return Ok(response);
         };
+        if let Some(raw) = &error.rejected_response {
+            // Never replay malformed content to the provider. Persist the
+            // evidence and retry budget together so recovery cannot loop.
+            rejected.push(json!({"diagnostic":error.message,"response":raw}));
+            let retry = rejected.len() == 1 && retries < RETRY_DELAYS.len() as u64;
+            retries += u64::from(retry);
+            let usage: Vec<_> = rejected.iter().map(|e| &e["response"]["usage"]).collect();
+            let mut patch = json!({"protocol_errors":rejected, "rejected_usage":usage,
+                "retry_count":retries, "last_retry_error":error.message});
+            if !retry {
+                patch["status"] = "failed".into();
+                patch["error"] = json!(error.message);
+                patch["retryable"] = false.into();
+            }
+            stream.discard_with(work, patch)?;
+            if retry {
+                tokio::time::sleep(RETRY_DELAYS[0]).await;
+                continue;
+            }
+            return Ok(response);
+        }
         let Some(delay) = RETRY_DELAYS
             .get(retries as usize)
             .filter(|_| error.retryable)
         else {
+            stream.discard()?;
             return Ok(response);
         };
         retries += 1;
-        app.db.update_call(
+        stream.discard_with(
             work,
-            "model_call",
-            call_id,
             json!({"retry_count":retries,"last_retry_error":error.message}),
         )?;
         tokio::time::sleep(*delay).await;

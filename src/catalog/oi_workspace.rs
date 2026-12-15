@@ -876,6 +876,39 @@ impl Catalog {
         Ok(json!(rows.into_values().collect::<Vec<_>>()))
     }
 
+    fn validate_oi_toolset_grants(&self, a: &Value) -> R<()> {
+        let selected: BTreeSet<_> = array(&a["tools"])
+            .filter_map(|item| item["toolset"].as_str())
+            .filter(|id| !includes(&a["grants"]["toolsets"], id))
+            .collect();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let mut missing = BTreeSet::new();
+        for set in self.all("toolset")? {
+            if set["source"] == "oi" && selected.contains(string(&set, "id")?) {
+                missing.insert(string(&set, "id")?.to_owned());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // A narrower grant on an individual member is also intentional. Never
+        // promote it to the full Service, or require grants for non-OI sets.
+        for t in self.selected_members(a, OiScope::ListWorkspaces)? {
+            if t["source"] == "oi" {
+                missing.remove(string(&t, "toolset")?);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "invalid: OI Toolsets missing grants.toolsets or member access: {}",
+                missing.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_agent_selection(&self, a: &Value, previous: Option<&Value>) -> R<()> {
         if a.get("workspace_policy")
             .is_some_and(|v| !matches!(v.as_str(), Some("all" | "none" | "selected")))
@@ -906,6 +939,7 @@ impl Catalog {
         }) {
             return Ok(());
         }
+        self.validate_oi_toolset_grants(a)?;
         if !defaults["services"].is_null() {
             for service in array(&defaults["services"]) {
                 if matches!(
@@ -918,6 +952,32 @@ impl Catalog {
         }
         self.project_selection(a, &defaults, true)?;
         Ok(())
+    }
+
+    fn ordinary_services(&self, agent: &Value) -> R<BTreeSet<String>> {
+        let mut sets = BTreeSet::new();
+        for t in self.selected_members(agent, OiScope::ListWorkspaces)? {
+            if t["source"] == "oi"
+                && t["binding"]["managed"].is_null()
+                && t["binding"]["manager"] != true
+                && t["binding"]["host_manager"] != true
+            {
+                sets.insert(string(&t, "toolset")?.to_owned());
+            }
+        }
+        Ok(sets)
+    }
+
+    // A diagnostic only. Never widen a pinned Session or include this live
+    // projection in its revision, Run snapshot or persisted Service list.
+    pub fn unselected_toolsets(&self, owner: &str, session: &Value) -> R<Value> {
+        if !session["services"].is_array() {
+            return Ok(json!([]));
+        }
+        let agent = self.get_agent(owner, false, string(session, "agent_id")?)?;
+        let mut available = self.ordinary_services(&agent)?;
+        available.retain(|id| !includes(&session["services"], id));
+        Ok(json!(available))
     }
 
     // Resolve omissions only on creation. A PATCH always starts from the stored
@@ -939,17 +999,7 @@ impl Catalog {
             merged["services"] = services.clone();
         }
         if merged["services"].is_null() {
-            let mut sets = BTreeSet::new();
-            for t in self.selected_members(agent, OiScope::ListWorkspaces)? {
-                if t["source"] == "oi"
-                    && t["binding"]["managed"].is_null()
-                    && t["binding"]["manager"] != true
-                    && t["binding"]["host_manager"] != true
-                {
-                    sets.insert(string(&t, "toolset")?.to_owned());
-                }
-            }
-            merged["services"] = json!(sets);
+            merged["services"] = json!(self.ordinary_services(agent)?);
         }
         // Old offline choices remain visible. Fresh choices must resolve and any
         // collision is rejected before the session is changed.

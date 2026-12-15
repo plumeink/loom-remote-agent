@@ -23,6 +23,7 @@ pub(crate) fn initialize_shared_schema(c: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY,event_id TEXT NOT NULL UNIQUE,
             published INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS catalog_current(kind TEXT NOT NULL,id TEXT NOT NULL,rev TEXT NOT NULL,PRIMARY KEY(kind,id));
+        CREATE TABLE IF NOT EXISTS agent_retired(agent TEXT PRIMARY KEY,details TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS catalog_versions(kind TEXT NOT NULL,id TEXT NOT NULL,rev TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(kind,id,rev));
         CREATE TABLE IF NOT EXISTS agent_prompt_heads(owner TEXT NOT NULL,agent_id TEXT NOT NULL,event_id TEXT NOT NULL,
             PRIMARY KEY(owner,agent_id));

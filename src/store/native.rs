@@ -587,7 +587,8 @@ impl Store {
             && e["status"] == "succeeded"
             && e["payload"].get("result").is_some()
         {
-            body["result"] = e["payload"]["result"].clone();
+            body["result"] = crate::engine::store_parts(app, &call, e["payload"]["result"].clone())
+                .map_err(map_err)?;
             body["status"] = "completed".into();
         } else if e.final_status() {
             let ok = e["status"] == "succeeded";
@@ -634,6 +635,7 @@ impl Store {
         config: &Endpoint,
         e: &Envelope,
         max_rounds: Option<u64>,
+        retired: &mut Option<String>,
     ) -> Result<()> {
         let j = &self.journal;
         let payload = &e["payload"];
@@ -676,6 +678,11 @@ impl Store {
             match self.receive_action(c, e, matches[0], max_rounds) {
                 Ok(value) => {
                     c.execute_batch("RELEASE sdk_action")?;
+                    if matches[0]["expected_source"]["action"] == "delete_agent"
+                        && value["deleted"] == true
+                    {
+                        *retired = value["id"].as_str().map(str::to_owned);
+                    }
                     ("succeeded", loom_oic_sdk::result(rid, value))
                 }
                 Err(err @ StoreError::Storage(_)) => return Err(err),
@@ -707,11 +714,12 @@ impl Store {
     }
     async fn ingest(&self, app: &App, config: &Endpoint, e: &Envelope) -> Result<()> {
         let verified = self.check_publication(app, config, e).await?;
+        let mut retired = None;
         self.tx(|c| {
             let first = self.journal.receive(c, e).map_err(map_err)?;
             match e.field("kind") {
                 "command" if e["type"] == "oi.delegate" => self.admit_child(c, config, e),
-                "command" => self.inbound(c, config, e, app.cfg.max_rounds),
+                "command" => self.inbound(c, config, e, app.cfg.max_rounds, &mut retired),
                 _ if !first => Ok(()),
                 "receipt" => self.accept_receipt(app, c, e, verified),
                 _ => self
@@ -719,7 +727,14 @@ impl Store {
                     .quarantine(c, &e.key(), "no matching subscription")
                     .map_err(map_err),
             }
-        })
+        })?;
+        if let Some(key) = retired
+            && !crate::database::shared()
+        {
+            // Local cleanup is retried on reload if interrupted after commit.
+            let _ = app.catalog.cleanup_retired_agent(&key);
+        }
+        Ok(())
     }
 }
 fn install_tool(call: &Value) -> Option<&Value> {
@@ -845,6 +860,57 @@ async fn pump(app: App, config: Endpoint) {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
 }
+impl Store {
+    // A local timeout does not cancel Core work. Record the request on the
+    // Reply in the same transaction that makes it visible to the relay.
+    pub(crate) fn submit_reply_oi(
+        &self,
+        work: &Work,
+        ep: &Endpoint,
+        body: Value,
+        route: Option<&Value>,
+    ) -> Result<String> {
+        self.tx(|c| {
+            if !super::replies::reply_active_in(c, work)? {
+                return Err(StoreError::StaleLease);
+            }
+            let id = field(&work.run, "id")?;
+            let mut reply = load(c, field(&work.run, "owner")?, "reply", id)?;
+            let key = format!("reply:{id}:{}", reply["attempt"]);
+            if let Some(previous) = reply["oi_request_id"].as_str() {
+                let (old, receipt) = ep
+                    .existing(c, &self.journal, previous)
+                    .map_err(map_err)?
+                    .ok_or_else(|| StoreError::Conflict("missing previous OI request".into()))?;
+                if previous == key && old["payload"] == body {
+                    return Ok(key);
+                }
+                if previous == key || !receipt.is_some_and(|r| r.final_status()) {
+                    return Err(StoreError::Conflict(
+                        "previous OI request unresolved".into(),
+                    ));
+                }
+            }
+            let cmd = ep.bound_command(&key, body, route).map_err(map_err)?;
+            self.journal.register(c, &cmd, "").map_err(map_err)?;
+            self.journal.enqueue(c, &cmd).map_err(map_err)?;
+            reply["oi_request_id"] = json!(key);
+            save(c, "reply", &reply)?;
+            Ok(key)
+        })
+    }
+
+    pub(crate) fn reply_oi_receipt(&self, ep: &Endpoint, key: &str) -> Result<Option<Envelope>> {
+        self.read(|c| {
+            let (_, receipt) = ep
+                .existing(c, &self.journal, key)
+                .map_err(map_err)?
+                .ok_or_else(|| StoreError::Conflict("missing previous OI request".into()))?;
+            Ok(receipt.filter(|r| r.final_status()))
+        })
+    }
+}
+
 pub fn standalone(
     mut db: Connection,
     config: &Endpoint,

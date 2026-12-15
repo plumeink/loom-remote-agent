@@ -94,12 +94,20 @@ pub(super) async fn code_exec(
     )?;
     api.set(
         "parallel",
-        lua.create_async_function(move |lua, list: Table| {
+        lua.create_async_function(move |lua, (list, rest): (Table, mlua::MultiValue)| {
             let pr = program.clone();
             async move {
+                if !rest.is_empty()
+                    || !(1..=16).contains(&list.raw_len())
+                    || list.clone().pairs::<mlua::Value, mlua::Value>().count() != list.raw_len()
+                {
+                    return Err(mlua::Error::runtime(
+                        "tools.parallel expects one non-empty array of {id, args} entries",
+                    ));
+                }
                 let mut jobs = Vec::new();
-                for it in list.sequence_values::<Table>() {
-                    let item = it?;
+                for index in 1..=list.raw_len() {
+                    let item: Table = list.raw_get(index)?;
                     let id = item.get::<String>("id")?;
                     let args = item
                         .get::<Option<Table>>("args")?

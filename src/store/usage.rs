@@ -30,7 +30,15 @@ fn add(sum: &mut Option<u64>, value: Option<u64>) {
 impl Totals {
     fn observe(&mut self, call: &Value, attempts: u64) {
         self.attempts += attempts.max(1);
-        let usage = &call["usage"];
+        if let Some(rejected) = call["rejected_usage"].as_array() {
+            for usage in rejected {
+                self.observe_receipt(usage, &Value::Null);
+            }
+        }
+        self.observe_receipt(&call["usage"], &call["timing"]);
+    }
+
+    fn observe_receipt(&mut self, usage: &Value, timing: &Value) {
         let input = usage["prompt_tokens"].as_u64();
         let output = usage["completion_tokens"].as_u64();
         let total = usage["total_tokens"]
@@ -57,7 +65,6 @@ impl Totals {
             self.cache_samples += 1;
         }
 
-        let timing = &call["timing"];
         if let (Some(tokens), Some(first), Some(end)) = (
             output,
             timing["first_output_us"].as_i64(),
@@ -183,7 +190,7 @@ fn report(c: &Connection, owner: &str, id: &str, session_scope: bool) -> Result<
     // Never copy stored message lists or tool payloads into a statistics response.
     let calls = c.prepare_cached(
         "SELECT seq,json_object('id',id,'run_id',parent,'model',doc->>'model','reason',doc->>'reason',
-          'status',doc->>'status','usage',doc->'usage','timing',doc->'timing','ctx_snapshot',doc->'ctx_snapshot',
+          'status',doc->>'status','usage',doc->'usage','rejected_usage',doc->'rejected_usage','timing',doc->'timing','ctx_snapshot',doc->'ctx_snapshot',
           'compressed_ranges',doc->'compressed_ranges','compaction_revision',doc->>'compaction_revision',
           'preflight_only',doc->'preflight_only','mode',doc->>'mode'),
           max(coalesce(doc->>'provider_attempts',0),

@@ -8,7 +8,7 @@ const PUBLIC: &[(&str, &str)] = &[
     ("models", "get"),
     ("agent-templates", "get"),
     ("agents", "get post"),
-    ("agents/{id}", "get patch"),
+    ("agents/{id}", "get patch delete"),
     ("agents/{id}/tools", "get"),
     ("agents/{id}/tool-options", "get"),
     ("agents/{id}/workspaces", "get"),
@@ -56,6 +56,7 @@ const PUBLIC: &[(&str, &str)] = &[
     ("openapi.json", "get"),
 ];
 const ADMIN: &[(&str, &str)] = &[
+    ("replies/{id}/retry", "post"),
     ("workspace-managers", "get"),
     ("workspace-managers/{instance}/{service}/{action}", "post"),
     ("oi/local", "get"),
@@ -155,7 +156,7 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
             if path == "runs/{id}/stream" {
                 op = json!({
                     "summary":"Stream provisional assistant text for one Run",
-                    "description":"Read ordered Server-Sent Events. A new attempt_started replaces earlier text for the same model_call_id. Append text_delta.text for that attempt. attempt_discarded invalidates its text. attempt_finished ends the provider stream. Use the committed ModelCall or Run for authoritative output, including on run_end after cancellation or failure. A tool-only call can finish without text.",
+                    "description":"Read ordered Server-Sent Events. A new attempt_started replaces earlier text for the same model_call_id. Append text_delta.text for that attempt. attempt_discarded invalidates its text. attempt_finished commits atomically with the completed ModelCall. Read its finish_reason immediately to distinguish progress from a final answer. Use the Run for the final delivery outcome, including on run_end after cancellation or failure. A tool-only call can finish without text.",
                     "parameters":[
                         {"name":"Last-Event-ID","in":"header","schema":{"type":"string"},"description":"Resume after this event ID. Takes precedence over after."},
                         {"name":"after","in":"query","schema":{"type":"string"},"description":"Exclusive cursor. Omit to replay from the beginning."}
@@ -172,6 +173,24 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                 op["requestBody"] =
                     json!({"content":{"application/json":{"schema":{"type":"object"}}}});
             }
+            if path == "agents/{id}" && method == "delete" {
+                op["summary"] = json!(
+                    "Retire an unreferenced Agent. Owner or admin only. IDs cannot be reused."
+                );
+                op["requestBody"] = json!({"content":{"application/json":{"schema":{
+                    "type":"object","additionalProperties":false,"properties":{"expected_revision":{"type":"string"}}
+                }}}});
+                op["responses"]["409"] = json!({"description":"Stale revision or a Session or Run still references this Agent."});
+            }
+            if path == "sessions/{id}" && method == "get" {
+                op["responses"]["200"]["content"]["application/json"]["schema"] = json!({
+                    "type":"object","properties":{
+                        "services":{"$ref":"#/components/schemas/ServiceList"},
+                        "unselected_toolsets":{"type":["array","null"],"items":{"type":"string"},
+                            "description":"Ordinary OI services selected and granted on the Agent but absent from this Session's pinned services. Null when the catalog is unavailable."}
+                    }
+                });
+            }
             if path == "oi/local" {
                 op["summary"] =
                     json!("Find OIS instances on the RA host and indicate existing connections");
@@ -184,6 +203,16 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                 op["responses"]["200"]["description"] = json!(
                     "connected (instance) or authorization_required (pairing_id, verification_url, user_code, expires_in)"
                 );
+            }
+            if path == "events/{id}/deliveries" && method == "post" {
+                op["requestBody"]["content"]["application/json"]["schema"]["properties"]["delivery_contract"] = json!({
+                    "type":"object","properties":{
+                        "target":{"oneOf":[{"type":"string","format":"uri"},{"type":"object",
+                            "properties":{"tool_id":{"type":"string"},"query_tool_id":{"type":"string"}},
+                            "required":["tool_id"],"additionalProperties":false}]},
+                        "capability":{"type":"string"},"when":{"type":"string"}},
+                    "description":"HTTP allowlisted URL or an authorized OI Action ID in the Session. OI requires idempotent or query_by_key with a separate query_tool_id from the same Service."
+                });
             }
             if path == "oi/pairings/{pairing_id}/complete" {
                 op["summary"] = json!("Poll OIS approval and activate the authorized connection");
@@ -221,7 +250,9 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                 props["default_workspaces"] = json!({"$ref":"#/components/schemas/WorkspaceList"});
                 props["default_services"] = json!({"$ref":"#/components/schemas/ServiceList"});
                 props["workspace_code_mode_only"] = json!({"type":"boolean"});
+                props["context_plugin"] = json!({"type":["string","null"],"description":"Plugin instance registering loom.context via register_context."});
                 props["grants"]["type"] = json!("object");
+                props["grants"]["properties"]["toolsets"] = json!({"type":"array","items":{"type":"string"},"description":"Full OI Toolset grants. Selecting an OI Toolset requires this grant or access to individual members."});
                 props["grants"]["properties"]["service_hosts"] = json!({
                     "type":"object","description":"Full ordinary Toolset ID to allowed Host IDs. Omit an entry to allow all hosts. An empty list allows none.",
                     "additionalProperties":{"type":"array","uniqueItems":true,"items":{"type":"string","minLength":1}}});
@@ -237,6 +268,8 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                 );
                 op["requestBody"]["required"] = json!(true);
                 let schema = &mut op["requestBody"]["content"]["application/json"]["schema"];
+                schema["properties"]["expected_revision"] = json!({"type":"string"});
+                schema["properties"]["title"] = json!({"type":"string"});
                 schema["minProperties"] = json!(1);
                 schema["not"] = json!({"required":["workspace","workspaces"]});
                 schema["additionalProperties"] = json!(false);

@@ -411,21 +411,12 @@ impl Store {
                 .remote_action(c, &entry, action, args, actor, e.field("request_id"))
                 .map_err(from_catalog)?,
         };
-        match action {
-            "create_agent" if entry["allow_created_agents"] == true => {
-                c.execute(
-                    "INSERT INTO oi_management_grants(owner,scope,agent) VALUES(?,?,?)
-                     ON CONFLICT DO NOTHING",
-                    params![owner, scope, field(&result, "id")?],
-                )?;
-            }
-            "delete_agent" => {
-                c.execute(
-                    "DELETE FROM oi_management_grants WHERE owner=? AND agent=?",
-                    params![owner, field(args, "agent_id")?],
-                )?;
-            }
-            _ => {}
+        if action == "create_agent" && entry["allow_created_agents"] == true {
+            c.execute(
+                "INSERT INTO oi_management_grants(owner,scope,agent) VALUES(?,?,?)
+                 ON CONFLICT DO NOTHING",
+                params![owner, scope, field(&result, "id")?],
+            )?;
         }
         if mutation {
             remember(

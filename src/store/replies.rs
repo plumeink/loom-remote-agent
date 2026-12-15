@@ -2,6 +2,13 @@ use super::delivery::{clear_lease, terminal};
 use super::work::run_for_lease;
 use super::*;
 
+fn can_retry(reply: &Value) -> bool {
+    matches!(
+        reply["capability"].as_str(),
+        Some("idempotent" | "query_by_key")
+    )
+}
+
 impl Store {
     /// Persist the immutable answer and destination together before the first network attempt.
     pub fn prepare_reply(&self, work: &Work, mut body: Value) -> Result<Value> {
@@ -46,10 +53,12 @@ impl Store {
             return Err(StoreError::Invalid("invalid reply lease".into()));
         }
         self.tx(|c| {
+            // With a token, expires fences the sending lease. Without a token
+            // it is the earliest retry time. Both use the shared database clock.
             let record: Option<(String, String)> = c
                 .query_row(
                     "SELECT reply_id,owner FROM replyq WHERE ready=1
-                AND (token IS NULL OR expires<=unixepoch()) ORDER BY seq LIMIT 1",
+                AND (expires IS NULL OR expires<=unixepoch()) ORDER BY seq LIMIT 1",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -65,11 +74,52 @@ impl Store {
             )?;
             reply["attempt"] = json!(reply["attempt"].as_u64().unwrap_or(0) + 1);
             reply["status"] = json!("sending");
+            reply.as_object_mut().unwrap().remove("next_attempt_at");
             save(c, "reply", &reply)?;
             Ok(Some(Work { run: reply, token }))
         })
     }
-    pub fn settle_reply(&self, work: &Work, status: &str, detail: Value) -> Result<Value> {
+    /// Requeue only the original, still-pending delivery. Never reset attempt:
+    /// query_by_key must check the recipient before any subsequent POST.
+    pub fn retry_reply(&self, owner: &str, id: &str, key: Option<&str>) -> Result<Value> {
+        self.tx(|c| {
+            let mut reply = load(c, owner, "reply", id)?;
+            let request = json!({"reply_id":id});
+            if replay(c, owner, "retry_reply", key, &request)?.is_some() {
+                return Ok(reply);
+            }
+            let mut run = load(c, owner, "run", field(&reply, "run_id")?)?;
+            if reply["status"] != "unknown"
+                || !can_retry(&reply)
+                || run["status"] != "waiting_delivery"
+                || run["reply_id"] != id
+                || c.execute(
+                    "UPDATE replyq SET ready=1,expires=NULL
+                     WHERE owner=? AND reply_id=? AND ready=0 AND token IS NULL",
+                    params![owner, id],
+                )? != 1
+            {
+                return Err(StoreError::Conflict(
+                    "reply cannot be safely retried".into(),
+                ));
+            }
+            reply["status"] = json!("ready");
+            run["delivery_status"] = json!("ready");
+            run["version"] = json!(run["version"].as_u64().unwrap_or(0) + 1);
+            save(c, "reply", &reply)?;
+            save(c, "run", &run)?;
+            remember(c, owner, "retry_reply", key, &request, id)?;
+            Ok(reply)
+        })
+    }
+
+    pub fn settle_reply(
+        &self,
+        work: &Work,
+        status: &str,
+        detail: Value,
+        schedule: &[i64],
+    ) -> Result<Value> {
         if !matches!(status, "confirmed" | "unknown" | "failed" | "retry") {
             return Err(StoreError::Invalid("invalid reply outcome".into()));
         }
@@ -80,11 +130,26 @@ impl Store {
             let mut run=load(c,owner,"run",rid)?;
             // A late acknowledgement can settle the original delivery, but a
             // stopped Run cannot authorize another outbound attempt.
-            let status=if terminal(&run["status"]) && status=="retry" { "unknown" } else { status };
-            let updated=c.execute("UPDATE replyq SET token=NULL,worker=NULL,expires=NULL,ready=?
-               WHERE reply_id=? AND token=? AND expires>unixepoch()",params![status=="retry",reply_id,work.token])?;
-            if updated==0{return Err(StoreError::StaleLease)}
             let mut reply=load(c,owner,"reply",reply_id)?;
+            let delay = if status == "retry" && !terminal(&run["status"]) && can_retry(&reply) {
+                let index = reply["attempt"].as_u64().unwrap_or(0).saturating_sub(1);
+                schedule.get(index as usize)
+            } else {
+                None
+            };
+            // unixepoch() rounds down to whole seconds. Round up once to
+            // guarantee at least the configured interval across replicas.
+            let due = match delay {
+                Some(seconds) => Some(now(c)? + seconds + 1),
+                None => None,
+            };
+            let status=if status=="retry" && due.is_none() { "unknown" } else { status };
+            let updated=c.execute("UPDATE replyq SET token=NULL,worker=NULL,expires=?,ready=?
+               WHERE reply_id=? AND token=? AND expires>unixepoch()",params![due,due.is_some(),reply_id,work.token])?;
+            if updated==0{return Err(StoreError::StaleLease)}
+            if let Some(due) = due {
+                reply["next_attempt_at"] = json!(due);
+            }
             reply["status"]=json!(status);
             reply["outcome"]=detail;
             save(c,"reply",&reply)?;
@@ -113,10 +178,27 @@ impl Store {
         })
     }
 
+    pub fn renew_reply(&self, work: &Work, lease_secs: i64) -> Result<bool> {
+        if lease_secs <= 0 {
+            return Err(StoreError::Invalid("invalid reply lease".into()));
+        }
+        self.tx(|c| {
+            Ok(c.execute(
+                "UPDATE replyq SET expires=unixepoch()+?
+                 WHERE reply_id=? AND token=? AND ready=1 AND expires>unixepoch()",
+                params![lease_secs, field(&work.run, "id")?, work.token],
+            )? == 1)
+        })
+    }
+
     pub fn reply_is_active(&self, work: &Work) -> Result<bool> {
-        self.read(|c| Ok(c.query_row(
+        self.read(|c| reply_active_in(c, work))
+    }
+}
+
+pub(super) fn reply_active_in(c: &Connection, work: &Work) -> Result<bool> {
+    Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM replyq WHERE reply_id=?1 AND token=?2 AND ready=1 AND expires>unixepoch())",
             params![field(&work.run,"id")?,work.token], |row|row.get(0)
-        )?))
-    }
+        )?)
 }

@@ -492,6 +492,17 @@ impl Store {
     }
 
     pub fn update_call(&self, work: &Work, kind: &str, cid: &str, patch: Value) -> Result<Value> {
+        self.update_call_then(work, kind, cid, patch, |_| Ok(()))
+    }
+
+    pub(super) fn update_call_then(
+        &self,
+        work: &Work,
+        kind: &str,
+        cid: &str,
+        patch: Value,
+        after_save: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Value> {
         let kind = kind_name(kind)?;
         if !matches!(kind, "tool_call" | "model_call" | "compaction_call") {
             return Err(StoreError::Invalid("expected call kind".into()));
@@ -564,6 +575,7 @@ impl Store {
                     json!({"call_id":cid,"run_id":run["id"],"session_id":run["session_id"]}),
                 )?;
             }
+            after_save(c)?;
             Ok(call)
         })
     }

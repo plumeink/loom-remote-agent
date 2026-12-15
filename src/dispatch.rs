@@ -8,6 +8,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{str::FromStr, time::Duration};
 
+mod oi_reply;
+
 fn invalid(msg: impl Into<String>) -> StoreError {
     StoreError::Invalid(msg.into())
 }
@@ -361,16 +363,32 @@ pub fn allowed_reply_target(app: &App, url: &str) -> bool {
             matches!(parsed.scheme(), "https" | "http") && parsed.host().is_some()
         })
 }
-async fn send_reply(app: &App, work: &Work) -> Result<()> {
+pub fn retry_schedule() -> anyhow::Result<Vec<i64>> {
+    let raw =
+        std::env::var("LOOM_NOTIFICATION_RETRY_SECONDS").unwrap_or_else(|_| "[1,5,30]".into());
+    let schedule: Vec<i64> = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("invalid LOOM_NOTIFICATION_RETRY_SECONDS: {e}"))?;
+    anyhow::ensure!(
+        schedule.len() <= 32 && schedule.iter().all(|n| (1..=86400).contains(n)),
+        "LOOM_NOTIFICATION_RETRY_SECONDS expects up to 32 delays in 1..=86400 seconds"
+    );
+    Ok(schedule)
+}
+async fn send_reply(app: &App, work: &Work, schedule: &[i64]) -> Result<()> {
+    let settle = |status, detail| app.db.settle_reply(work, status, detail, schedule);
     let reply = &work.run;
+    if reply["target"].is_object() {
+        let (status, detail) = oi_reply::deliver(app, work).await?;
+        settle(status, detail)?;
+        return Ok(());
+    }
     let target = reply["target"]
         .as_str()
         .ok_or_else(|| invalid("invalid reply destination"))?;
     let id = reply["id"].as_str().unwrap();
     let capability = reply["capability"].as_str().unwrap_or("unknown");
     if !allowed_reply_target(app, target) {
-        app.db
-            .settle_reply(work, "failed", json!("destination is not allowed"))?;
+        settle("failed", json!("destination is not allowed"))?;
         return Ok(());
     }
     let client = reqwest::Client::builder()
@@ -389,28 +407,22 @@ async fn send_reply(app: &App, work: &Work) -> Result<()> {
             Ok(response) if response.status().is_success() => {
                 let value = response.json::<Value>().await.unwrap_or(Value::Null);
                 if value["confirmed"] == true {
-                    app.db.settle_reply(work, "confirmed", value)?;
+                    settle("confirmed", value)?;
                     return Ok(());
                 }
-                app.db.settle_reply(
-                    work,
-                    "unknown",
-                    json!("recipient could not confirm delivery"),
-                )?;
+                settle("unknown", json!("recipient could not confirm delivery"))?;
                 return Ok(());
             }
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
                 // Only an authoritative negative lookup authorizes a fresh delivery.
             }
             _ => {
-                app.db
-                    .settle_reply(work, "unknown", json!("recipient lookup unavailable"))?;
+                settle("retry", json!("recipient lookup unavailable"))?;
                 return Ok(());
             }
         }
     } else if attempt > 1 && capability != "idempotent" {
-        app.db.settle_reply(
-            work,
+        settle(
             "unknown",
             json!("prior delivery may have reached recipient"),
         )?;
@@ -432,15 +444,30 @@ async fn send_reply(app: &App, work: &Work) -> Result<()> {
         Ok(r) if r.status().is_client_error() => {
             ("failed", json!({"http_status":r.status().as_u16()}))
         }
-        _ if matches!(capability, "idempotent" | "query_by_key") && attempt < 3 => {
-            ("retry", json!("receiver acknowledgement unavailable"))
-        }
-        _ => ("unknown", json!("receiver acknowledgement unavailable")),
+        _ => ("retry", json!("receiver acknowledgement unavailable")),
     };
-    app.db.settle_reply(work, outcome.0, outcome.1)?;
+    settle(outcome.0, outcome.1)?;
     Ok(())
 }
-pub async fn pump(app: App) {
+// A receiver can take longer than a short worker lease. Renew only while
+// waiting, so another replica can still recover promptly after a crash.
+async fn deliver_with_lease(app: &App, work: &Work, schedule: &[i64]) -> Result<()> {
+    let lease = app.cfg.lease_seconds;
+    let delivery = send_reply(app, work, schedule);
+    tokio::pin!(delivery);
+    loop {
+        tokio::select! {
+            result = &mut delivery => return result,
+            _ = tokio::time::sleep(Duration::from_millis(lease as u64 * 250)) => {
+                if !app.db.renew_reply(work, lease)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub async fn pump(app: App, schedule: Vec<i64>) {
     let worker = format!("dispatch-{}", uuid::Uuid::new_v4());
     loop {
         if let Ok(active) = app.db.active_dispatches() {
@@ -451,7 +478,7 @@ pub async fn pump(app: App) {
             }
         }
         if let Ok(Some(reply)) = app.db.claim_reply(&worker, app.cfg.lease_seconds)
-            && let Err(e) = send_reply(&app, &reply).await
+            && let Err(e) = deliver_with_lease(&app, &reply, &schedule).await
         {
             eprintln!("reply {}: {e}", reply.run["id"])
         }

@@ -23,6 +23,8 @@ pub struct Provider {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub images: bool,
+    #[serde(default)]
+    pub replay_reasoning: bool,
 }
 
 impl Provider {
@@ -31,6 +33,7 @@ impl Provider {
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             api_key_env: self.api_key_env.clone(),
+            replay_reasoning: self.replay_reasoning,
         }
     }
 }
@@ -142,6 +145,7 @@ impl Config {
                     model: "deepseek-flash".into(),
                     api_key_env: Some("DEEPSEEK_API_KEY".into()),
                     images: false,
+                    replay_reasoning: true,
                 },
             );
         }

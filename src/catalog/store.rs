@@ -100,7 +100,6 @@ impl Catalog {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS catalog_diagnostics(kind TEXT,id TEXT,details TEXT,PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS agent_edits(seq INTEGER PRIMARY KEY,agent TEXT NOT NULL,rev TEXT NOT NULL,details TEXT NOT NULL, UNIQUE(agent,rev));
         CREATE TABLE IF NOT EXISTS self_receipts(agent TEXT NOT NULL,request_id TEXT NOT NULL,digest TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(agent,request_id));
-        CREATE TABLE IF NOT EXISTS agent_retired(agent TEXT PRIMARY KEY,details TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS oi_last_sync(instance TEXT PRIMARY KEY, succeeded_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS catalog_refresh(id TEXT PRIMARY KEY,generation INTEGER NOT NULL);").map_err(err)?;
         // Existing HOME installations already have a current revision, but no edit log.

@@ -171,27 +171,34 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn oi_http_call(
+    pub(crate) async fn oi_http_call(
         &self,
         tool: &Value,
         args: &Value,
         tracking: &Value,
         reauthorize: impl FnOnce() -> R<()>,
     ) -> R<Value> {
-        let settings = self.oi_settings(tool)?;
         let binding = &tool["binding"];
         let body = Self::invocation(tool, args, tracking);
+        let key = string(tracking, "idempotency_key")?;
         if let Some(config) = self.native_config(tool)? {
             reauthorize()?;
             return self
-                .request_native(
-                    &config,
-                    &body,
-                    string(tracking, "idempotency_key")?,
-                    binding.get("routing_key"),
-                )
+                .request_native(&config, &body, key, binding.get("routing_key"))
                 .await;
         }
+        self.http_exec(tool, &body, key, reauthorize).await
+    }
+
+    pub(crate) async fn http_exec(
+        &self,
+        tool: &Value,
+        body: &Value,
+        key: &str,
+        reauthorize: impl FnOnce() -> R<()>,
+    ) -> R<Value> {
+        let settings = self.oi_settings(tool)?;
+        let binding = &tool["binding"];
         let (request, authenticated) = self
             .oi_request(&settings, Method::POST, "/api/v1/exec", None)
             .await?;
@@ -202,9 +209,7 @@ impl Catalog {
         {
             return Err("forbidden: workspace calls require a paired OIS".into());
         }
-        let request = request
-            .header("Idempotency-Key", string(tracking, "idempotency_key")?)
-            .json(&body);
+        let request = request.header("Idempotency-Key", key).json(body);
         // A dropped response after OIS received the request cannot authorize a replay.
         reauthorize()?;
         let response = request.send().await.map_err(|e| unknown(e.without_url()))?;

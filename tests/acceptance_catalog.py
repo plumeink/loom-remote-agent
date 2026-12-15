@@ -1,6 +1,6 @@
 """Run the catalog acceptance paths against a built loom-harness and local HTTP peers.
 
-    cargo build
+    cargo build --features legacy-fixtures
     python tests/acceptance_catalog.py
 
 No API keys are needed. The two bearer credentials are random, process-local and
@@ -426,6 +426,30 @@ class CatalogAcceptance(unittest.TestCase):
         fixed = {"self.get", "self.capabilities", "self.history", "context.preview"}
         self.assertTrue(fixed.issubset(t["id"] for t in directory))
         return [t for t in directory if t["id"] not in fixed]
+
+    def test_00_agent_binding_and_retirement(self):
+        path = "agents/discard"
+        selection = {"context_plugin": "compaction", "grants": {"plugins": ["compaction"]}}
+        error = self.admin("POST", "agents", {"id": "discard", **selection}, expected=400)
+        self.assertIn("loom.context", error["error"])
+        agent = self.agent("discard")
+        error = self.admin("PATCH", path, selection, expected=400)
+        self.assertIn("compaction", error["error"])
+        self.assertEqual(self.api("GET", path), agent)
+        self.api("DELETE", path, actor="other", expected=404)
+        self.api("DELETE", path, {"archive": True}, expected=400)
+        self.api("DELETE", path, {"expected_revision": "stale"}, expected=409)
+        result = self.api("DELETE", path, {"expected_revision": agent["revision"]})
+        self.assertTrue(result["deleted"])
+        self.assertFalse((self.home / path / "agent.yaml").exists())
+        for endpoint in [path, path + "/tools"]:
+            self.api("GET", endpoint, expected=404)
+        self.assertNotIn("discard", [a["id"] for a in self.api("GET", "agents")])
+        self.api("POST", "agents", {"id": "discard"}, expected=409)
+        self.agent("referenced")
+        sid = self.session("referenced")
+        self.admin("DELETE", "agents/referenced", expected=409)
+        self.assertEqual(self.api("GET", "sessions/" + sid)["unselected_toolsets"], [])
 
     def test_01_home_templates_and_versions(self):
         ids = {x["id"] for x in self.api("GET", "agent-templates")}

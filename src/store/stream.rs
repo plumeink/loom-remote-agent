@@ -116,21 +116,37 @@ impl TextStreamWriter {
         Ok(())
     }
 
-    pub fn finish(self, accepted: bool) -> Result<()> {
-        self.store.tx(|c| {
-            if accepted && !self.pending.is_empty() {
-                self.append(c, "text_delta", Some(&self.pending))?;
-            }
-            self.append(
-                c,
-                if accepted {
-                    "attempt_finished"
-                } else {
-                    "attempt_discarded"
-                },
-                None,
-            )
-        })
+    pub fn discard(self) -> Result<()> {
+        self.store.tx(|c| self.append(c, "attempt_discarded", None))
+    }
+
+    /// A discarded attempt and the decision to retry or stop must survive
+    /// together. A superseded writer cannot spend the new attempt's budget.
+    pub fn discard_with(self, work: &Work, patch: Value) -> Result<()> {
+        self.store
+            .update_call_then(work, "model_call", &self.model_call_id, patch, |c| {
+                self.append(c, "attempt_discarded", None)
+            })?;
+        Ok(())
+    }
+
+    /// Readers must never observe the end of an accepted stream without the
+    /// corresponding ModelCall, even across replicas or a worker crash.
+    pub fn commit(self, work: &Work, reply: &crate::context::ModelReply) -> Result<()> {
+        self.store.update_call_then(
+            work,
+            "model_call",
+            &self.model_call_id,
+            json!({"status":"completed","message":reply.message,
+                   "finish_reason":reply.finish_reason,"usage":reply.usage,"timing":reply.timing}),
+            |c| {
+                if !self.pending.is_empty() {
+                    self.append(c, "text_delta", Some(&self.pending))?;
+                }
+                self.append(c, "attempt_finished", None)
+            },
+        )?;
+        Ok(())
     }
 
     fn append(&self, c: &Connection, event: &str, text: Option<&str>) -> Result<()> {
@@ -156,4 +172,41 @@ impl TextStreamWriter {
         }
         Ok(())
     }
+}
+
+#[test]
+fn discarded_attempt_and_retry_decision_commit_together() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, run, job) = super::tests::setup(&store);
+    let call = store.record_call(&job, "model_call", json!({})).unwrap();
+    let id = call["id"].as_str().unwrap();
+    let stale = store.start_text_stream(&job, id).unwrap();
+    let current = store.start_text_stream(&job, id).unwrap();
+    let rejected = json!({"status":"failed","retryable":false,"error":"invalid response",
+        "protocol_errors":[{"diagnostic":"invalid response"}]});
+    assert!(matches!(
+        stale.discard_with(&job, rejected.clone()),
+        Err(StoreError::StaleLease)
+    ));
+    let saved = || store.get("u", "model_call", id).unwrap();
+    assert_eq!(saved()["status"], "pending");
+    assert!(saved().get("protocol_errors").is_none());
+
+    current
+        .discard_with(&job, json!({"retry_count":1}))
+        .unwrap();
+    assert_eq!(saved()["retry_count"], 1);
+    let last = store.start_text_stream(&job, id).unwrap();
+    last.discard_with(&job, rejected).unwrap();
+    let rows = store.stream_page("u", &run, 0).unwrap().rows;
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[2].event, "attempt_discarded");
+    assert_eq!(rows[4].event, "attempt_discarded");
+    assert_eq!(saved()["status"], "failed");
+    assert_eq!(saved()["retryable"], false);
+    assert_eq!(
+        saved()["protocol_errors"][0]["diagnostic"],
+        "invalid response"
+    );
+    assert!(store.start_text_stream(&job, id).is_err());
 }

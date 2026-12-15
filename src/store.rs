@@ -159,6 +159,17 @@ fn save(c: &Connection, kind: &str, doc: &Value) -> Result<()> {
 }
 fn create_session_in(c: &Connection, owner: &str, mut body: Value) -> Result<Value> {
     expect_object(&body)?;
+    // Agent selection can precede this transaction. Fence concurrent retirement
+    // here, including for branches and explicitly supplied resource sets.
+    if let Some(agent) = body["agent_id"].as_str()
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_retired WHERE agent=?)",
+            [agent],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::NotFound);
+    }
     let key = body["id"]
         .as_str()
         .or(body["session_id"].as_str())

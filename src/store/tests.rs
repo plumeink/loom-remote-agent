@@ -162,6 +162,51 @@ fn retries_and_tenant_reads_do_not_duplicate_runs_or_history() {
 }
 
 #[test]
+fn stream_commit_rolls_back_the_model_call_when_the_attempt_is_replaced() {
+    use crate::context::{ModelReply, ModelTiming};
+    let store = Store::open(":memory:").unwrap();
+    let (_, run, job) = setup(&store);
+    let call = store.record_call(&job, "model_call", json!({})).unwrap();
+    let id = call["id"].as_str().unwrap();
+    let old = store.start_text_stream(&job, id).unwrap();
+    let current = store.start_text_stream(&job, id).unwrap();
+    let reply = ModelReply {
+        message: json!({"role":"assistant","content":"ready"}),
+        content: Some("ready".into()),
+        tool_calls: vec![],
+        finish_reason: "stop".into(),
+        usage: json!({"total_tokens":12}),
+        timing: ModelTiming {
+            request_started_us: 1,
+            first_content_us: Some(2),
+            first_reasoning_us: None,
+            response_completed_us: Some(3),
+            first_output_us: Some(2),
+            generation_ended_us: Some(3),
+        },
+    };
+    // The Run lease is valid, but this writer lost the per-attempt fence.
+    assert!(matches!(
+        old.commit(&job, &reply),
+        Err(StoreError::StaleLease)
+    ));
+    assert_eq!(
+        store.get("u", "model_call", id).unwrap()["status"],
+        "pending"
+    );
+    current.commit(&job, &reply).unwrap();
+    let rows = store.stream_page("u", &run, 0).unwrap().rows;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].event, "attempt_finished");
+    assert_eq!(rows[2].attempt_id, rows[1].attempt_id);
+    let call = store.get("u", "model_call", id).unwrap();
+    assert_eq!(call["status"], "completed");
+    assert_eq!(call["finish_reason"], "stop");
+    assert_eq!(call["usage"], reply.usage);
+    assert_eq!(call["timing"]["response_completed_us"], 3);
+}
+
+#[test]
 fn stream_replay_across_connections_fences_attempts_and_ends_on_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loom.db");
@@ -195,12 +240,9 @@ fn stream_replay_across_connections_fences_attempts_and_ends_on_cancellation() {
         .unwrap();
     let replacement = worker.claim("replacement", 120).unwrap().unwrap();
     let mut writer = worker.start_text_stream(&replacement, call_id).unwrap();
-    assert!(matches!(
-        old_writer.finish(true),
-        Err(StoreError::StaleLease)
-    ));
+    assert!(matches!(old_writer.discard(), Err(StoreError::StaleLease)));
     writer.push("replacement").unwrap();
-    writer.finish(false).unwrap();
+    writer.discard().unwrap();
 
     let page = api.stream_page("u", &run, cursor).unwrap();
     assert_eq!(
@@ -494,7 +536,7 @@ fn stopping_an_inflight_reply_prevents_a_late_retry() {
         .unwrap();
     assert!(!store.reply_is_active(&pending).unwrap());
     store
-        .settle_reply(&pending, "retry", json!("recipient unavailable"))
+        .settle_reply(&pending, "retry", json!("recipient unavailable"), &[1])
         .unwrap();
     assert!(store.claim_reply("again", 60).unwrap().is_none());
     assert_eq!(
