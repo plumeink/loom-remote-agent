@@ -217,7 +217,7 @@ impl Store {
                     json!({"session_id":sid,"agent_id":session["agent_id"],"content":args["content"],"principal":entry["principal"]}),
                 )?;
                 let delivery =
-                    self.deliver_oi_message(c, &event, json!({"session_id":sid}), key, max_rounds)?;
+                    self.deliver_to_session(c, &event, json!({"session_id":sid}), key, max_rounds)?;
                 Ok(project(
                     &delivery,
                     &[

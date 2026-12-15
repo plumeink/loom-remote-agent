@@ -328,7 +328,7 @@ sequenceDiagram
 
 1. [规则引擎交办](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/rule-engine.md#handoff)只给固定入口传 `content, occasion_key?`。稳定决定 `decision_id`、原安排 `purpose_ref` 和获准依据 `source_ref` 随受信调用传递。RA 按[调用身份](#actor-identity)核实来源、服务主体、实际调用者及适用委托。消息作者、最初发起人和模型填写的引用均不能代替授权。
 2. 在同一受信来源、服务主体、入口与目标、实际调用者和被代表方的范围内，按 `decision_id` 查原收件。接手 Host 须能证明同一逻辑主体和当前执行权。换 Host、RA 副本或传输请求不产生新决定，保留各次执行端供追溯。先复核授权，同键换目的、依据或业务参数拒绝。无法确认交接时保留待核，不另行投递或泄露原回执。
-3. **One 持有原问题、等待与 Matter 的关联。** RA 通过 Matter 插件核实引用、当前修订和有效交接，将唯一 Delivery 交给现任承办 Session。重建 Session 不重投。答复和到点复查由 One 按等待键与修订原子认领，迟到的新证据仍归原事，已失效的等待不恢复。只有未归类的获准新来信才交空闲 Matter 接待，场合键不能覆盖可信归属。[静默入队、领取与转交](../reference/event-catalog.md#one-inbox)仍属宿主扩展目标。
+3. **One 持有原问题、等待与 Matter 的关联。** RA 核实引用、当前修订和有效交接，将唯一 Delivery 交给现任承办 Session。重建 Session 不重投。答复和到点复查由 One 按等待键与修订原子认领，迟到的新证据仍归原事，已失效的等待不恢复。只有未归类的获准新来信才交空闲 Matter 接待，场合键不能覆盖可信归属。已指定目标的输入可用 [Matter 接口静默入队、领取与转交](../reference/event-catalog.md#one-inbox)。
 
 **持续参与中的协作。** One 在原 Matter 决定谁接手、何时需要商量和怎样调整行动意图。工作 Agent 沿原 Loom 消息发回进度、建议或问题，经授权只附需要的现场引用。原 Run 活跃时，按授权补充输入或控制动作。原 Run 已结束时，回报可以只供查阅，有新交办才在承办 Session 开后续 Run。旧答复只作为相应修订的记录。RA 不解释“积极探索”“准备收尾”等意图的业务含义。涉及设备的派发按[持续参与约定](runtime.md#continuous-session)核对。
 

@@ -1,6 +1,6 @@
 # Remote Agent 事件目录与监听契约
 
-现行契约以本仓库的实际写入点与消费者为准。末尾单列 One 收件、定时投递和授权订阅的待实现设计。本文使用 `字段?:类型` 表示键可省略，`类型|null` 表示键可取空值，其余字段必有。ID 都是不透明字符串。表内 `json` 可为任意 JSON 值。
+现行契约以本仓库的实际写入点与消费者为准。末尾列出 One 收件和授权订阅的实现边界。本文使用 `字段?:类型` 表示键可省略，`类型|null` 表示键可取空值，其余字段必有。ID 都是不透明字符串。表内 `json` 可为任意 JSON 值。
 
 ## 一条 Event 的三种表示
 
@@ -12,7 +12,7 @@
 | 持久记录及查询 | 宿主在原对象顶层写入 `id:string`、`event_id:string`（同一 ID）、`owner:string`（可信租户）、`created_at:integer`（Unix UTC 秒，入库时间）。`GET /api/events/{event_id}` 在调用者的 owner 下读回对象。宿主内生事件另有 `source:"loom"`、`type:string`，下表的业务字段也位于顶层。调用方定义的 `payload` 如存在则保持原层级。 |
 | 运输和消费 | Redis Streams 的一条记录只有 `event_id:string`，Stream 条目的 ID 用作该组的传输回执。本地总线从 SQLite outbox 按组领取待办，使用组内序号和租约确认。两种传输均先按事件 ID 回库读权威 Event，再过滤和消费。 |
 
-发布 API 允许来源身份绑定自己的 `source`。普通用户请求写入 `source:"user"`。来源省略时须区分存储和幂等查找，后者按 `source`、`source_id`、默认 `user` 顺序取值。幂等范围为 owner 和有效来源；优先用 HTTP `Idempotency-Key`，否则用 `source_event_id`。同键同请求返回原 Event，同键异参冲突。公开入口拒绝 `source:"loom"`、`agent.system_prompt_updated`、`agent.revision_applied` 及 `run.`、`tool.`、`model.`、`delivery.`、`goal.`、`approval.` 名称空间；消费者应一并核对可信来源与类型。外部上报工具结果另走已授权的 `POST /api/tool-calls/{id}/results`，由宿主签发终态事实。[发布入口](../../../src/api.rs) · [持久化、去重与 outbox](../../../src/store.rs) · [Redis 运输](../../../src/bus.rs)
+发布 API 允许来源身份绑定自己的 `source`。普通用户请求写入 `source:"user"`。来源省略时须区分存储和幂等查找，后者按 `source`、`source_id`、默认 `user` 顺序取值。幂等范围为 owner 和有效来源；优先用 HTTP `Idempotency-Key`，否则用 `source_event_id`。同键同请求返回原 Event，同键异参冲突。公开入口拒绝 `source:"loom"`、`agent.system_prompt_updated`、`agent.revision_applied` 及 `run.`、`tool.`、`model.`、`delivery.`、`goal.`、`approval.`、`wakeup.` 名称空间；消费者应一并核对可信来源与类型。外部上报工具结果另走已授权的 `POST /api/tool-calls/{id}/results`，由宿主签发终态事实。[发布入口](../../../src/api.rs) · [持久化、去重与 outbox](../../../src/store.rs) · [Redis 运输](../../../src/bus.rs)
 
 例如外部报告经过宿主写入后，消费者可以读到以下原记录。示例 ID 为缩写。
 
@@ -38,6 +38,7 @@
 | `session.configuration_updated` | [原生管理入口写入 Session 配置](../../../src/store/native/management/sessions.rs) | `session_id, agent_id, revision, previous_revision, principal, request` | 保留版本和请求依据。 |
 | `oi.message` | [定向发送](../../../src/store/native/management/sessions.rs) | `session_id, agent_id, content, principal` | 同事务创建 Delivery。 |
 | `run.control` | [会话控制](../../../src/store/delivery.rs) | `session_id, agent_id, run_id, action, reason, source_event_id?` | 保留控制动作及来源，按控制输入投递。 |
+| `wakeup.due` | [宿主计时](#wakeup-due) | `wakeup_id, wakeup_key, revision, due_at, agent_id, session_id, content` | 宿主已定向投递一次，订阅者按实际状态复核。 |
 | `tool.delegated_result` | [委托调用结果归集](../../../src/store/native/delegation.rs) | `run_id, session_id, call_id, parent_id, status` | 关联父调用与子调用的状态。 |
 | `agent.system_prompt_updated` | Catalog 激活 Agent 修订，首次建立提示或有效文本变化；旧 HOME 缺提示头时可补记 | `agent_id:string, agent_revision:string, content:string, previous_event_id:string\|null` | Catalog 同事务更新提示头。新 Run 从提示头绑定。当前 Run [刷新指令](agent-management.md#refresh-context)后，实际采用它的 ModelCall 另以 `instruction_event_id` 引用该版本。 |
 | `run.system_prompt_updated` | 模型请求组装完毕，本轮有效 system 文本与上一份不同 | `run_id:string, session_id:string, agent_id:string, content:string, base_system_prompt_event_id:string\|null, previous_event_id:string\|null` | ModelCall 同事务引用该 Event。相同文本复用已有 ID。 |
@@ -83,15 +84,17 @@
 
 外部来源自定义类型的业务监听者由相应产品注册。设备事件由 OIS 管理，规则 App 命中后可调用 [RA 的获准入口](../architecture/oi-integration.md#inbound)。RA 自身的事实可按授权对外发布。Chat 使用自己的事件存储和连接管理，通过 Chat 的公开协议交接。[总线](../../../src/bus.rs) · [Lua 声明与消费](../../../src/bus/lua_subscriptions.rs) · [Dispatch 扫描](../../../src/store/dispatch.rs) · [Run SSE](../../../src/api/stream.rs)
 
-## 本期拟新增的定时投递事实
+<a id="wakeup-due"></a>
 
-**`wakeup.due`** 由 Remote Agent 宿主发布，专供 `set_wakeup` 的有效修订到期时投递给指定 Session。沿用上面的顶层信封，固定 `source:"loom"`。实现时将此类型列入公开发布入口的保留名单；只接受宿主自己的计时记录产生此事件。调度程序读取本地持久计时记录，在同一个事务中复核修订仍有效、写到期 Event 和待发记录、登记定向 Delivery，再标记该修订已投递。按 `(owner,agent_id,wakeup_key,revision)` 去重。订阅者可观察该事实；实际投递由宿主完成，One 的注意力机制无需重复投递。
+## 定时投递事实
+
+**`wakeup.due`** 由 Remote Agent 宿主发布，专供 [`set_wakeup`](contracts.md#wakeups) 的有效修订到期时投递给指定 Session。沿用上面的顶层信封，固定 `source:"loom"`，公开发布入口保留 `wakeup.` 名称空间。[调度程序](../../../src/store/wakeup.rs)读取持久计时记录，在同一个事务中复核修订仍有效、写到期 Event 和待发记录、登记定向 Delivery，再标记该修订已投递。按 `(owner,agent_id,wakeup_key,revision)` 去重。订阅者可观察该事实，宿主拒绝对该 Event 追加第二次 Delivery。事务失败则原记录继续有效，宿主延迟重试。
 
 | 字段 | JSON 类型 | 含义 |
 | --- | --- | --- |
 | `wakeup_id`、`wakeup_key` | string，各必有 | 持久唤醒资源 ID、调用方在 Agent 范围内设置的稳定 key。 |
 | `agent_id`、`session_id` | string，各必有 | 宿主登记时保存的接收 Agent 与目标 Session。 |
-| `matter_id` | string，可省略 | 路由已绑定事项时提供。 |
+| `matter_id` | string，可省略 | 预留给已绑定事项的路由，当前只绑定原 Session。 |
 | `revision` | integer，必有，从 1 起 | 与该资源 `set_wakeup.expected_revision` 相同的整数修订。 |
 | `due_at` | string，必有 | 本次生效修订的预约时刻，RFC 3339 UTC，例如 `2026-12-08T13:00:00Z`；实际发布时刻读 created_at。 |
 | `content` | string，必有 | 当初登记时获准交给目标的提醒文本，可使用宿主默认文案。接收 Session 醒来后核对最新事项。 |
@@ -100,18 +103,18 @@
 {
   "id":"evt_due","event_id":"evt_due","owner":"team","created_at":1796734800,
   "source":"loom","type":"wakeup.due","wakeup_id":"wake_9","wakeup_key":"follow-up",
-  "agent_id":"research","session_id":"ses_1","matter_id":"matter_7","revision":2,
+  "agent_id":"research","session_id":"ses_1","revision":2,
   "due_at":"2026-12-08T13:00:00Z","content":"检查约定的测试结果"
 }
 ```
 
-设置、改期、撤销可在工具已有的 `tool.result_received` 记录中回查业务回执。拟定成功时其 `result` 含 `wakeup_id:string, wakeup_key:string, revision:integer, state:"scheduled"|"cancelled", due_at:string|null, agent_id:string, session_id:string`。撤销修订的 due_at 为 null，未投递的旧修订失效；已经完成的投递保留其记录。
+Agent 设置、改期、撤销与对应 `tool.result_received` 在同一事务提交。成功回执含 `wakeup_id:string, wakeup_key:string, revision:integer, state:"scheduled"|"cancelled", due_at:string|null, agent_id:string, session_id:string, reason:string`。撤销后的 due_at 为 null。重放时以当前状态为准，已投递的修订返回 `delivered` 和对应的事件、投递、运行标识。HTTP 调用直接读回资源。
 
 <a id="one-inbox"></a>
 
-## One 需要的收件扩展（待实现）
+## 事项收件
 
-拟由 Matter 插件接收**指定目标的来信或转交**。它沿原 Event、Delivery 和可信回复绑定定位目标，队列按原事件与目标去重，普通入队保持静默。有明确标记时宿主在合法推理边界执行一次收件状态工具；`pull_messages` 才把被领取条目交给该 Run。认领、打标和领取各自的事务记录与工具回执应可查证，系统不为每次资源修改再发布一条需被另一组件收听的指令。以上为设计要求，现行 `call_agent` 和 `send_message` 行为见[原生收件](../architecture/oi-integration.md#inbound)。[One 的收件和转交设计](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md) · [定时工具约定](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/tool-catalog.md)
+[Matter 绑定与收件](contracts.md#matter)支持指定目标的直接来信和转交，按原 Event 和目标 Matter 去重。普通收件静默排队，明确打标时宿主在合法推理边界提交只读查询及匹配回执，领取正文或后继 Run 复用原 Delivery。原生 `call_agent`、`send_message` 仍按[既有收件接口](../architecture/oi-integration.md#inbound)工作。跨系统可信答复关系和受托身份须由接入方核实。[One 的收件和转交设计](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)
 
 ## 本期拟新增的授权订阅 SSE
 

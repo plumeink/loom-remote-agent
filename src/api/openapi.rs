@@ -85,6 +85,16 @@ const ADMIN: &[(&str, &str)] = &[
 ];
 pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value {
     let mut routes = PUBLIC.to_vec();
+    if !who.source || who.admin {
+        routes.push(("sessions/{id}/wakeups", "get post"));
+        routes.extend([
+            ("agents/{id}/matters", "get post"),
+            ("agents/{id}/matters/{matter_id}", "get"),
+            ("agents/{id}/matters/{matter_id}/handoff", "post"),
+            ("agents/{id}/matters/{matter_id}/model", "post"),
+            ("agents/{id}/matters/{matter_id}/inbox", "get post"),
+        ]);
+    }
     if who.admin {
         routes.extend_from_slice(ADMIN)
     }
@@ -172,6 +182,28 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
             if matches!(method, "post" | "patch") {
                 op["requestBody"] =
                     json!({"content":{"application/json":{"schema":{"type":"object"}}}});
+            }
+            if path == "sessions/{id}/wakeups" {
+                if method == "get" {
+                    op["parameters"] = json!([{"name":"key","in":"query","required":true,"schema":{"type":"string"}}]);
+                } else {
+                    op["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":crate::store::Store::wakeup_schema()}}});
+                    op["responses"]["409"] = json!({"description":"Conflicting key, revision or state. Read the current wakeup before editing."});
+                }
+                op["summary"] = json!("One-time wakeup for the authenticated owner's Session");
+                op["responses"]["200"]["content"]["application/json"]["schema"] = json!({
+                    "type":"object","required":["wakeup_id","wakeup_key","revision","agent_id","session_id","state","due_at","reason"],
+                    "properties":{
+                        "wakeup_id":{"type":"string"},"wakeup_key":{"type":"string"},
+                        "revision":{"type":"integer","minimum":1},
+                        "agent_id":{"type":"string"},"session_id":{"type":"string"},
+                        "state":{"enum":["scheduled","cancelled","delivered"]},
+                        "due_at":{"type":["string","null"],"format":"date-time"},
+                        "reason":{"type":"string"},"event_id":{"type":"string"},
+                        "delivery_id":{"type":"string"},"run_id":{"type":"string"},
+                        "original_receipt":{"type":"object","description":"Original result on replay after a later transition"}
+                    }
+                });
             }
             if path == "agents/{id}" && method == "delete" {
                 op["summary"] = json!(

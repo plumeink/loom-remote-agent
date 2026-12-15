@@ -366,7 +366,7 @@ impl Store {
         if let Some(sid) = sid {
             target["session_id"] = sid.into();
         }
-        let result = self.deliver_oi_message(c, &doc, target, &key, max_rounds)?;
+        let result = self.deliver_to_session(c, &doc, target, &key, max_rounds)?;
         c.execute(
             "INSERT INTO oi_occasions(owner,scope,sid) VALUES(?,?,?) ON CONFLICT DO NOTHING",
             [owner, &route, field(&result, "session_id")?],
@@ -380,43 +380,6 @@ impl Store {
             field(&result, "id")?,
         )?;
         Ok(result)
-    }
-
-    // Both an occasion resolved by call_agent and an explicit send_message
-    // follow the same in-flight Run policy under the admission transaction.
-    fn deliver_oi_message(
-        &self,
-        c: &Connection,
-        event: &Value,
-        target: Value,
-        key: &str,
-        max_rounds: Option<u64>,
-    ) -> Result<Value> {
-        let owner = field(event, "owner")?;
-        let mut request = json!({
-            "action":"start_run", "target":target,
-            "agent_snapshot":{"_max_rounds":max_rounds}
-        });
-        if let Some(sid) = target["session_id"].as_str() {
-            let active = c.query_row(
-                "SELECT id FROM objects WHERE kind='run' AND owner=? AND parent=?
-                 AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled','waiting_delivery')
-                 ORDER BY seq DESC LIMIT 1",
-                [owner,sid], |r| r.get::<_,String>(0),
-            ).optional()?;
-            if let Some(rid) = active {
-                request["action"] = "add_input".into();
-                request["run_id"] = rid.into();
-            }
-        }
-        delivery::deliver_in(
-            self.catalog.as_ref(),
-            c,
-            owner,
-            field(event, "id")?,
-            request,
-            Some(key),
-        )
     }
 
     pub(crate) fn submit_native(

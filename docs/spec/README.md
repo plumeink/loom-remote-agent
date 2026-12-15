@@ -33,6 +33,7 @@
 | 宿主发布哪些事件，具体有哪些字段，谁需要监听？授权订阅与 Run 输出分别返回什么 SSE 帧？ | [Remote Agent 事件目录与监听契约](reference/event-catalog.md)区分宿主事件与拟增的订阅接口。 |
 | 哪些状态必须能恢复？哪些能力适合做成插件？ | [设计原则](principles/design.md) |
 | Run 何时交付、等待或主动续跑？历史压缩后，工具回执如何唤醒原 Run？ | [运行架构与时序](architecture/runtime.md) |
+| 怎样在原 Session 定时复查？如何改期、撤销和核对过期提醒？ | [一次性唤醒](reference/contracts.md#wakeups) · [到期 Event](reference/event-catalog.md#wakeup-due) · [离线与重启验收](../../tests/acceptance_wakeup.py) |
 | 多个 Pod 共用数据库和 Redis 时，WebUI 怎样切换副本、接续输出和控制同一个 Run？ | [多 Pod 运行边界](architecture/runtime.md#multi-pod) · [跨副本验收](goals/project.md#multi-pod-tests) · [多进程实测](../acceptance/core-oi-results.md#故障恢复与隔离) |
 | 一个逻辑入口如何从默认 1 个 worker 扩容？如何比较 1、2、4 个 worker 的表现？ | [入口与可调执行池](architecture/runtime.md#worker-pool)和[单机压测验收](goals/v1.md#worker-pool-acceptance) |
 | 默认本地总线如何恢复？Redis 怎么启用？重送同一事件时，两个独立订阅如何各自处理？ | [事件分发与替换总线](architecture/runtime.md#event-distribution)和[分发故障验收](goals/v1.md#event-distribution-acceptance) |

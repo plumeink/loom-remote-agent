@@ -467,6 +467,23 @@ async fn deliver_with_lease(app: &App, work: &Work, schedule: &[i64]) -> Result<
     }
 }
 
+// Independent of HTTP callback retries, which can wait on a remote peer.
+pub async fn wakeup_pump(app: App) {
+    loop {
+        match app.db.deliver_due_wakeups(app.cfg.max_rounds) {
+            Ok(n) if n > 0 => app.ready.notify_one(),
+            Err(e) => eprintln!("wakeup scan: {e}"),
+            _ => {}
+        }
+        match app.db.deliver_waiting_matters(app.cfg.max_rounds) {
+            Ok(n) if n > 0 => app.ready.notify_one(),
+            Err(e) => eprintln!("Matter Inbox scan: {e}"),
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 pub async fn pump(app: App, schedule: Vec<i64>) {
     let worker = format!("dispatch-{}", uuid::Uuid::new_v4());
     loop {

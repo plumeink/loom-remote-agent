@@ -3,6 +3,7 @@
 mod agent_selection_tests;
 mod bundled;
 mod home;
+pub(crate) mod host_tools;
 mod management;
 pub(crate) use management::{receipt as change_receipt, redact};
 mod install;
@@ -51,6 +52,8 @@ pub use oi_workspace::validate_workspace_selector;
 pub struct Catalog {
     home: Arc<PathBuf>,
     models: Arc<BTreeSet<String>>,
+    host_tools: Arc<host_tools::HostTools>,
+    builtin_limits: Arc<BTreeMap<String, BTreeSet<String>>>,
     http: reqwest::Client,
     pub(crate) oi_http: reqwest::Client,
 }
@@ -99,7 +102,40 @@ const SELF: &[&str] = &[
     "context.preview",
 ];
 const SETTINGS: &[&str] = &["settings.get", "settings.update"];
+fn builtin_limits() -> R<BTreeMap<String, BTreeSet<String>>> {
+    let Some(raw) = std::env::var_os("LOOM_ALLOWED_BUILTINS_JSON") else {
+        return Ok(BTreeMap::new());
+    };
+    let limits: BTreeMap<String, BTreeSet<String>> = serde_json::from_str(
+        raw.to_str()
+            .ok_or("invalid: LOOM_ALLOWED_BUILTINS_JSON encoding")?,
+    )
+    .map_err(|_| "invalid: LOOM_ALLOWED_BUILTINS_JSON must map owners to builtin tool IDs")?;
+    for (owner, names) in &limits {
+        if owner.trim().is_empty()
+            || names.iter().any(|id| {
+                id != "set_wakeup"
+                    && ![DAILY, AUTHOR, SELF, SETTINGS, crate::store::matter::NAMES]
+                        .iter()
+                        .any(|set| set.contains(&id.as_str()))
+            })
+        {
+            return Err("invalid: unknown owner or builtin in LOOM_ALLOWED_BUILTINS_JSON".into());
+        }
+    }
+    Ok(limits)
+}
 fn builtin(name: &str) -> Value {
+    if crate::store::matter::NAMES.contains(&name) {
+        return crate::store::matter::descriptor(name);
+    }
+    if name == "set_wakeup" {
+        return json!({
+            "id":name,"source":"builtin","direct":true,"requires_approval":false,"revision":"1",
+            "description":"Schedule a one-time reminder in this Session. Use an absolute RFC 3339 timestamp with timezone. Keep the same key and supply the current expected_revision to reschedule or cancel (at=null). Check the returned state before making a promise.",
+            "input_schema":crate::store::Store::wakeup_schema()
+        });
+    }
     if SELF.contains(&name) {
         return management::descriptor(name);
     }
@@ -191,6 +227,8 @@ impl Catalog {
         };
         let catalog = Self {
             home: Arc::new(home),
+            host_tools: Arc::new(host_tools::HostTools::load()?),
+            builtin_limits: Arc::new(builtin_limits()?),
             models: Default::default(),
             http,
             oi_http,
@@ -454,6 +492,16 @@ impl Catalog {
         let mut managed_access = BTreeMap::new();
         let grants = &a["grants"];
         let workspace_enabled = !matches!(scope, OiScope::Exclude) && self.workspace_enabled();
+        // A wakeup may start a billable Run after this one ends. Daily tools
+        // and self-management alone must never enable that new capability.
+        for name in std::iter::once("set_wakeup").chain(crate::store::matter::NAMES.iter().copied())
+        {
+            if array(&a["tools"]).any(|b| b == name || b["tool"] == name)
+                || includes(&grants["tools"], name)
+            {
+                tools.insert(name.into(), builtin(name));
+            }
+        }
         for (set, group) in [
             ("loom.daily", DAILY),
             ("plugins.authoring", AUTHOR),
@@ -481,7 +529,11 @@ impl Catalog {
             sets.insert(set.to_owned(), members);
         }
         for src in self.all("tool")? {
-            if src["id"].as_str().is_some_and(|n| SELF.contains(&n))
+            if src["id"] == "set_wakeup"
+                || src["id"]
+                    .as_str()
+                    .is_some_and(|n| crate::store::matter::NAMES.contains(&n))
+                || src["id"].as_str().is_some_and(|n| SELF.contains(&n))
                 || src["binding"]["source"]["app"] == "ra-home"
             {
                 continue;
@@ -590,6 +642,16 @@ impl Catalog {
                 );
             }
         }
+        self.host_tools.add_authorized(a, &mut tools)?;
+        // This is a per-owner ceiling, never an additive grant. Apply it to
+        // discovery, implicit self tools, toolsets and live reauthorization.
+        if let Some(limit) = a["owner"].as_str().and_then(|o| self.builtin_limits.get(o)) {
+            tools.retain(|name, tool| tool["source"] != "builtin" || limit.contains(name));
+            automatic.retain(|name| tools.contains_key(name));
+            for members in sets.values_mut() {
+                members.retain(|name| tools.contains_key(name));
+            }
+        }
         Ok(AuthorizedMembers {
             tools,
             sets,
@@ -694,7 +756,8 @@ impl Catalog {
         let curr = array(now)
             .find(|t| t["id"] == old["id"])
             .ok_or("forbidden: tool binding revoked")?;
-        if (curr["revision"] != old["revision"] && !self.oi_presentation_upgrade(old, curr)?)
+        if curr["source"] != old["source"]
+            || (curr["revision"] != old["revision"] && !self.oi_presentation_upgrade(old, curr)?)
             || curr["settings_revision"] != old["settings_revision"]
             || curr["agent_config_revision"] != old["agent_config_revision"]
         {

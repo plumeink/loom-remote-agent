@@ -643,6 +643,15 @@ impl Store {
         core_patch: Option<Value>,
     ) -> Result<Value> {
         let mut call = load(c, owner, "tool_call", cid)?;
+        if call["directory"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["id"] == call["tool_id"] && tool["source"] == "host")
+        }) {
+            return Err(StoreError::Conflict(
+                "host tools require a direct host receipt".into(),
+            ));
+        }
         // Only a verified native receipt may settle a Core request.
         if core_patch.is_none() && call["external_dispatch"]["transport"] == "core" {
             return Err(StoreError::Conflict(

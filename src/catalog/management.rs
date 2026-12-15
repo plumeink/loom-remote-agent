@@ -336,6 +336,24 @@ impl Catalog {
             .cloned()
             .collect()
     }
+    pub(crate) fn matter_model_allowed(&self, a: &Value, route: &str) -> bool {
+        self.models.contains(route)
+            && match a["grants"].get("models") {
+                Some(list) => includes(list, route),
+                None => {
+                    a["model"] == route
+                        || a["model"]["default"] == route
+                        || includes(&a["model"]["fallbacks"], route)
+                }
+            }
+    }
+    pub(crate) fn matter_routes(&self, a: &Value) -> Vec<String> {
+        self.models
+            .iter()
+            .filter(|r| self.matter_model_allowed(a, r))
+            .cloned()
+            .collect()
+    }
     pub(super) fn restore_patch(&self, a: &Value, fields: &[&str], rev: &str) -> R<Value> {
         let old = normalized(self.version("agent", string(a, "id")?, rev)?)?;
         if a["owner"] != old["owner"] {

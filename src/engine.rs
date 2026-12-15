@@ -109,7 +109,9 @@ fn stored_history(v: &Value) -> Vec<Value> {
         if !matches!(role, "user" | "assistant" | "tool") {
             continue;
         }
-        let content = if role == "tool"
+        let content = if let Some(reminder) = wakeup_content(&m["event"]) {
+            reminder
+        } else if role == "tool"
             && m["status"] == "failed"
             && let Some(error) = m["content"]
                 .pointer("/structuredContent/error")
@@ -404,10 +406,18 @@ fn routes(app: &App, agent: &Value) -> Vec<String> {
     }
     names
 }
+#[cfg(test)]
 fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
+    projected_schemas(catalog, goal, &Value::Null)
+}
+fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Value> {
     let mut tools = Vec::new();
     let mut members = Vec::new();
+    let progressive = discovery::progressive_hosts(catalog);
     for tool in catalog {
+        if !discovery::shown(tool, visible, progressive) {
+            continue;
+        }
         if tool["direct"] == true {
             if let Some(id) = tool["id"].as_str() {
                 let name = tools::model_name(tool, id);
@@ -424,9 +434,13 @@ fn schemas(catalog: &[Value], goal: bool) -> Vec<Value> {
             members.push(json!({"id":tool["id"],"description":tool["description"],"parameters":tool["input_schema"]}));
         }
     }
-    let discoverable = discovery::enabled(catalog);
-    if discoverable {
+    let discoverable = discovery::refreshable(catalog);
+    if progressive {
+        tools.push(discovery::host_schema(catalog));
+    } else if discoverable {
         tools.push(discovery::schema());
+    }
+    if discoverable {
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
@@ -453,11 +467,12 @@ fn executable_schemas(
     agent: &str,
     dir: &[Value],
     goal: bool,
+    visible: &Value,
 ) -> Vec<Value> {
     if matches!(app.db.executor(owner, agent), Ok(Some(_)))
         || cfg!(all(debug_assertions, feature = "legacy-fixtures"))
     {
-        return schemas(dir, goal);
+        return projected_schemas(dir, goal, visible);
     }
     let mut local = dir.to_vec();
     for tool in &mut local {
@@ -465,7 +480,7 @@ fn executable_schemas(
             tool["direct"] = true.into()
         }
     }
-    let mut result = schemas(&local, goal);
+    let mut result = projected_schemas(&local, goal, visible);
     result.retain(|item| item["function"]["name"] != "code_exec");
     result
 }
@@ -616,7 +631,7 @@ fn preview_change(
     )?;
     let conversation = select_context(app, owner, agent_id, &history, None)?.unwrap_or(history);
     let sections = sections_for(app, owner, agent_id, &directory, &session["workspace"])?;
-    let mut preview = json!({"messages":context::build_messages(agent["system_prompt"].as_str().unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT),&sections,&conversation,None,false),"tools":executable_schemas(app,owner,agent_id,&directory,false)});
+    let mut preview = json!({"messages":context::build_messages(agent["system_prompt"].as_str().unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT),&sections,&conversation,None,false),"tools":executable_schemas(app,owner,agent_id,&directory,false,&Value::Null)});
     if let Some(patch) = patch {
         preview["change"] = crate::catalog::change_receipt(&agent, patch);
         preview["diff"] = json!(diff);
@@ -726,6 +741,34 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         }
     };
     let prompt_directory = baseline.as_deref().unwrap_or(&directory);
+    let boundary;
+    let w = if !progress
+        && prompt_directory.iter().any(|t| {
+            t["source"] == "builtin"
+                && matches!(t["id"].as_str(), Some("inbox_status" | "pull_messages"))
+        }) {
+        let allow_status = !final_round
+            && app
+                .catalog
+                .authorize(
+                    owner,
+                    false,
+                    agent_id,
+                    "inbox_status",
+                    &json!(prompt_directory),
+                )
+                .is_ok();
+        let (fresh, pair) = app.db.inbox_boundary(w, transcript.len(), allow_status)?;
+        transcript.extend(pair);
+        boundary = Work {
+            run: fresh,
+            token: w.token.clone(),
+        };
+        &boundary
+    } else {
+        w
+    };
+    let run = &w.run;
     let schema = if progress || final_round {
         vec![]
     } else {
@@ -735,6 +778,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             agent_id,
             prompt_directory,
             goal.is_some() && run["goal_completed"] != true,
+            &run["disclosed_host_tools"],
         )
     };
     let all_history = app.db.history(owner, sid)?;
@@ -858,6 +902,25 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             .unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT)
     };
     let mut sections = sections_for(app, owner, agent_id, prompt_directory, &run["workspace"])?;
+    if prompt_directory
+        .iter()
+        .any(|t| t["source"] == "builtin" && t["id"] == "set_matter_model")
+        && let Some(status) = app.db.matter_model_status(owner, agent_id, sid)?
+    {
+        sections.push(format!(
+            "Host Matter routing for the next Run only (null inherits): {status}"
+        ));
+    }
+    if prompt_directory.iter().any(|t| {
+        t["source"] == "builtin"
+            && matches!(t["id"].as_str(), Some("start_matter" | "forward_to_matter"))
+    }) {
+        let ids: Vec<&str> = inputs.iter().filter_map(|e| e["id"].as_str()).collect();
+        sections.push(format!(
+            "Host input event_ids in arrival order for Matter transfers: {}",
+            json!(ids)
+        ));
+    }
     if progress {
         let mut current = Vec::new();
         for id in objects(&run["waiting_for"]) {
@@ -922,6 +985,17 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         "tool_result"
     };
     for name in names {
+        if !agent["_matter"]["model_override"].is_null() {
+            let live = app
+                .catalog
+                .get_agent(owner, false, agent_id)
+                .map_err(anyhow::Error::msg)?;
+            if !app.catalog.matter_model_allowed(&live, &name) {
+                last_error =
+                    "model_unavailable: Matter route revoked or no longer configured".into();
+                continue;
+            }
+        }
         let Some(provider) = app.cfg.models.get(&name) else {
             continue;
         };
@@ -1103,6 +1177,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let mut pending = vec![];
     let mut waits = vec![];
     let mut marked = run["goal_completed"] == true;
+    let mut disclosed = run["disclosed_host_tools"].clone();
     for (i, req) in requests.iter().enumerate() {
         let name = s(&req["function"], "name")?;
         let args = serde_json::from_str(req["function"]["arguments"].as_str().unwrap_or("{}"))
@@ -1128,6 +1203,9 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             requests.len(),
         )
         .await?;
+        if name == "search_tools" && discovery::progressive_hosts(&directory) {
+            disclosed = discovery::disclose(&directory, &disclosed, &out);
+        }
         if let Some(list) = out["waiting_for"].as_array() {
             waits.extend(list.iter().cloned());
             pending.push(json!({"id":call_id,"provider_id":provider_id}));
@@ -1136,7 +1214,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 .push(json!({"role":"tool","tool_call_id":provider_id,"content":out.to_string()}));
         }
     }
-    let patch = json!({"transcript":transcript,"round":round+1,"goal_completed":marked,"pending_batch":if pending.is_empty(){Value::Null}else{json!(pending)},"waiting_for":waits,"next_reason":"tool_result","wake_reason":null});
+    let patch = json!({"transcript":transcript,"round":round+1,"goal_completed":marked,"disclosed_host_tools":disclosed,"pending_batch":if pending.is_empty(){Value::Null}else{json!(pending)},"waiting_for":waits,"next_reason":"tool_result","wake_reason":null});
     app.db.finish(
         w,
         if waits.is_empty() {
@@ -1148,13 +1226,26 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     )?;
     Ok(())
 }
+// Keep the original reason in the Event. The provider must be able to
+// distinguish a prior reminder from a fresh request, including on replay.
+fn wakeup_content(event: &Value) -> Option<Value> {
+    (event["type"] == "wakeup.due" && event["source"] == "loom").then(|| {
+        json!(format!(
+            "[Host wakeup.due key={} revision={} due_at={}] Recheck the current status before acting. Reminder: {}",
+            event["wakeup_key"], event["revision"], event["due_at"], event["content"]
+        ))
+    })
+}
+
 fn input_message(event: &Value) -> Value {
-    let v = event
-        .get("content")
-        .or(event.get("text"))
-        .or(event.get("data"))
-        .cloned()
-        .unwrap_or_default();
+    let v = wakeup_content(event).unwrap_or_else(|| {
+        event
+            .get("content")
+            .or(event.get("text"))
+            .or(event.get("data"))
+            .cloned()
+            .unwrap_or_default()
+    });
     json!({"role":"user","context_protected":true,"content":if v.is_string()||v.is_array(){v}else{json!(v.to_string())}})
 }
 

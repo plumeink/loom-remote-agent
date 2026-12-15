@@ -7,9 +7,84 @@ const MAX_LIMIT: usize = 20;
 pub(super) const REFRESH_SCOPES: [&str; 3] = ["instructions", "tools", "skills"];
 
 pub(super) fn enabled(directory: &[Value]) -> bool {
+    refreshable(directory) || progressive_hosts(directory)
+}
+
+pub(super) fn refreshable(directory: &[Value]) -> bool {
     directory
         .iter()
         .any(|tool| tool["source"] == "oi" || tool["id"] == "self.get")
+}
+
+pub(super) fn deferred(t: &Value) -> bool {
+    t["source"] == "host" && t["deferred"] == true
+}
+
+// An Agent with just a few delegated operations should not have to search.
+pub(super) fn progressive_hosts(directory: &[Value]) -> bool {
+    directory.iter().filter(|t| deferred(t)).nth(3).is_some()
+}
+
+pub(super) fn shown(tool: &Value, visible: &Value, progressive: bool) -> bool {
+    !progressive
+        || !deferred(tool)
+        || visible
+            .as_array()
+            .is_some_and(|ids| ids.contains(&tool["id"]))
+}
+
+const MAX_HOST_RESULTS: usize = 8;
+
+// Only the trusted discovery handler can extend this presentation list.
+// It belongs to a single Run. A lookup never mutates the permission scope.
+pub(super) fn disclose(directory: &[Value], previous: &Value, result: &Value) -> Value {
+    let mut ids = vec![];
+    for item in result["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| &x["id"])
+        .chain(previous.as_array().into_iter().flatten())
+    {
+        if !ids.contains(item) && directory.iter().any(|t| deferred(t) && t["id"] == *item) {
+            ids.push(item.clone());
+            if ids.len() >= MAX_HOST_RESULTS {
+                break;
+            }
+        }
+    }
+    json!(ids)
+}
+
+pub(super) fn host_schema(directory: &[Value]) -> Value {
+    let mut groups = std::collections::BTreeMap::new();
+    for t in directory.iter().filter(|t| deferred(t)) {
+        if let Some(k) = t["toolset"].as_str() {
+            groups.insert(k, t["toolset_description"].as_str().unwrap_or_default());
+        }
+    }
+    let mut f = schema();
+    let provider = &mut f["function"];
+    let mut description = format!(
+        "搜索授权工具。必填 query，输入组名、关键词或操作名。可用 toolset 进一步限定范围。搜索后下一轮直接调用返回的 name，按新显示的参数填写。可用组 {}",
+        json!(groups)
+    );
+    if directory.iter().any(|t| t["source"] == "oi") {
+        description.push_str(" Use code_exec for non-direct OI operations.");
+    }
+    // A single required field is unambiguous to tool decoders which compile
+    // anyOf branches as independent grammars and discard sibling properties.
+    provider["parameters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("anyOf");
+    provider["parameters"]["required"] = json!(["query"]);
+    provider["parameters"]["properties"]["query"]["description"] =
+        json!("填一个组名、英文关键词或操作名，例如 work、memory 或 read_file。");
+    provider["description"] = json!(description);
+    provider["parameters"]["properties"]["limit"]["maximum"] = json!(MAX_HOST_RESULTS);
+    provider["parameters"]["properties"]["limit"]["default"] = json!(MAX_HOST_RESULTS);
+    f
 }
 
 pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
@@ -87,16 +162,36 @@ fn default_limit() -> usize {
 }
 
 pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Result<Value> {
-    let search: Search = serde_json::from_value(args.clone())?;
+    let mut search: Search = serde_json::from_value(args.clone())?;
     let query = search.query.trim().to_lowercase();
     let toolset = search.toolset.trim();
     if query.is_empty() && toolset.is_empty() {
         bail!("search_tools requires query or toolset")
     }
+    let progressive = progressive_hosts(directory);
+    if progressive && query.is_empty() {
+        bail!("search_tools requires query")
+    }
+    let group = progressive
+        && toolset.is_empty()
+        && directory.iter().any(|t| {
+            deferred(t)
+                && t["toolset"]
+                    .as_str()
+                    .is_some_and(|g| g.to_lowercase() == query)
+        });
+    let limit = if progressive {
+        if args.get("limit").is_none() {
+            search.limit = MAX_HOST_RESULTS;
+        }
+        MAX_HOST_RESULTS
+    } else {
+        MAX_LIMIT
+    };
     if (args.get("query").is_some() && (query.is_empty() || search.query.chars().count() > 256))
         || (args.get("toolset").is_some()
             && (toolset.is_empty() || search.toolset.chars().count() > 512))
-        || !(1..=MAX_LIMIT).contains(&search.limit)
+        || !(1..=limit).contains(&search.limit)
     {
         bail!("invalid search_tools filters or limit")
     }
@@ -120,6 +215,10 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
         .iter()
         .any(|key| now[*key] != tool[*key])
             || (!toolset.is_empty() && tool["toolset"].as_str() != Some(toolset))
+            || (group
+                && tool["toolset"]
+                    .as_str()
+                    .is_none_or(|g| g.to_lowercase() != query))
         {
             continue;
         }
@@ -134,9 +233,21 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
             tool["description"].as_str().unwrap_or_default()
         )
         .to_lowercase();
-        if terms.iter().all(|term| fields.contains(term)) {
+        let topic = tool["toolset_description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        if terms
+            .iter()
+            .all(|term| fields.contains(term) || topic.contains(term))
+        {
             let exact = id.eq_ignore_ascii_case(&query) || name.eq_ignore_ascii_case(&query);
-            matches.push((!exact, id, name, tool));
+            matches.push((
+                (!exact, !terms.iter().all(|term| fields.contains(term))),
+                id,
+                name,
+                tool,
+            ));
         }
     }
     matches.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
@@ -147,6 +258,10 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
         .skip(search.offset)
         .take(search.limit)
         .map(|(_, id, name, tool)| {
+            if progressive && deferred(tool) {
+                return json!({"id":id,"name":name,"toolset":tool["toolset"],"direct":true,
+                    "description":tool["description"],"available":"next_request"});
+            }
             json!({
                 "id":id, "name":name, "toolset":tool["toolset"], "direct":tool["direct"] == true,
                 "description":tool["description"], "parameters":tool["input_schema"]
@@ -164,6 +279,22 @@ mod tests {
         json!({"id":id,"source":"oi","model_name":name,"direct":direct,"toolset":"office.docs",
             "description":"Search engineering notes","revision":"1",
             "input_schema":{"type":"object","properties":{"pattern":{"type":"string"}}}})
+    }
+
+    #[test]
+    fn progressive_search_uses_a_flat_schema_and_accepts_group_queries() {
+        let tools =
+            vec![json!({"source":"host","id":"example","toolset":"work","deferred":true}); 4];
+        let mut tools = tools;
+        tools.push(json!({"source":"host","id":"work.name","toolset":"notes","deferred":true}));
+        assert!(search(&tools, &tools, &json!({"toolset":"work"})).is_err());
+        let f = host_schema(&tools);
+        let params = &f["function"]["parameters"];
+        assert!(params.get("anyOf").is_none());
+        assert_eq!(params["required"], json!(["query"]));
+        let reply = search(&tools, &tools, &json!({"query":"work"})).unwrap();
+        assert_eq!(reply["items"][0]["id"], "example");
+        assert_eq!(reply["items"].as_array().unwrap().len(), 4);
     }
 
     #[test]

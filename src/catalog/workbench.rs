@@ -84,6 +84,10 @@ impl Catalog {
         for v in &mut values {
             v["editable"] = json!(v["source"] == "home" && v["instance"].is_null());
         }
+        if kind == "tool" {
+            values.push(builtin("set_wakeup"));
+            values.extend(crate::store::matter::NAMES.iter().map(|name| builtin(name)));
+        }
         for (name, group) in [
             ("loom.daily", DAILY),
             ("plugins.authoring", AUTHOR),

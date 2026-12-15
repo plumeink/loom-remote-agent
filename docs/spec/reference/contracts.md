@@ -25,6 +25,71 @@
 - 每次实际生效的动作在同一事务记录 `run.control` 和 Delivery。历史条目的 `role` 为 `control`。模型收到带相同调用 ID 的 `assistant.tool_calls(session_control)` 和 `tool` 回执。宿主保留 `session_control` 这个名称。回执说明按钮已经生效，模型应沿用原授权，从原任务的进展继续。停止本身没有模型调用。
 - 手动继续优先使用本 Session 最近一次常规模型请求的已选历史，保留压缩摘要、原生工具参数和回执，加入新到材料与本次控制记录。宿主按当前配置装配系统提示和工具，有自定义上下文选择器时让它从原始材料选择。中止或失败后仍未完成的 Goal 及结果格式可随新 Run 延续。既有工具与原有对外交付不会自动重发。
 
+<a id="host-tools"></a>
+
+## 外部宿主工具
+
+部署者可用 `LOOM_ALLOWED_BUILTINS_JSON` 按账户限制内置工具。例如 `{"one":["set_matter_model","inbox_status","pull_messages"]}` 会从该账户的工具目录、工具集和实际调用中排除未列出的内置工具，包括默认自管理工具和 `events.search`。空数组关闭该账户的全部内置工具。未列出的账户按原授权运行。名单只设上限，Agent 仍需选用对应工具。宿主扩展、OI 服务与独立的运行控制项不在此名单内。
+
+所有执行副本在启动时加载同一份 `LOOM_HOST_TOOLS_JSON`。例如将环境变量设为下列 JSON，并在部署环境为 `HOST_API_SECRET` 设置对应凭证。
+
+```json
+[{"owner":"qa","url":"http://127.0.0.1:7840/internal/tools","token_env":"HOST_API_SECRET","tools":[
+  {"id":"send_main_message","description":"发送已经确认的正文","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}
+]}]
+```
+
+只有 owner 相符且显式选择 `tools:[{"tool":"send_main_message"}]` 的 Agent 获得该工具。对模型沿用原函数名编码，如 `send_umain_umessage`。ToolCall 保留公开签名与修订，端点、凭证环境变量名及令牌均不进入目录。目标地址由部署者控制，跨机器使用 HTTPS。接收端须验证 Bearer 凭证、核对本端绑定的主体与用途，并以 ToolCall 标识幂等提交副作用和回执。
+
+对低频工具可在定义中加 `"deferred":true,"toolset":"notes","toolset_description":"阅读与整理笔记"`。同一 Agent 获准的这类工具至多三项时直接展示全部签名。超过三项时，首轮只展示常用工具和 `search_tools` 中的分组说明。分组模式下 `query` 必填。用 `{"query":"notes"}` 精确选择该组，或用 `{"query":"笔记"}` 跨组查找关键词，可用 `toolset` 限定搜索范围。默认及上限均为每页八项，使用 `offset` 翻页。普通 OI 未开启分组时默认每页五项。返回的宿主成员标明 `direct:true, available:"next_request"`，下一次模型请求即可按返回的 `name` 调用原函数。一个 Run 最多保留最近查出的八个延迟签名，下一 Run 重新开始。
+
+分组只供搜索，不能批量授权宿主工具。搜索核对实际授权和本轮目录，执行时再查。隐藏成员不能通过猜测函数名绕过披露，搜索也不能引入尚未授予的能力。可运行 `python -B tests/acceptance_host_tools.py -v` 检查五十余种工具的筛选、原生调用、跨 Run 清空、小范围委派、撤权与重试。
+
+RA 每次派发都复核有效授权与运行租约，通过 POST 发送 `{owner,agent_id,session_id,run_id,tool_call_id,tool_id,arguments}`。前六项来自运行记录，只有 arguments 由模型填写。请求头 `Idempotency-Key` 等于 `tool_call_id`。成功响应为不超过 1 MiB 的 JSON，顶层 `waiting_for` 保留给运行时。首次 4xx 明确拒绝。连接中断、超时、5xx 和不可用回执沿原调用标识最多尝试三次，未确定结果标记为 `outcome_unknown`。此时先到接收端核实原操作，避免重复产生影响。
+
+<a id="matter"></a>
+
+## Matter 绑定、投递与接续
+
+账户 API 以 `/api/agents/{agent}/matters` 为前缀，所有操作按 owner 和 Agent 隔离，单独的来源令牌无权管理。
+
+| 方法及路径 | 请求和结果 |
+| --- | --- |
+| POST 根路径 | `{matter_id,title,goal,session_id?}`。可认领当前 Session，省略时创建。相同参数重试读回当前绑定。一个 Session 同时最多承办一个 Matter。 |
+| GET 根路径或 `/{matter_id}` | 查询列表或单个绑定，含 `session_id` 与 `revision`。 |
+| POST `/{matter_id}/handoff` | `{expected_revision,session_id?}`。交接双方须无活动 Run。冲突返回 409，成功移交未读队列，已处理的记录留在原 Session。 |
+| POST `/{matter_id}/model` | `{expected_revision,model,fallbacks?}`。传路由 ID 或 `null` 恢复继承。共用 Matter 修订，原请求重试读取原回执，冲突返回 409。 |
+| POST `/{matter_id}/inbox` | `{event_id,attention?}` 指向账户已创建的外部消息。内部转交另需 `source_session_id,instruction`，可带来源 Session 可见的 `evidence_refs` 事件 ID 列表。 |
+| GET `/{matter_id}/inbox?event_id=...` | 读回 `{matter_id,session_id,event_id,delivery_id,seq,marked,state,run_id?}`。同一来源事件和目标只生成一份 Delivery，从 `queued` 变为 `accepted` 后，凭 run_id 查询实际结果。 |
+
+目标空闲时立即接续，忙时先静默登记。执行端每 500 毫秒检查待办，空闲后在同一事务按到达顺序一次接纳至多 32 条，重启和多副本竞争复用原 Delivery。转交须有同一 Agent 来源 Session 的已处理回执，目标只收到转交指令与引用。外部业务的协作消息、答复对象和授权仍由接入方核实。
+
+显式授权的 `start_matter(title,goal,evidence_refs,placement?,event_id?,initial_model?)` 可认领当前 Session，释放原接待场合，或以 `placement=separate` 对原 Event 分出独立事项。初始模型 `{model,fallbacks?}` 随建事保存，当前 Run 保留既有快照。`forward_to_matter(matter_id,event_id,instruction,evidence_refs?,attention?)` 从运行数据确定来源 Session。传 `attention:{}` 即打标，`note` 可选，最多 15 个 Unicode 扩展字素簇和 4096 字节。重复打标保留首次正文与留言。
+
+`set_matter_model(matter_id,model,fallbacks?,expected_revision)` 仅修改本 Agent 的 Matter。显式选用后，当前事项的编号、最新修订、特例和可选路由随上下文提交。选择范围为部署实际路由与管理员设置的 `grants.models` 的交集，未设该项时只可选 Agent 已配置的默认和备选路由。更新返回 `{matter_id,revision,model_override,effective:"next_run"}`。从下次 Run 起按 Matter 特例、Agent 默认、部署默认取第一套明确设置。特例不自动拼入上层备选，`model:null` 成组清除。运行中每次使用特例前复核模型权限。特例整体不可用时，直接启动返回 `409 model_unavailable`，Inbox 登记为 `queued`，原因 `model_unavailable`，恢复后用原记录接续。已运行的 Run 若中途撤权只可尝试原列表内仍获准的路由，无可用路由则记录失败。
+
+`inbox_status` 和 `pull_messages` 接受 `{filter?:"marked"|"all",seqs?:int[],limit?:int,snapshot?:string}`。按筛选结果取最新 N 条，默认 20，按到达顺序返回。安装执行器后通过 `tools.call('pull_messages',{limit=2})` 使用，无执行器时暴露直调。快照绑定账户、事项、Session、修订与队列位置。拉取默认沿用最近状态快照，返回 accepted 序号，全部工具回执配齐后才把正文作为独立用户输入加入。若领取方未进入下一次推理即终止，未交付输入由后继 Run 承接。
+
+有权查询的目标在下一次常规推理前收到一对宿主发起的 `code_exec` 调用与状态回执。只读处理器按本批序号查询，生成的 Lua 仅含宿主序号，标注单独作为数据。一个标记只展示一次，重试使用同一调用 ID。无标记时不注入提醒。验收见[HTTP 和工具链测试](../../../tests/acceptance_matter.py)及[多副本与故障恢复测试](../../../src/store/matter/tests.rs)。
+
+<a id="wakeups"></a>
+
+### Session 一次性唤醒
+
+目标 Session 的账户可通过 `POST /api/sessions/{id}/wakeups` 登记，并用 `GET /api/sessions/{id}/wakeups?key=report` 查当前状态。单独的来源令牌无此权限。运行时从当前 Run 取得身份与目标。请求体不接受外部指定 Agent、Session 或 owner。
+
+Agent 显式绑定 `{"tool":"set_wakeup"}` 后可用相同参数调用宿主工具，遵循原生工具名转义，模型收到 `set_uwakeup`。到期可能消耗新一轮模型额度，因此标准模板、`loom.daily` 和仅能自管工具的 Agent 均不会自动获权。管理员可在 `grants.tools` 显式授权该工具供 Agent 选用。解绑阻止以该工具发起后续登记，已生效的提醒仍需按原键撤销。
+
+| 操作 | 请求体示例 | 规则 |
+| --- | --- | --- |
+| 首次预约 | `{"key":"report","at":"2030-03-01T21:00:00+08:00","reason":"核对约定和测试结果"}` | Agent 内稳定键，最多 160 字符。可选提醒正文最多 2048 字符。时刻须为带时区的未来绝对时间，按 UTC 持久化。首个修订为 1。 |
+| 改期 | `{"key":"report","at":"2030-03-01T22:00:00+08:00","reason":"改到十点再核对","expected_revision":1}` | 传最新修订和完整新设置。使用同一资源 ID，修订加一。 |
+| 撤销 | `{"key":"report","at":null,"expected_revision":2}` | 仅可撤销尚未投递的预约。已交付的事实仍可追溯。 |
+
+宿主按 owner、Agent、键和前置修订核对请求。网络中断后重发相同请求会读回当前状态。若之后发生改期、撤销或投递，另附 `original_receipt` 供核对。旧修订提交不同设置返回 409，先读当前状态再决定。首次绑定的 Session 固定，其他 Session 无法接管此键。
+
+`scheduled` 代表已持久预约，`cancelled` 代表已撤销。worker 或 all 进程按数据库时间扫描，亚秒时间向上取整到秒。到期后宿主投递一次 [`wakeup.due`](event-catalog.md#wakeup-due)，`delivered` 回执提供 `event_id`、`delivery_id`、`run_id`。可接收输入的在途 Run 沿用现有追加规则，否则在原 Session 发起新 Run。需要等待其他工具、审批或用户答复的 Run 仍受原等待条件约束。Agent 应复核当前约定后再行动，交付是否完成另查实际操作回执。仅登记提醒不产生文档。
+
 ## 插件、工具与上下文
 
 Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPluginProvider`。官方与第三方插件共用扩展机制。宿主定义每个扩展点的输入、输出和错误，构造本次调用上下文。一个观察结果的插件和一个负责提交本次模型响应的提供方承担不同职责，宿主须能选定谁的返回值驱动 Run。

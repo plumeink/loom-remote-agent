@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
     let _plugins =
         bus::spawn_plugin_bus(app.db.clone(), bus, instance.clone(), app.catalog.clone());
     if cfg.role != "api" {
+        tokio::spawn(dispatch::wakeup_pump(app.clone()));
         tokio::spawn(dispatch::pump(app.clone(), dispatch::retry_schedule()?));
         for i in 0..cfg.workers {
             tokio::spawn(engine::worker(app.clone(), format!("{instance}-{i}")));

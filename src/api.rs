@@ -456,6 +456,37 @@ async fn route(
                 &db.select_resources(o, sid, &session, &body)?,
             ))
         }
+        ("POST" | "GET", ["agents", agent, "matters", rest @ ..]) => {
+            if who.source && !who.admin {
+                return Err(deny());
+            }
+            app.catalog.get_agent(o, false, agent).map_err(catalog_err)?;
+            match (method,rest) {
+                ("POST",[]) => Ok(db.bind_matter(o,agent,&body)?),
+                ("GET",[]) => Ok(db.matters(o,agent,None)?),
+                ("GET",[mid]) => Ok(db.matters(o,agent,Some(mid))?),
+                ("POST",[mid,"handoff"]) => Ok(db.handoff_matter(o,agent,mid,&body)?),
+                ("POST",[mid,"model"]) => Ok(db.set_matter_model(o,agent,mid,&body)?),
+                ("POST",[mid,"inbox"]) => {
+                    let result=db.post_matter_input(o,agent,mid,&body,app.cfg.max_rounds)?;
+                    app.ready.notify_one();
+                    Ok(result)
+                }
+                ("GET",[mid,"inbox"]) => Ok(db.matter_receipt(o,agent,mid,q.get("event_id").ok_or_else(||bad("missing event_id"))?)?),
+                _ => Err(bad("unknown Matter operation"))
+            }
+        }
+        ("POST" | "GET", ["sessions", sid, "wakeups"]) => {
+            if who.source && !who.admin {
+                return Err(deny());
+            }
+            if method == "GET" {
+                let name = q.get("key").ok_or_else(|| bad("missing wakeup key"))?;
+                Ok(db.wakeup(o, sid, name)?)
+            } else {
+                Ok(db.set_wakeup(o, sid, &body)?)
+            }
+        }
         ("POST", ["sessions", sid, "control"]) => {
             let key = key.ok_or_else(|| bad("session control requires Idempotency-Key"))?;
             let result = db.control_session(o, sid, &body, key, app.cfg.max_rounds)?;
@@ -468,7 +499,7 @@ async fn route(
                     || t.split('.').next().is_some_and(|s| {
                         matches!(
                             s,
-                            "run" | "tool" | "model" | "delivery" | "goal" | "approval"
+                            "run" | "tool" | "model" | "delivery" | "goal" | "approval" | "wakeup"
                         )
                     })
             }) || body["source"] == "loom"

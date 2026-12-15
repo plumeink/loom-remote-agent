@@ -16,7 +16,7 @@ pub(super) fn event_content(event: &Value) -> Value {
     }
     Value::Null
 }
-fn input_item(event: &Value, delivery: &str, run: Option<&str>) -> Value {
+pub(super) fn input_item(event: &Value, delivery: &str, run: Option<&str>) -> Value {
     if event["source"] == "loom" && event["type"] == "run.control" {
         return json!({"role":"control","action":event["action"],"reason":event["reason"],
             "event_id":event["id"],"event":event,"delivery_id":delivery,"run_id":run});
@@ -36,6 +36,42 @@ pub(super) fn clear_lease(c: &Connection, rid: &str, ready: bool) -> Result<()> 
 }
 
 impl Store {
+    // call_agent, send_message and host wakeups share the same admission transaction.
+    pub(super) fn deliver_to_session(
+        &self,
+        c: &Connection,
+        event: &Value,
+        target: Value,
+        key: &str,
+        max_rounds: Option<u64>,
+    ) -> Result<Value> {
+        let owner = field(event, "owner")?;
+        let mut request = json!({
+            "action":"start_run", "target":target,
+            "agent_snapshot":{"_max_rounds":max_rounds}
+        });
+        if let Some(sid) = target["session_id"].as_str() {
+            let active = c.query_row(
+                "SELECT id FROM objects WHERE kind='run' AND owner=? AND parent=?
+                 AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled','waiting_delivery')
+                 ORDER BY seq DESC LIMIT 1",
+                [owner,sid], |r| r.get::<_,String>(0),
+            ).optional()?;
+            if let Some(rid) = active {
+                request["action"] = "add_input".into();
+                request["run_id"] = rid.into();
+            }
+        }
+        deliver_in(
+            self.catalog.as_ref(),
+            c,
+            owner,
+            field(event, "id")?,
+            request,
+            Some(key),
+        )
+    }
+
     pub fn event_by_id(&self, eid: &str) -> Result<Option<Value>> {
         self.read(|c| {
             let raw: Option<String> = c
@@ -161,7 +197,7 @@ impl Store {
                 eid,
                 delivery_body,
                 None,
-                Some(&rid),
+                Admission::Control(&rid),
             )?;
             response["event_id"] = json!(eid);
             response["delivery_id"] = delivery["id"].clone();
@@ -180,17 +216,25 @@ pub(super) fn deliver_in(
     body: Value,
     key: Option<&str>,
 ) -> Result<Value> {
-    apply_delivery(catalog, c, owner, event_id, body, key, None)
+    apply_delivery(catalog, c, owner, event_id, body, key, Admission::Ordinary)
 }
 
-fn apply_delivery(
+pub(super) enum Admission<'a> {
+    Ordinary,
+    Control(&'a str),
+    // The queue has already persisted a directed Delivery. Only the recipient's
+    // authorized view of the source Event may become an input.
+    Inbox(&'a Value, &'a Value),
+}
+
+pub(super) fn apply_delivery(
     catalog: Option<&crate::catalog::Catalog>,
     c: &Connection,
     owner: &str,
     event_id: &str,
     body: Value,
     key: Option<&str>,
-    control_run_id: Option<&str>,
+    admission: Admission<'_>,
 ) -> Result<Value> {
     expect_object(&body)?;
     let op = format!("delivery:{event_id}");
@@ -200,7 +244,22 @@ fn apply_delivery(
     if let Some(k) = replay(c, owner, &op, key, &requested)? {
         return load(c, owner, "delivery", &k);
     }
-    let event = load(c, owner, "event", event_id)?;
+    let (control_run_id, queued, event) = match admission {
+        Admission::Inbox(entry, input) => (None, Some(entry), input.clone()),
+        Admission::Control(rid) => (Some(rid), None, load(c, owner, "event", event_id)?),
+        Admission::Ordinary => (None, None, load(c, owner, "event", event_id)?),
+    };
+    // The timer transaction creates its directed Delivery before exposing the
+    // event. Neither a subscriber nor a second HTTP request can replay it.
+    if event["type"] == "wakeup.due"
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE kind='delivery' AND owner=? AND parent=?)",
+            [owner, event_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(StoreError::Conflict("wakeup already delivered".into()));
+    }
     if event["type"] == "run.control" && control_run_id.is_none() {
         return Err(StoreError::Invalid(
             "session control events already have a delivery".into(),
@@ -213,8 +272,11 @@ fn apply_delivery(
         return Err(StoreError::Invalid("missing delivery target".into()));
     }
     let action = body["action"].as_str().unwrap_or("attach");
-    let did = id("del");
-    let mut delivery = json!({"target":target,"event_id":event_id,"action":action,"status":"processed","received":true});
+    let did = queued
+        .map(|d| field(d, "id").map(str::to_owned))
+        .transpose()?
+        .unwrap_or_else(|| id("del"));
+    let mut delivery = queued.cloned().unwrap_or_else(||json!({"target":target,"event_id":event_id,"action":action,"status":"processed","received":true}));
     let session = match asked_session {
         Some(s) => Some(load(c, owner, "session", s)?),
         None if action == "start_run" => {
@@ -258,12 +320,13 @@ fn apply_delivery(
                 .or(asked_agent)
                 .or(body["agent_snapshot"]["id"].as_str())
                 .ok_or_else(|| StoreError::Invalid("session has no assigned agent".into()))?;
-            let (snapshot, prompt_event) = super::prompt::agent_for_run(
+            let (mut snapshot, prompt_event) = super::prompt::agent_for_run(
                 c,
                 owner,
                 agent,
                 body["agent_snapshot"]["_max_rounds"].as_u64(),
             )?;
+            super::matter::select_model(catalog, c, owner, s, &mut snapshot)?;
             let rid = control_run_id
                 .map(str::to_owned)
                 .unwrap_or_else(|| id("run"));
@@ -472,6 +535,11 @@ fn apply_delivery(
             }
         }
         _ => return Err(StoreError::Invalid("unsupported delivery action".into())),
+    }
+    if queued.is_some() {
+        delivery["status"] = json!("processed");
+        save(c, "delivery", &delivery)?;
+        return Ok(delivery);
     }
     let delivery = create(c, owner, "delivery", &did, Some(event_id), delivery)?;
     emit(

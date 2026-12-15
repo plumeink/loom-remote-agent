@@ -1,6 +1,7 @@
 use super::*;
 mod delegation;
 pub(super) mod errors;
+mod host;
 pub(crate) mod install;
 mod refresh;
 mod skill_refresh;
@@ -149,22 +150,37 @@ pub async fn top(
     let discoverable = || w.run["refresh_base_call_id"].is_string() || discovery::enabled(dir);
     let (id, kind) = match name {
         "search_tools" if discoverable() => (name, "discovery"),
-        "refresh_context" if discoverable() => (name, "refresh"),
+        "refresh_context"
+            if w.run["refresh_base_call_id"].is_string() || discovery::refreshable(dir) =>
+        {
+            (name, "refresh")
+        }
         "code_exec" => ("code_exec", "code"),
         _ => {
-            let native = native_tool_id(dir, name).or_else(|| {
-                if matches!(
-                    app.db
-                        .executor(w.run["owner"].as_str()?, w.run["agent_id"].as_str()?),
-                    Ok(Some(_))
-                ) {
-                    return None;
-                }
-                dir.iter().find_map(|t| {
-                    let id = t["id"].as_str()?;
-                    (t["source"] == "builtin" && model_name(t, id) == name).then_some(id)
+            let native = native_tool_id(dir, name)
+                .filter(|id| {
+                    dir.iter().any(|t| {
+                        t["id"] == *id
+                            && discovery::shown(
+                                t,
+                                &w.run["disclosed_host_tools"],
+                                discovery::progressive_hosts(dir),
+                            )
+                    })
                 })
-            });
+                .or_else(|| {
+                    if matches!(
+                        app.db
+                            .executor(w.run["owner"].as_str()?, w.run["agent_id"].as_str()?),
+                        Ok(Some(_))
+                    ) {
+                        return None;
+                    }
+                    dir.iter().find_map(|t| {
+                        let id = t["id"].as_str()?;
+                        (t["source"] == "builtin" && model_name(t, id) == name).then_some(id)
+                    })
+                });
             (native.unwrap_or(""), "direct")
         }
     };
@@ -202,6 +218,24 @@ fn search(app: &App, w: &Work, directory: &[Value], call: &Value) -> Result<Valu
         .map_err(anyhow::Error::msg)
         .and_then(|(mut live, _)| {
             let tools = live.as_array_mut().context("invalid tool directory")?;
+            if discovery::progressive_hosts(directory) {
+                // The Run pins its view. A newly expanded host tool must
+                // also still be authorized by the current Agent definition.
+                let now = app
+                    .catalog
+                    .tools_with_pinned_oi(s(&w.run, "owner")?, false, s(&w.run, "agent_id")?, &[])
+                    .map_err(anyhow::Error::msg)?;
+                tools.retain(|t| {
+                    t["source"] != "host"
+                        || now.as_array().is_some_and(|members| {
+                            members.iter().any(|m| {
+                                m["source"] == "host"
+                                    && m["id"] == t["id"]
+                                    && m["revision"] == t["revision"]
+                            })
+                        })
+                });
+            }
             if let Some(selected) = current["services"].as_array() {
                 tools.retain(|t| {
                     t["source"] != "oi"
@@ -272,7 +306,8 @@ pub async fn resume(app: &App, w: &Work, call: &Value) -> Result<Value> {
 async fn recover_member(app: &App, w: &Work, call: &Value) -> Result<Value> {
     let cid = s(call, "id")?;
     let dir = objects(&call["directory"]);
-    if call["status"] == "approved"
+    if call["external_dispatch"]["transport"] == "host"
+        || call["status"] == "approved"
         || (call["status"] == "pending" && call["external_dispatch"].is_null())
     {
         return invoke(app, w, &dir, call).await;
@@ -397,6 +432,9 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
     let agent = s(&w.run, "agent_id")?;
     let sid = s(&w.run, "session_id")?;
     let id = s(call, "tool_id")?;
+    if dir.iter().any(|t| t["source"] == "host" && t["id"] == id) {
+        return host::execute(app, w, call).await;
+    }
     let outcome:Result<Value>=async {
         let snapshot=json!(dir);
         let tool=app.catalog.authorize(owner,false,agent,id,&snapshot).map_err(anyhow::Error::msg)?;
@@ -420,6 +458,8 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             return Ok(pending(s(call,"id")?))
         }
         match id{
+            "set_wakeup" if tool["source"]=="builtin"=>Ok(app.db.set_wakeup_tool(w,s(call,"id")?)?),
+            name if tool["source"]=="builtin" && crate::store::matter::NAMES.contains(&name)=>Ok(app.db.matter_tool(w,s(call,"id")?,app.cfg.max_rounds)?),
             "ask_user"=>{
                 app.db.update_call(w,"tool_call",s(call,"id")?,json!({"status":"awaiting_input","question":s(args,"question")?}))?;
                 Ok(pending(s(call,"id")?))
@@ -495,6 +535,10 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             }
         }
     }.await;
+    // These host operations commit their mutations and ToolCall receipt together.
+    if (id == "set_wakeup" || crate::store::matter::NAMES.contains(&id)) && outcome.is_ok() {
+        return outcome;
+    }
     if outcome
         .as_ref()
         .ok()

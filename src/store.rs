@@ -13,6 +13,7 @@ mod delivery;
 mod dispatch;
 mod extensions;
 mod local_bus;
+pub(crate) mod matter;
 pub(crate) mod native;
 mod overview;
 mod prompt;
@@ -23,6 +24,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod usage;
+mod wakeup;
 mod webui;
 mod work;
 
@@ -65,6 +67,9 @@ impl From<serde_json::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Mutex<Connection>>,
+    // A per-process scan cursor is enough. Queue ownership and admission
+    // continue to be transactional and shared across replicas.
+    matter_cursor: Arc<Mutex<String>>,
     journal: loom_core::journal::Journal,
     catalog: Option<crate::catalog::Catalog>,
 }
@@ -382,6 +387,22 @@ impl Store {
                PRIMARY KEY(run_id,step));
             CREATE TABLE IF NOT EXISTS requests(owner TEXT NOT NULL,op TEXT NOT NULL,key TEXT NOT NULL,
               request TEXT NOT NULL,resource TEXT NOT NULL,PRIMARY KEY(owner,op,key));
+            CREATE TABLE IF NOT EXISTS wakeups(
+              owner TEXT NOT NULL,agent TEXT NOT NULL,name TEXT NOT NULL,
+              id TEXT NOT NULL UNIQUE,revision INTEGER NOT NULL,due INTEGER,doc TEXT NOT NULL,
+              PRIMARY KEY(owner,agent,name));
+            CREATE INDEX IF NOT EXISTS wakeups_due ON wakeups(due,id) WHERE due IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS matters(
+              owner TEXT NOT NULL,agent TEXT NOT NULL,mid TEXT NOT NULL,sid TEXT NOT NULL,
+              position_id INTEGER NOT NULL DEFAULT 0,doc TEXT NOT NULL,
+              PRIMARY KEY(owner,agent,mid),UNIQUE(owner,sid));
+            CREATE TABLE IF NOT EXISTS matter_inbox(
+              owner TEXT NOT NULL,agent TEXT NOT NULL,mid TEXT NOT NULL,eid TEXT NOT NULL,
+              ordinal INTEGER NOT NULL,stamp INTEGER NOT NULL,marked INTEGER NOT NULL DEFAULT 0,
+              shown INTEGER NOT NULL DEFAULT 0,consumed INTEGER NOT NULL DEFAULT 0,claim TEXT,
+              doc TEXT NOT NULL,PRIMARY KEY(owner,agent,mid,eid),UNIQUE(owner,agent,mid,ordinal));
+            CREATE INDEX IF NOT EXISTS matter_pending ON matter_inbox(owner,agent,mid,ordinal)
+              WHERE consumed=0;
             CREATE TABLE IF NOT EXISTS instance_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS webui_logins(
               id TEXT PRIMARY KEY, binding BLOB NOT NULL, expires INTEGER NOT NULL);
@@ -392,6 +413,7 @@ impl Store {
         Ok(Self {
             journal,
             db: Arc::new(Mutex::new(c)),
+            matter_cursor: Arc::default(),
             catalog: None,
         })
     }

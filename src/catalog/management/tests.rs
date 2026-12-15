@@ -21,6 +21,38 @@ fn call(c: &Catalog, agent: &Value, tool: &str, args: Value, key: &str) -> R<Val
 }
 
 #[test]
+fn wakeup_requires_explicit_authorization_before_self_binding() {
+    let (_home, c) = fixture();
+    for (id, allowed) in [("daily", false), ("granted", true)] {
+        let a = c
+            .create_agent(
+                "owner",
+                true,
+                json!({
+                    "id":id, "tools":[{"toolset":"loom.daily"}],
+                    "grants":{"tools": if allowed { vec!["set_wakeup"] } else { vec![] }},
+                    "self_management":{"enabled":true,"fields":["tools"]}
+                }),
+            )
+            .unwrap();
+        let active =
+            || array(&c.tools("owner", false, id).unwrap()).any(|v| v["id"] == "set_wakeup");
+        assert!(!active());
+        let edit = call(
+            &c,
+            &a,
+            "self.update",
+            json!({
+                "expected_revision":a["revision"], "patch":{"tools":["set_wakeup"]}
+            }),
+            "bind-wakeup",
+        );
+        assert_eq!(edit.is_ok(), allowed);
+        assert_eq!(active(), allowed);
+    }
+}
+
+#[test]
 fn self_writes_require_explicit_policy_even_with_old_tool_grants() {
     let (_home, c) = fixture();
     assert!(

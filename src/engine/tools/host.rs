@@ -1,0 +1,69 @@
+use super::*;
+use crate::catalog::host_tools::Outcome;
+
+/// The trusted identity comes from the admitted Run and persisted ToolCall.
+/// On process recovery the same request and idempotency key are reconstructed.
+pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> {
+    let owner = s(&w.run, "owner")?;
+    let agent = s(&w.run, "agent_id")?;
+    let cid = s(call, "id")?;
+    let name = s(call, "tool_id")?;
+    let dir = &call["directory"];
+    let tool = dir
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["id"] == name && t["source"] == "host")
+        .context("missing host tool descriptor")?;
+    let schema = jsonschema::validator_for(&tool["input_schema"])
+        .map_err(|_| anyhow!("invalid host tool schema"))?;
+    if let Err(e) = schema.validate(&call["arguments"]) {
+        return settle(app, w, call, Err(anyhow!(errors::argument_failure(&e))));
+    }
+    let request = json!({
+        "owner":owner,"agent_id":agent,"session_id":s(&w.run,"session_id")?,
+        "run_id":s(&w.run,"id")?,"tool_call_id":cid,"tool_id":name,"arguments":call["arguments"]
+    });
+    let mut attempts = call["host_attempts"].as_u64().unwrap_or(0);
+    let tracking =
+        json!({"transport":"host","idempotency_key":cid,"binding_revision":tool["revision"]});
+    while attempts < 3 {
+        if attempts > 0 {
+            tokio::time::sleep(Duration::from_millis(200 * attempts)).await;
+        }
+        let current = match app.catalog.authorize(owner, false, agent, name, dir) {
+            Ok(current) => current,
+            Err(e) if attempts == 0 => return settle(app, w, call, Err(anyhow!(e))),
+            Err(_) => break,
+        };
+        app.db.begin_external(w, cid, tracking.clone())?;
+        attempts += 1;
+        app.db
+            .update_call(w, "tool_call", cid, json!({"host_attempts":attempts}))?;
+        match app.catalog.invoke_host(&current, &request).await {
+            Ok(Outcome::Returned(value)) => return settle(app, w, call, Ok(value)),
+            Ok(Outcome::Rejected(status)) if attempts == 1 => {
+                return settle(
+                    app,
+                    w,
+                    call,
+                    Err(anyhow!("host rejected request (HTTP {status})")),
+                );
+            }
+            Ok(Outcome::Uncertain) => continue,
+            _ => break,
+        }
+    }
+    // A failed lookup does not prove the operation failed. Never dispatch it
+    // with another ID to try to determine the outcome.
+    let error = format!("HOST_RESULT_UNKNOWN: verify original operation {cid} before retrying");
+    let saved = app.db.update_call(
+        w,
+        "tool_call",
+        cid,
+        json!({
+            "status":"failed","recovery_status":"outcome_unknown","error":error
+        }),
+    )?;
+    Ok(result_of(&saved))
+}

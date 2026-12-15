@@ -114,6 +114,27 @@ Run 会从受理推进到完成或失败，重复查询同一 ID 可取得最终
 
 收到 `attempt_finished` 时，按 `model_call_id` 查询即可读到已提交的 `finish_reason`。提供方把 DSML 工具标记写入正文时，该次输出作废，原响应及诊断保存到 ModelCall 的 `protocol_errors`，流式响应按合并后的消息保存。系统在重试预算内重试一次，仍然异常就以明确错误结束。只有结构化的 `tool_calls` 能触发执行。
 
+## 到点回到同一个 Session
+
+给 Agent 显式绑定内置工具 `set_wakeup`，她就能自己安排一次复查。到期可能发起额外模型调用，标准模板和 `loom.daily` 均不自动开启。One Server 也能用同一账号写入和查询。以下示例沿用上文的 `$api`、`$headers` 和 Session。
+
+```powershell
+$path = "$api/sessions/$($session.id)/wakeups"
+$body = @{ key = 'build'; at = [DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o'); reason = 'Check build results' }
+$receipt = Invoke-RestMethod -Method Post -Uri $path -Headers $headers -ContentType application/json -Body ($body | ConvertTo-Json)
+Invoke-RestMethod -Uri "${path}?key=build" -Headers $headers
+```
+
+记录由执行端持久计时，重启后补投过期提醒。用回执的 `revision` 改期或撤销。到期可查 `event_id`、`delivery_id` 和 `run_id`，再按 Run 核对实际结果。[操作与重试约定](docs/spec/reference/contracts.md#wakeups) · [本地离线恢复验收](tests/acceptance_wakeup.py)
+
+### 接入外部宿主与持续收件
+
+使用 `LOOM_HOST_TOOLS_JSON` 登记由外部宿主实现的工具。每项指定 owner、目标地址、保存凭证的环境变量名和工具签名，随后在具体 Agent 的 `tools` 中逐项绑定。RA 会验证 Run 身份并附上稳定的 ToolCall 标识。工具较多时可用 `deferred` 和 `toolset` 让模型通过 `search_tools` 按需加载签名。配置样例、失败重放规则和接口见[宿主工具](docs/spec/reference/contracts.md#host-tools)。
+
+需要在多个 Run 间继续同一件事时，可将 Session 绑定到 [Matter](docs/spec/reference/contracts.md#matter)。工作期间收到的补充先排队，空闲时再合批启动后继 Run。需要 Agent 主动办事时可单独授予 `start_matter`、`forward_to_matter`、`inbox_status`、`pull_messages`。
+
+本地运行 `cargo build --locked` 后执行 `python -B tests/acceptance_host_tools.py -v` 和 `python -B tests/acceptance_matter.py -v`。两套用例均启动临时 RA 和回环地址上的测试模型。
+
 ## 从 system prompt 追溯模型请求
 
 Agent 创建或基础 `system_prompt` 的生效文本变化时，Loom 写入一条 `agent.system_prompt_updated` Event，`content` 保存完整指令。API 修改、Agent 自修改和 HOME 应用走同一套规则。将 A 改为 B 再改回 A，会得到三条按生效顺序排列的 Event。
