@@ -142,6 +142,8 @@ harness 提供统一的 settings 注册与管理机制。插件包声明配置�
 
 **从一次交办到能再用的方法。** 承办者可以从实际失败中提出“看错了什么、没做好哪一步”，自己或委托获准的编程 Agent 用 Code Mode 写出观察和操作程序。作者、使用者可以用不同的模型和 Session。RA 能交给下一位承办者本次问题、可用证据、程序修订与真实结果，不传递作者的权限。高频感知与及时停止留在设备端。[跨 Session 复用](../../../spec/architecture/runtime.md#program-reuse) · [魔兽世界联验](../../../spec/goals/project.md#program-trial)
 
+**同一个意图可以在不同部署下执行。** 工作 Agent 指明要操作哪台电脑、做什么、什么时候必须停。Code Mode 和 computer-use 在同一台电脑或分处两台时，模型都用同一份工具契约，无需选择传输方式。优先就近执行。跨机时要能说明哪些材料可传、当前还能做什么。持续执行需单独核准。RA 等待关键变化和实际结果，换人接手前能查清原操作是否已停、哪些效果还没证实。[持续执行与交接](../../../spec/architecture/runtime.md#continuous-program) · [同机与跨机联验](../../../spec/goals/project.md#placement-trial)
+
 [持续参与与及时改口](../../../spec/architecture/runtime.md#continuous-session) · [同玩 MC 盖桥验收](../../../spec/goals/project.md#continuous-session-tests)
 
 ### 普通交办与 Goal 续跑

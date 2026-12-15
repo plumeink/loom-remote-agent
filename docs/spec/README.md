@@ -25,6 +25,7 @@
 | 怎样让模型直接看、听，换模型或副本后如何接手？ | [选模、按需回读与动作边界](architecture/runtime.md#multimodal) · [媒体缺口、喊停与换模联验](goals/project.md#multimodal-tests)（目标，待实现） |
 | 工作 Agent 怎样持续观察、操作电脑、等回复并及时遵守改口？ | [Worker Session 与执行池的分工](architecture/runtime.md#continuous-session) · [一起在 MC 盖桥](goals/project.md#continuous-session-tests)（目标，待联验） |
 | 一个 Agent 写的观察或操作程序怎样交给另一个使用？ | [程序复用与控制权](architecture/runtime.md#program-reuse) · [首次玩魔兽世界](goals/project.md#program-trial)（目标，待联验） |
+| Code Mode 和 computer-use 分处两台电脑时，谁选路径、谁能改口或叫停？ | [委托与持续授权](architecture/oi-integration.md#execution-placement) · [Worker 如何跟进](architecture/runtime.md#continuous-program) · [同机与跨机联验](goals/project.md#placement-trial)（目标，待实现） |
 | 怎样验收普通交办、Goal 续跑、图片输入、故障切换及结构化结果？ | [目标与验收](goals/v1.md) |
 | 第一期怎样算完成，验收人怎样模拟用户操作 API 并核对真实结果？ | [第一期完成标准](goals/v1.md#phase-one-acceptance)和[API 验收用例与执行说明](../acceptance/README.md) |
 | Session、Run、Event 分别属于谁？不同调用怎样关联？ | [领域概念](concepts/domain.md) |

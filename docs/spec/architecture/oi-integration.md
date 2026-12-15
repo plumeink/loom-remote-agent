@@ -214,7 +214,7 @@ sequenceDiagram
 
 ## Code Mode 如何组合本轮工具
 
-[现行实现](../../../src/engine/tools.rs)在 RA 进程内解释模型提交的 Lua。目标由官方 [`code-mode` OIApp](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 提供受限运行环境和程序管理。Core 的 Lua 插件运行库继续服务于宿主扩展点。模型代码无法取得插件上下文、宿主凭据或任意网络、文件访问权。
+[现行派发](../../../src/engine/tools/delegation.rs)把模型的 `code_exec` 委托给获准的 OI 执行器。交付程序缺少执行器时报告不可用，进程内执行仅供历史调试夹具。官方 [`code-mode` OIApp](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 提供受限运行环境和程序管理。Core 的 Lua 插件运行库继续服务于宿主扩展点。模型代码无法取得插件上下文、宿主凭据或任意网络、文件访问权。
 
 ### 临时执行
 
@@ -242,6 +242,16 @@ Run 取消、委托到期或撤权后停止受理相应新子调用。向 OI 请
 以 [`read_pair` 示例](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 为例，第二个 Session 选择并获授 `utilities` 的该成员，保留默认 Service 别名。新 Run 通过 `search_tools` 找到 `utilities_read_pair`，再在 `code_exec` 中调用 `return tools.call("utilities_read_pair", {left = "a.md", right = "b.md"})`。模型只传文件路径。两个读取步骤由已发布程序执行，模型无需取得原脚本或底层文件工具的直接权限。
 
 已发布程序使用独立的受限身份和明确绑定的依赖，不依赖创建者的临时委托、会话别名映射或凭据。其他 Session 可以只获授调用权，源码管理权和依赖的直接调用权需单独授权。RA 记录本次 Action 的调用及程序修订，内部执行明细按可见范围查询。[联验场景](../goals/project.md#code-mode-acceptance)
+
+<a id="execution-placement"></a>
+
+### 持续执行的授权与位置（目标，待实现）
+
+**谁核准，谁选路。** 上表中，同属一个 OIS 的执行器和目标可能在不同电脑上。OIS 核准调用者、Service 成员、固定来源与修订，OIC 再按[实际实例与连接归属](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/architecture/host-events.md#local-routing)选择路径。RA 和模型均不指定本机地址，不为同一工具生成本地和远程两个名字。
+
+- **先确定程序在哪里运行。** 提交前优先从已安装、获准、具备所需修订和能力的 Code Mode 实例中选目标设备上的实例。管理程序的实例可以在别处。远程执行还要核对跨机数据去向、控制范围和时效。缺少合格实例就报告缺口，不自行搬运程序、更换设备或改用另一来源。
+- **再核对依赖如何送达。** 同一有效 OIC 管理两端且授权允许时，普通 Action 可由 OIC 本地转交，应用沿用原契约。持续取帧和输入还须两端支持相应能力。不同 OIC 按 OIS 核准的跨机路径通信。路径失效时只能采用仍满足原约束且已获准的方式，无法保证时暂停相应操作。临时子请求跨 OIS 仍走上表的委托入口，不能把这条路径留给独立运行的程序。
+- **单独核准持续运行。** 即便启动请求经临时脚本提交，父委托也只在本次调用内有效。跨越父调用的执行须由 OIS 另行核准[固定程序修订及依赖](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md#continuous-program)，限定主体、目标与控制代次、可读和可发范围、次数、期限、停止条件及回执去向。仍依赖 RA 逐项审批的动作须取得批准后才能发出。刷新工具、发布新修订、Run 续跑或重送受理回执都不能续权。[工作 Session 如何跟进](runtime.md#continuous-program)
 
 <a id="ra-management"></a>
 
