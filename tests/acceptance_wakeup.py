@@ -41,7 +41,10 @@ class Wakeup(unittest.TestCase):
     def test_absolute_time_and_ownership(self):
         path = "/api/sessions/{id}/wakeups"
         schema = self.api("GET", "openapi.json")["paths"][path]["post"]
-        self.assertEqual(schema["requestBody"]["content"]["application/json"]["schema"]["required"], ["key", "at"])
+        params = schema["requestBody"]["content"]["application/json"]["schema"]
+        self.assertEqual(params["required"], ["key", "at"])
+        self.assertEqual(params["properties"]["separate_run"]["type"], "boolean")
+        self.assertIs(params["properties"]["separate_run"]["default"], False)
         self.assertNotIn(path, self.api("GET", "openapi.json", token="source-token")["paths"])
         valid = {"key": "release", "at": at(int(time.time()) + 600)}
         for body in (
@@ -49,6 +52,7 @@ class Wakeup(unittest.TestCase):
             {**valid, "at": at(0)}, {**valid, "session_id": "other"},
             {**valid, "agent_id": "other"}, {**valid, "key": "  "},
             {**valid, "owner": "another"}, {**valid, "expected_revision": 0},
+            {**valid, "separate_run": "true"},
         ):
             self.reject(400, "POST", self.path, body)
         self.reject(403, "POST", self.path, valid, token="source-token")
@@ -57,6 +61,9 @@ class Wakeup(unittest.TestCase):
             self.reject(400, "POST", "events", {"type": "wakeup.due"}, token=token)
         receipt = self.api("POST", self.path, valid)
         self.assertEqual(receipt["revision"], 1)
+        self.assertIs(receipt["separate_run"], False)
+        self.assertEqual(receipt, self.api("POST", self.path, {**valid, "separate_run": False}))
+        self.reject(409, "POST", self.path, {**valid, "separate_run": True})
         self.reject(404, "GET", self.path + "?key=release", token="other-token")
         self.reject(409, "POST", self.path, {**valid, "at": None})
         cancel = {**valid, "expected_revision": 1, "at": None}
@@ -87,15 +94,18 @@ class Wakeup(unittest.TestCase):
         self.provider.respond = lambda _: next(responses)
         rid = self.app.send(self.sid, "Remind me to review the build")["run_id"]
         self.assertEqual(self.app.wait(rid, timeout=15)["status"], "completed")
-        self.assertIn("set_uwakeup", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
+        tools = {t["function"]["name"]: t["function"] for t in self.provider.calls[0]["tools"]}
+        self.assertNotIn("separate_run", tools["set_uwakeup"]["parameters"]["properties"])
         call, = self.api("GET", f"runs/{rid}/tool-calls")
         self.assertEqual(call["status"], "completed", call)
         self.assertEqual(call["result"], self.api("GET", self.path + "?key=report"))
         deadline = int(time.time()) + 3
         updated = self.api("POST", self.path, {
             **first, "at": at(deadline), "expected_revision": 1, "reason": "Review latest build",
+            "separate_run": True,
         })
         self.assertEqual(updated["revision"], 2)
+        self.assertIs(updated["separate_run"], True)
         self.app.stop()
         time.sleep(max(0, deadline - time.time() + 0.2))
         self.app.start()
@@ -108,11 +118,15 @@ class Wakeup(unittest.TestCase):
         else:
             self.fail("overdue wakeup was not delivered")
         self.assertNotEqual(delivered["run_id"], rid)
-        self.assertEqual(self.app.wait(delivered["run_id"], timeout=15)["status"], "completed")
+        run = self.app.wait(delivered["run_id"], timeout=15)
+        self.assertEqual(run["status"], "completed")
+        self.assertIs(delivered["separate_run"], True)
         evt, = self.api("GET", f"events?type=wakeup.due&session_id={self.sid}")
         self.assertEqual(evt["id"], delivered["event_id"])
         self.assertEqual(evt["revision"], 2)
         self.assertEqual(evt["source"], "loom")
+        self.assertIs(evt["separate_run"], True)
+        self.assertEqual(run["inputs"], [evt])
         self.assertGreaterEqual(evt["created_at"], deadline)
         target = f"events/{evt['id']}/deliveries"
         delivery, = self.api("GET", target)

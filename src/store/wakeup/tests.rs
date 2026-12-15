@@ -269,3 +269,188 @@ fn wakeup_competing_workers_recover_once_after_restart() {
         1
     );
 }
+
+#[test]
+fn separate_run_is_a_host_choice_bound_to_each_revision() {
+    let db = Store::open(":memory:").unwrap();
+    let (sid, _, work) = setup(&db);
+    let request = json!({"key":"report","at":when(120),"separate_run":true});
+    let call = db
+        .record_call(
+            &work,
+            "tool_call",
+            json!({"tool_id":"set_wakeup","arguments":request}),
+        )
+        .unwrap();
+    assert!(matches!(
+        db.set_wakeup_tool(&work, field(&call, "id").unwrap()),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(
+        Store::wakeup_schema()["properties"]
+            .get("separate_run")
+            .is_none()
+    );
+    assert_eq!(
+        Store::wakeup_http_schema()["properties"]["separate_run"]["type"],
+        "boolean"
+    );
+    let mut invalid = request.clone();
+    invalid["separate_run"] = "true".into();
+    assert!(matches!(
+        db.set_wakeup("u", &sid, &invalid),
+        Err(StoreError::Invalid(_))
+    ));
+    let first = db.set_wakeup("u", &sid, &request).unwrap();
+    assert_eq!(first["separate_run"], true);
+    assert_eq!(db.set_wakeup("u", &sid, &request).unwrap(), first);
+    let mut changed = request.clone();
+    changed["separate_run"] = false.into();
+    assert!(matches!(
+        db.set_wakeup("u", &sid, &changed),
+        Err(StoreError::Conflict(_))
+    ));
+
+    expire(&db, "report");
+    let before = db.pending_events(100).unwrap();
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 0);
+    assert_eq!(db.pending_events(100).unwrap(), before);
+    assert_eq!(db.wakeup("u", &sid, "report").unwrap(), first);
+    let revised = db
+        .set_wakeup(
+            "u",
+            &sid,
+            &json!({
+                "key":"report","at":when(240),"expected_revision":1,"separate_run":true
+            }),
+        )
+        .unwrap();
+    assert_eq!(revised["revision"], 2);
+    expire(&db, "report");
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 0);
+    let cancellation = db
+        .set_wakeup(
+            "u",
+            &sid,
+            &json!({
+                "key":"report","at":null,"expected_revision":2,"separate_run":true
+            }),
+        )
+        .unwrap();
+    assert_eq!(cancellation["state"], "cancelled");
+    db.finish(&work, "completed", json!({})).unwrap();
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 0);
+    let replay = db.set_wakeup("u", &sid, &request).unwrap();
+    assert_eq!(replay["state"], "cancelled");
+    assert_eq!(replay["original_receipt"], first);
+}
+
+#[test]
+fn simultaneous_separate_reminders_and_inbox_each_get_their_own_input() {
+    let db = Store::open(":memory:").unwrap();
+    let (sid, _, original) = setup(&db);
+    db.bind_matter(
+        "u",
+        "reader",
+        &json!({
+            "matter_id":"report","session_id":sid,"title":"Report","goal":"Test"
+        }),
+    )
+    .unwrap();
+    for name in ["one", "two"] {
+        db.set_wakeup(
+            "u",
+            &sid,
+            &json!({"key":name,"at":when(120),"separate_run":true}),
+        )
+        .unwrap();
+        expire(&db, name);
+    }
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 0);
+    db.finish(&original, "completed", json!({})).unwrap();
+    for name in ["one", "two"] {
+        expire(&db, name);
+    }
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 1);
+    let first = db.claim("one", 60).unwrap().unwrap();
+    let first_key = field(&first.run["input"], "wakeup_key").unwrap();
+    let other = if first_key == "one" { "two" } else { "one" };
+    assert_eq!(first.run["input"]["separate_run"], true);
+    assert_eq!(db.wakeup("u", &sid, other).unwrap()["state"], "scheduled");
+
+    let msg = db
+        .post_event("u", json!({"type":"message","content":"later"}), None)
+        .unwrap();
+    let receipt = db
+        .post_matter_input(
+            "u",
+            "reader",
+            "report",
+            &json!({
+                "event_id":msg["id"],"attention":{"note":"check later"}
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(receipt["state"], "queued");
+    let pull = db
+        .record_call(
+            &first,
+            "tool_call",
+            json!({"tool_id":"pull_messages","arguments":{}}),
+        )
+        .unwrap();
+    assert!(matches!(
+        db.matter_tool(&first, field(&pull, "id").unwrap(), None),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(db.inbox_boundary(&first, 0, true).unwrap().1.is_empty());
+    assert!(matches!(
+        db.deliver(
+            "u",
+            field(&msg, "id").unwrap(),
+            json!({
+                "target":{"session_id":sid},"action":"add_input","run_id":first.run["id"]
+            }),
+            None
+        ),
+        Err(StoreError::Conflict(_))
+    ));
+    db.set_wakeup("u", &sid, &json!({"key":"ordinary","at":when(360)}))
+        .unwrap();
+    expire(&db, "ordinary");
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 0);
+    assert_eq!(
+        db.wakeup("u", &sid, "ordinary").unwrap()["state"],
+        "scheduled"
+    );
+    assert_eq!(
+        db.get("u", "run", field(&first.run, "id").unwrap())
+            .unwrap()["inputs"],
+        json!([first.run["input"]])
+    );
+    db.finish(&first, "completed", json!({})).unwrap();
+    // Admit the other timer directly so a slow test clock cannot change which
+    // of the now-ready ordinary/isolated requests is considered first.
+    expire(&db, other);
+    let pending = db.wakeup("u", &sid, other).unwrap();
+    assert!(
+        db.deliver_wakeup(field(&pending, "wakeup_id").unwrap(), 1, None)
+            .unwrap()
+    );
+    let second = db.claim("two", 60).unwrap().unwrap();
+    assert_ne!(second.run["id"], first.run["id"]);
+    assert_eq!(second.run["inputs"], json!([second.run["input"]]));
+    assert_eq!(second.run["input"]["wakeup_key"], other);
+    assert_eq!(second.run["session_id"], sid);
+    db.finish(&second, "completed", json!({})).unwrap();
+    assert_eq!(db.deliver_waiting_matters(None).unwrap(), 1);
+    let ordinary = db.claim("third", 60).unwrap().unwrap();
+    assert_eq!(ordinary.run["input"]["id"], msg["id"]);
+    expire(&db, "ordinary");
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 1);
+    assert_eq!(
+        db.wakeup("u", &sid, "ordinary").unwrap()["run_id"],
+        ordinary.run["id"]
+    );
+}

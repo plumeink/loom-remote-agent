@@ -226,8 +226,8 @@ impl Catalog {
             http.clone()
         };
         let catalog = Self {
+            host_tools: Arc::new(host_tools::HostTools::load(&home)?),
             home: Arc::new(home),
-            host_tools: Arc::new(host_tools::HostTools::load()?),
             builtin_limits: Arc::new(builtin_limits()?),
             models: Default::default(),
             http,

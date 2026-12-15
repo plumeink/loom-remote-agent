@@ -57,6 +57,9 @@ fn snapshot(m: &Value, owner: &str, position: i64) -> String {
     format!("{position}.{:x}", Sha256::digest(key.to_string()))
 }
 fn inspect(c: &Connection, m: &Value, run: &mut Value, args: &Value, pull: bool) -> Result<Value> {
+    if pull && crate::store::wakeup::single_input(run) {
+        return Err(conflict("this wakeup Run cannot pull additional inputs"));
+    }
     let owner = field(run, "owner")?;
     let agent = field(run, "agent_id")?;
     let mid = field(m, "matter_id")?;
@@ -165,6 +168,7 @@ impl Store {
             let owner=field(&w.run,"owner")?;
             let agent=field(&w.run,"agent_id")?;
             let rid=field(&w.run,"id")?;
+            if crate::store::wakeup::single_input(&run) {return Ok((run,vec![]));}
             let Some(m)=current(c,owner,sid)? else{return Ok((run,vec![]))};
             let mid=field(&m,"matter_id")?;
             if run["inbox_boundary"]["step"]==run["step"] {

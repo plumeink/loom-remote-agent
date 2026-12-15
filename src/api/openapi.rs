@@ -187,7 +187,7 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                 if method == "get" {
                     op["parameters"] = json!([{"name":"key","in":"query","required":true,"schema":{"type":"string"}}]);
                 } else {
-                    op["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":crate::store::Store::wakeup_schema()}}});
+                    op["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":crate::store::Store::wakeup_http_schema()}}});
                     op["responses"]["409"] = json!({"description":"Conflicting key, revision or state. Read the current wakeup before editing."});
                 }
                 op["summary"] = json!("One-time wakeup for the authenticated owner's Session");

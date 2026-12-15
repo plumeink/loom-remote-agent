@@ -1,6 +1,8 @@
 """A real harness, local host plugin and fixture model. No external dependencies."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import tempfile
 from threading import Thread
 import unittest
 
@@ -93,6 +95,28 @@ class HostTools(unittest.TestCase):
             "owner": "qa", "agent_id": "main", "session_id": self.sid, "run_id": self.rid,
             "tool_call_id": call["id"], "tool_id": "send_main_message", "arguments": {"text": "Hello"},
         })] * 2)
+
+    def test_large_file_registration_is_startup_only(self):
+        self.app.stop()
+        with tempfile.TemporaryDirectory(prefix="trusted-tools-") as root:
+            path = Path(root).resolve() / "host.json"
+            document = json.loads(self.app.env["LOOM_HOST_TOOLS_JSON"])
+            members = document[0]["tools"]
+            members.extend(dict(self.group[0], id=f"device.extra_{i:03}") for i in range(200))
+            raw = json.dumps(document, ensure_ascii=False)
+            self.assertGreater(len(raw.encode("utf-16-le")), 2 * 32767)
+            path.write_text(raw, encoding="utf8")
+            path.chmod(0o600)
+            self.app.env["LOOM_HOST_TOOLS_FILE"] = str(path)
+            with self.assertRaisesRegex(RuntimeError, "mutually exclusive"):
+                self.app.start()
+            del self.app.env["LOOM_HOST_TOOLS_JSON"]
+            self.app.start()
+        call = self.invoke(text="from file")
+        self.assertEqual(call["status"], "completed", call)
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn("trusted-tools-", json.dumps([call, self.provider.calls]))
+        self.assertNotIn("device.extra_000", json.dumps(self.api("GET", "agents/main/tools")))
 
     def test_progressive_direct_calls_and_worker_grants(self):
         self.api("PATCH", "agents/main", {"tools":[

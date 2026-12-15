@@ -409,6 +409,10 @@ pub(super) fn apply_delivery(
             delivery["run_id"] = json!(rid);
             if terminal(&run["status"]) {
                 delivery["run_status"] = run["status"].clone();
+            } else if action == "add_input" && super::wakeup::single_input(&run) {
+                return Err(StoreError::Conflict(
+                    "this wakeup Run accepts only its own input".into(),
+                ));
             } else if action == "add_input" && run["status"] == "waiting_delivery" {
                 return Err(StoreError::Conflict(
                     "final answer is already committed for delivery".into(),

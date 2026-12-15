@@ -1,4 +1,5 @@
 //! Explicit, owner-scoped host integrations. No URLs or credentials in snapshots.
+mod registration;
 use super::*;
 use reqwest::{Url, header::HeaderValue};
 use serde::Deserialize;
@@ -41,17 +42,20 @@ pub(crate) enum Outcome {
 }
 
 impl HostTools {
-    pub(super) fn load() -> R<Self> {
-        match std::env::var("LOOM_HOST_TOOLS_JSON") {
-            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
-            Ok(value) => Self::parse(&value, |name| std::env::var(name).ok()),
-            Err(_) => Err("invalid LOOM_HOST_TOOLS_JSON".into()),
+    pub(super) fn load(home: &Path) -> R<Self> {
+        match registration::read(
+            home,
+            std::env::var_os("LOOM_HOST_TOOLS_JSON"),
+            std::env::var_os("LOOM_HOST_TOOLS_FILE"),
+        )? {
+            None => Ok(Self::default()),
+            Some(value) => Self::parse(&value, |name| std::env::var(name).ok()),
         }
     }
 
     fn parse(value: &str, env: impl Fn(&str) -> Option<String>) -> R<Self> {
         let configs: Vec<Registration> =
-            serde_json::from_str(value).map_err(|_| "invalid LOOM_HOST_TOOLS_JSON registration")?;
+            serde_json::from_str(value).map_err(|_| "invalid host tool registration")?;
         let mut tools = BTreeMap::new();
         for config in configs {
             let url = Url::parse(&config.url).map_err(|_| "invalid host tool URL")?;

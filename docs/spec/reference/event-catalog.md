@@ -38,7 +38,7 @@
 | `session.configuration_updated` | [原生管理入口写入 Session 配置](../../../src/store/native/management/sessions.rs) | `session_id, agent_id, revision, previous_revision, principal, request` | 保留版本和请求依据。 |
 | `oi.message` | [定向发送](../../../src/store/native/management/sessions.rs) | `session_id, agent_id, content, principal` | 同事务创建 Delivery。 |
 | `run.control` | [会话控制](../../../src/store/delivery.rs) | `session_id, agent_id, run_id, action, reason, source_event_id?` | 保留控制动作及来源，按控制输入投递。 |
-| `wakeup.due` | [宿主计时](#wakeup-due) | `wakeup_id, wakeup_key, revision, due_at, agent_id, session_id, content` | 宿主已定向投递一次，订阅者按实际状态复核。 |
+| `wakeup.due` | [宿主计时](#wakeup-due) | `wakeup_id, wakeup_key, revision, due_at, separate_run, agent_id, session_id, content` | 宿主已定向投递一次，订阅者按实际状态复核。 |
 | `tool.delegated_result` | [委托调用结果归集](../../../src/store/native/delegation.rs) | `run_id, session_id, call_id, parent_id, status` | 关联父调用与子调用的状态。 |
 | `agent.system_prompt_updated` | Catalog 激活 Agent 修订，首次建立提示或有效文本变化；旧 HOME 缺提示头时可补记 | `agent_id:string, agent_revision:string, content:string, previous_event_id:string\|null` | Catalog 同事务更新提示头。新 Run 从提示头绑定。当前 Run [刷新指令](agent-management.md#refresh-context)后，实际采用它的 ModelCall 另以 `instruction_event_id` 引用该版本。 |
 | `run.system_prompt_updated` | 模型请求组装完毕，本轮有效 system 文本与上一份不同 | `run_id:string, session_id:string, agent_id:string, content:string, base_system_prompt_event_id:string\|null, previous_event_id:string\|null` | ModelCall 同事务引用该 Event。相同文本复用已有 ID。 |
@@ -95,7 +95,8 @@
 | `wakeup_id`、`wakeup_key` | string，各必有 | 持久唤醒资源 ID、调用方在 Agent 范围内设置的稳定 key。 |
 | `agent_id`、`session_id` | string，各必有 | 宿主登记时保存的接收 Agent 与目标 Session。 |
 | `matter_id` | string，可省略 | 预留给已绑定事项的路由，当前只绑定原 Session。 |
-| `revision` | integer，必有，从 1 起 | 与该资源 `set_wakeup.expected_revision` 相同的整数修订。 |
+| `revision` | integer，必有，从 1 起 | 本次生效的修订号，等于该次设置回执中的 `revision`。 |
+| `separate_run` | boolean，必有 | 仅宿主 HTTP 可启用。为真时，宿主在 Session 空闲后创建仅以此事件为输入的 Run。等待期间不发布到期事件。 |
 | `due_at` | string，必有 | 本次生效修订的预约时刻，RFC 3339 UTC，例如 `2026-12-08T13:00:00Z`；实际发布时刻读 created_at。 |
 | `content` | string，必有 | 当初登记时获准交给目标的提醒文本，可使用宿主默认文案。接收 Session 醒来后核对最新事项。 |
 
@@ -103,12 +104,12 @@
 {
   "id":"evt_due","event_id":"evt_due","owner":"team","created_at":1796734800,
   "source":"loom","type":"wakeup.due","wakeup_id":"wake_9","wakeup_key":"follow-up",
-  "agent_id":"research","session_id":"ses_1","revision":2,
+  "agent_id":"research","session_id":"ses_1","revision":2,"separate_run":false,
   "due_at":"2026-12-08T13:00:00Z","content":"检查约定的测试结果"
 }
 ```
 
-Agent 设置、改期、撤销与对应 `tool.result_received` 在同一事务提交。成功回执含 `wakeup_id:string, wakeup_key:string, revision:integer, state:"scheduled"|"cancelled", due_at:string|null, agent_id:string, session_id:string, reason:string`。撤销后的 due_at 为 null。重放时以当前状态为准，已投递的修订返回 `delivered` 和对应的事件、投递、运行标识。HTTP 调用直接读回资源。
+Agent 设置、改期、撤销与对应 `tool.result_received` 在同一事务提交。成功回执含 `wakeup_id:string, wakeup_key:string, revision:integer, state:"scheduled"|"cancelled", due_at:string|null, separate_run:boolean, agent_id:string, session_id:string, reason:string`。撤销后的 due_at 为 null。重放时以当前状态为准，已投递的修订返回 `delivered` 和对应的事件、投递、运行标识。HTTP 调用直接读回资源。
 
 <a id="one-inbox"></a>
 

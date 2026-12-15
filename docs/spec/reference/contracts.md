@@ -31,13 +31,15 @@
 
 部署者可用 `LOOM_ALLOWED_BUILTINS_JSON` 按账户限制内置工具。例如 `{"one":["set_matter_model","inbox_status","pull_messages"]}` 会从该账户的工具目录、工具集和实际调用中排除未列出的内置工具，包括默认自管理工具和 `events.search`。空数组关闭该账户的全部内置工具。未列出的账户按原授权运行。名单只设上限，Agent 仍需选用对应工具。宿主扩展、OI 服务与独立的运行控制项不在此名单内。
 
-所有执行副本在启动时加载同一份 `LOOM_HOST_TOOLS_JSON`。例如将环境变量设为下列 JSON，并在部署环境为 `HOST_API_SECRET` 设置对应凭证。
+所有执行副本在启动时加载同一份宿主工具目录。可直接用 `LOOM_HOST_TOOLS_JSON` 传入下列 JSON，或用 `LOOM_HOST_TOOLS_FILE` 指向内容相同的 UTF-8 文件。两个环境变量只能设置一个，同时出现即拒绝启动，空值也计入。两者都未设置时，宿主工具目录为空。凭证通过部署环境的 `HOST_API_SECRET` 单独提供。
 
 ```json
 [{"owner":"qa","url":"http://127.0.0.1:7840/internal/tools","token_env":"HOST_API_SECRET","tools":[
   {"id":"send_main_message","description":"发送已经确认的正文","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}
 ]}]
 ```
+
+工具较多时，文件可以避开 Windows 的单个环境变量长度限制。只在启动时读取一次，限制 1 MiB。文件须置于部署者控制的本机私有目录，使用 RA HOME 外的绝对路径，禁止放进可由 Agent 修改的工作区。拒绝上级路径、目录、符号链接和多重硬链接。Windows 仅接受固定本地磁盘或内存盘的常规盘符路径，拒绝重解析点、设备名和替代数据流。Unix 路径须由运行账户或 root 持有，不可向组和其他用户开放写权限，带粘滞位的临时父目录除外。建议启动器创建独立的临时目录并以 0600 写文件，等待 RA 就绪后即可清理，下次启动前重新生成。更新注册配置须重启各副本。
 
 只有 owner 相符且显式选择 `tools:[{"tool":"send_main_message"}]` 的 Agent 获得该工具。对模型沿用原函数名编码，如 `send_umain_umessage`。ToolCall 保留公开签名与修订，端点、凭证环境变量名及令牌均不进入目录。目标地址由部署者控制，跨机器使用 HTTPS。接收端须验证 Bearer 凭证、核对本端绑定的主体与用途，并以 ToolCall 标识幂等提交副作用和回执。
 
@@ -78,7 +80,7 @@ RA 每次派发都复核有效授权与运行租约，通过 POST 发送 `{owner
 
 目标 Session 的账户可通过 `POST /api/sessions/{id}/wakeups` 登记，并用 `GET /api/sessions/{id}/wakeups?key=report` 查当前状态。单独的来源令牌无此权限。运行时从当前 Run 取得身份与目标。请求体不接受外部指定 Agent、Session 或 owner。
 
-Agent 显式绑定 `{"tool":"set_wakeup"}` 后可用相同参数调用宿主工具，遵循原生工具名转义，模型收到 `set_uwakeup`。到期可能消耗新一轮模型额度，因此标准模板、`loom.daily` 和仅能自管工具的 Agent 均不会自动获权。管理员可在 `grants.tools` 显式授权该工具供 Agent 选用。解绑阻止以该工具发起后续登记，已生效的提醒仍需按原键撤销。
+Agent 显式绑定 `{"tool":"set_wakeup"}` 后可用下表参数调用宿主工具，遵循原生工具名转义，模型收到 `set_uwakeup`。到期可能消耗新一轮模型额度，因此标准模板、`loom.daily` 和仅能自管工具的 Agent 均不会自动获权。管理员可在 `grants.tools` 显式授权该工具供 Agent 选用。解绑阻止以该工具发起后续登记，已生效的提醒仍需按原键撤销。
 
 | 操作 | 请求体示例 | 规则 |
 | --- | --- | --- |
@@ -88,7 +90,11 @@ Agent 显式绑定 `{"tool":"set_wakeup"}` 后可用相同参数调用宿主工�
 
 宿主按 owner、Agent、键和前置修订核对请求。网络中断后重发相同请求会读回当前状态。若之后发生改期、撤销或投递，另附 `original_receipt` 供核对。旧修订提交不同设置返回 409，先读当前状态再决定。首次绑定的 Session 固定，其他 Session 无法接管此键。
 
-`scheduled` 代表已持久预约，`cancelled` 代表已撤销。worker 或 all 进程按数据库时间扫描，亚秒时间向上取整到秒。到期后宿主投递一次 [`wakeup.due`](event-catalog.md#wakeup-due)，`delivered` 回执提供 `event_id`、`delivery_id`、`run_id`。可接收输入的在途 Run 沿用现有追加规则，否则在原 Session 发起新 Run。需要等待其他工具、审批或用户答复的 Run 仍受原等待条件约束。Agent 应复核当前约定后再行动，交付是否完成另查实际操作回执。仅登记提醒不产生文档。
+`scheduled` 代表已持久预约，`cancelled` 代表已撤销。worker 或 all 进程按数据库时间扫描，亚秒时间向上取整到秒。到期后宿主投递一次 [`wakeup.due`](event-catalog.md#wakeup-due)，`delivered` 回执提供 `event_id`、`delivery_id`、`run_id`。默认追加到可接收输入的在途 Run，否则在原 Session 发起新 Run。需要等待其他工具、审批或用户答复的 Run 仍受原等待条件约束。Agent 应复核当前约定后再行动，交付是否完成另查实际操作回执。仅登记提醒不产生文档。
+
+宿主通过 HTTP 登记或改期时可额外传 `"separate_run":true`，例如需要按原消息核对权限的延迟答复。每次提交该字段默认值为 `false`，参与重放校验并写入回执。`set_wakeup` 工具不接受此字段。独立唤醒保留原 Session 历史，每个修订单独创建 Run，唯一新增输入是对应的 `wakeup.due`。到期时若 Session 仍有未结束的 Run，宿主保留 `scheduled`，短暂延后再检查。等待期间 `due_at` 和修订保持不变，仍可改期或撤销。
+
+独立 Run 运行期间，其他到期提醒和 Matter 收件等待后续投递，显式 `add_input` 与 `pull_messages` 返回冲突。控制操作仍可取消该 Run。调用方应核对回执、到期事件、目标 Run 的唯一输入和当前授权，再执行对外操作。
 
 ## 插件、工具与上下文
 

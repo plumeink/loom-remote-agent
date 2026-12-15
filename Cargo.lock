@@ -1048,6 +1048,7 @@ dependencies = [
  "redis",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -1057,6 +1058,7 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -12,6 +12,11 @@ fn invalid(message: &str) -> StoreError {
     StoreError::Invalid(message.into())
 }
 
+pub(super) fn single_input(run: &Value) -> bool {
+    let input = &run["input"];
+    input["source"] == "loom" && input["type"] == "wakeup.due" && input["separate_run"] == true
+}
+
 fn find(c: &Connection, owner: &str, agent: &str, key: &str) -> Result<Option<Value>> {
     let doc: Option<String> = c
         .query_row(
@@ -34,10 +39,20 @@ fn schedule(c: &Connection, owner: &str, sid: &str, request: &Value) -> Result<V
         .as_object()
         .ok_or_else(|| invalid("expected wakeup parameters"))?
         .keys()
-        .any(|k| !matches!(k.as_str(), "key" | "at" | "reason" | "expected_revision"))
+        .any(|k| {
+            !matches!(
+                k.as_str(),
+                "key" | "at" | "reason" | "expected_revision" | "separate_run"
+            )
+        })
     {
         return Err(invalid("unexpected wakeup field"));
     }
+    let separate = match request.get("separate_run") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        _ => return Err(invalid("separate_run must be boolean")),
+    };
     let expected = match request.get("expected_revision") {
         Some(v) => v
             .as_i64()
@@ -68,7 +83,7 @@ fn schedule(c: &Connection, owner: &str, sid: &str, request: &Value) -> Result<V
         None => "Recheck this reminder against the latest context.",
     };
     let due_at = at.map(|t| t.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-    let intent = json!({"session_id":sid, "at":due_at, "reason":reason});
+    let intent = json!({"session_id":sid, "at":due_at, "reason":reason,"separate_run":separate});
     let mut current = find(c, owner, agent, key)?.unwrap_or(Value::Null);
     if !current.is_null() && current["session_id"] != sid {
         return Err(StoreError::Conflict(
@@ -118,7 +133,7 @@ fn schedule(c: &Connection, owner: &str, sid: &str, request: &Value) -> Result<V
     let doc = json!({
         "wakeup_id":wid, "wakeup_key":key, "agent_id":agent, "session_id":sid,
         "revision":revision+1, "state":if at.is_some() {"scheduled"} else {"cancelled"},
-        "due_at":due_at, "reason":reason
+        "due_at":due_at, "reason":reason, "separate_run":separate
     });
     c.execute(
         "INSERT INTO wakeups(owner,agent,name,id,revision,due,doc)
@@ -147,6 +162,13 @@ impl Store {
         }})
     }
 
+    pub(crate) fn wakeup_http_schema() -> Value {
+        let mut schema = Self::wakeup_schema();
+        schema["properties"]["separate_run"] = json!({"type":"boolean","default":false,
+            "description":"Wait for the Session to be idle, then start a Run with this reminder as its only input."});
+        schema
+    }
+
     pub fn wakeup(&self, owner: &str, sid: &str, key: &str) -> Result<Value> {
         self.read(|c| {
             let session = load(c, owner, "session", sid)?;
@@ -173,6 +195,9 @@ impl Store {
             }
             if call["status"] != "pending" {
                 return Err(StoreError::Conflict("wakeup call is not pending".into()));
+            }
+            if call["arguments"].get("separate_run").is_some() {
+                return Err(invalid("separate_run is a host-only option"));
             }
             let receipt = schedule(c, owner, field(&run, "session_id")?, &call["arguments"])?;
             call["status"] = json!("completed");
@@ -230,10 +255,30 @@ impl Store {
                 return Ok(false);
             };
             let mut doc: Value = serde_json::from_str(&raw)?;
+            let separate = doc["separate_run"] == true;
+            let sid = field(&doc, "session_id")?;
+            // Check and admit in the same transaction. The indexed retry
+            // time can move without changing the promised time or revision.
+            // A normal timer must also wait while a single-input Run is live.
+            let blocked = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM objects WHERE owner=? AND kind='run' AND parent=?
+                 AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled')
+                 AND (?=1 OR (json_extract(doc,'$.input.type')='wakeup.due'
+                    AND CAST(json_extract(doc,'$.input.separate_run') AS TEXT) IN ('1','true'))))",
+                params![owner, sid, i64::from(separate)],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if blocked {
+                c.execute(
+                    "UPDATE wakeups SET due=unixepoch()+1 WHERE id=? AND revision=?",
+                    params![wid, rev],
+                )?;
+                return Ok(false);
+            }
             let body = json!({
                 "wakeup_id":wid,"wakeup_key":doc["wakeup_key"],"revision":rev,
                 "agent_id":doc["agent_id"],"session_id":doc["session_id"],
-                "due_at":doc["due_at"],"content":doc["reason"]
+                "due_at":doc["due_at"],"content":doc["reason"],"separate_run":separate
             });
             let event = emit(c, &owner, "wakeup.due", body)?;
             let target = json!({"session_id":doc["session_id"],"agent_id":doc["agent_id"]});
