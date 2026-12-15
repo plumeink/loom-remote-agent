@@ -70,6 +70,8 @@ Agent 配置、模型每轮看到的消息列表（message list）和 LLM loop �
 
 message list 是一次模型调用的输入。外部可以在从 Event 组装输入时选择材料、排序、编辑、分叉或复制。需要独立延续的历史可由官方 branch 插件创建新 Session。外部编辑的保存协议仍待细化。
 
+**原生音视频与换模型的目标。** 同一个 Agent 可以在不同 Session 中按任务选用不同能力。一次输入可保留文字、图片、音视频片段和工具结果的顺序与来源，按实际需要向获准模型提供原始材料。模型可直接结合画面与声音作判断。RA 能说明每次尝试实际交给模型哪部分材料、缺了什么。换模型或执行副本后，沿原 Session 的有效目标、授权、已执行动作与真实回执接手。供应方连接和模型内部状态可以丢弃。设备端持续观察和局部操作由获准的 OIApp 负责。[推理与恢复](../../../spec/architecture/runtime.md#multimodal) · [联验](../../../spec/goals/project.md#multimodal-tests)
+
 loom-harness 提供可组合的上下文与 Agent 管理能力。外部应用决定从工作区的哪些位置发现指令、哪些路径适用，再经 Event 投递材料，或由获准插件贡献 section。宿主按作用域、权限和本轮输入版本完成组装。工作区文件的发现规则由接入方管理。跨 Session 的个人记忆由接入方组织。独立的 outcome 验收插件留待后续评估。
 
 宿主可以在接近上下文预算前后台准备会话摘要，按覆盖范围复用或增量压缩。保留原事件，不能丢失正在等待的调用或活跃目标。[上下文压缩](../../../spec/architecture/runtime.md#活跃-goal-与上下文压缩)
@@ -133,6 +135,14 @@ harness 提供统一的 settings 注册与管理机制。插件包声明配置�
 换 worker 时，若外部服务可能已创建作业、首个受理回执却丢失，宿主按原 ToolCall 核实。只有外部服务保证同一有效键与原参数仍对应同一作业时才可重交。查询和安全重交均不可行时保留“结果待核实”，Goal 沿用此状态。[首个受理回执丢失的恢复与验收](../../../spec/reference/contracts.md#外部工具的恢复能力)
 
 [运行时序](../../../spec/architecture/runtime.md) · [跨部署时序](../../../spec/architecture/oi-integration.md)
+
+### 持续参与一项活动（目标）
+
+工作 Agent 的 Session 可以延续很多次交办。接入方通过原交办说明行动意图、已给的裁量和需要一起决定的部分，随时收窄或调整。RA 让承办者按最新有效要求观察、判断、经 OI 操作、核对效果，必要时等待答复。同一 Session 换模型或执行副本后，仍要知道哪些输入已发、哪些结果未知、哪些事已留给别人。它无需长期占住一个 worker。一次 Run 仍只对本次交办负责。
+
+**从一次交办到能再用的方法。** 承办者可以从实际失败中提出“看错了什么、没做好哪一步”，自己或委托获准的编程 Agent 用 Code Mode 写出观察和操作程序。作者、使用者可以用不同的模型和 Session。RA 能交给下一位承办者本次问题、可用证据、程序修订与真实结果，不传递作者的权限。高频感知与及时停止留在设备端。[跨 Session 复用](../../../spec/architecture/runtime.md#program-reuse) · [魔兽世界联验](../../../spec/goals/project.md#program-trial)
+
+[持续参与与及时改口](../../../spec/architecture/runtime.md#continuous-session) · [同玩 MC 盖桥验收](../../../spec/goals/project.md#continuous-session-tests)
 
 ### 普通交办与 Goal 续跑
 

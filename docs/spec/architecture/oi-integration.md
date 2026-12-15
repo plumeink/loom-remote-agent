@@ -200,6 +200,16 @@ sequenceDiagram
 - **续跑。** RA 在收件事务内写原调用、历史及本地运行事件，提交后才确认传输。沿用[等待与回执检查](../../../src/store/work.rs)，`runtime` 消费 `tool.result_received` 及 Run 进入等待时都检查同一批调用。整组条件满足才恢复原 Run 一次。已取消的 Run 可核对迟到结果，不因该结果恢复执行。
 - **故障。** 可证未派发时按原键和期限接续。若可能已执行，向原 OIS 核对。无法确认则保留 `unknown`，不换协议、换实例或新建请求重做。旧 OIS 可在发起前选定兼容 HTTP 路径。原生路径与 HTTP 不能对同一操作各发一次。
 
+<a id="model-use"></a>
+
+### 对话推理和单次模型请求
+
+[RA 模型客户端](../../../src/context/model.rs)按路由直连模型端点，宿主负责上下文、流式回复和工具循环。规则或应用只需一次受限推理时，目标是调用已授权的 [`model-use` 成员](https://github.com/wyw-ai/loom-oi-apps/blob/main/docs/spec/reference/model-use.md)，无需启动 Run 或取得网关管理权。RA 经工具调用它时按原 ToolCall 收件，不另开推理 API。
+
+**One 管理预算时的对接目标，待联验。** RA 对自己的模型请求负责，受托执行单次推理的 App 对它发出的请求负责。执行方固定逻辑 `request_id`，与 Core 请求分开关联。每次实际上游尝试有独立 `attempt_id`，发出前向 [One](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/resources-and-models.md#magpie) 核准身份、用途、来源、路由修订和额度。核准重送沿用原尝试。真实重试或切换来源重新核准，无法锁定预留账户或排除未批准的回退就等待或改选获准路线。
+
+每次尝试按可验证的网关标识回填实际模型、来源、计量和结果。RA 保存工具回执与尝试的关联，One 按尝试核销一次。并发时不能用 Session 最后一次路由归账。可能已消耗但回执不明时保留待核对项，先对账再决定能否重发。Run 已取消也要核销迟到用量。
+
 <a id="code-mode"></a>
 
 ## Code Mode 如何组合本轮工具
@@ -303,6 +313,14 @@ sequenceDiagram
 **与 Chat 和 One 的分工。** Chat 维护消息、参与关系与获准的通知，接入方决定是否交办到 RA。Scope、消息作者和 RA 私有 Session 各有独立身份。同一条消息的重投不能制造第二次交办，回复目标与代表权按发送时的授权复核。[Chat 目标契约](https://github.com/wyw-ai/loom-chat/blob/main/docs/spec/README.md#identity)
 
 One 规划的 Matter 插件需要优先按可信回复归属定位，再由空闲 Matter 接待未归类来信。静默入队、标记、领取、转交和重建上下文属于[待实现的宿主扩展](../reference/event-catalog.md#one-inbox)。按场合选到 Session 只解决现有入口的定位问题，不能当作这些能力已通过验收。
+
+<a id="one-handoff"></a>
+
+### One 按原事项接手（目标，待联验）
+
+**持续参与中的协作。** One 在原 Matter 决定谁接手、何时需要商量和怎样调整行动意图。工作 Agent 沿原 Loom 消息发回进度、建议或问题，经授权只附需要的现场引用。原 Run 活跃时，按授权补充输入或控制动作。原 Run 已结束时，回报可以只供查阅，有新交办才在承办 Session 开后续 Run。旧答复只作为相应修订的记录。RA 不解释“积极探索”“准备收尾”等意图的业务含义。涉及设备的派发按[持续参与约定](runtime.md#continuous-session)核对。
+
+**把经验用于事件判断。** 经授权的作者可以把稳定的判断方法写成已测试的 [Code Mode 程序](#code-mode)，供 [OI 规则引擎](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/rule-engine.md)按固定修订消费事件。程序只按规则契约提出处理建议。规则引擎按获准订阅和允许的去向正式投递。需要 Agent 判断时再经原入口交办。程序不能凭作者的 Session 获得设备控制权或恢复已暂停的动作。
 
 ## 共用 Core 时的兼容边界
 
