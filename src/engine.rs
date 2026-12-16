@@ -339,8 +339,8 @@ pub fn store_parts(app: &App, call: &Value, mut value: Value) -> Result<Value> {
     }
     Ok(value)
 }
-pub async fn worker(app: App, id: String) {
-    loop {
+pub async fn worker(app: App, id: String, draining: tokio::sync::watch::Receiver<bool>) {
+    while !*draining.borrow() {
         match app.db.claim(&id, app.cfg.lease_seconds) {
             Ok(Some(work)) => {
                 let renewal = async {

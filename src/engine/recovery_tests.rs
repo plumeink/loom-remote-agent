@@ -111,7 +111,12 @@ async fn recover_initial_tool_registration(first_child_registered: bool) {
     };
     // No old VM, in-memory App, control input, tool receipt or forced database update survives.
     let app = open_app(home.path(), &endpoint);
-    let next = tokio::spawn(worker(app.clone(), "worker-after-interruption".into()));
+    let (stop, draining) = tokio::sync::watch::channel(false);
+    let next = tokio::spawn(worker(
+        app.clone(),
+        "worker-after-interruption".into(),
+        draining,
+    ));
     let finished = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let run = app.db.get("u", "run", &run_id).unwrap();
@@ -126,7 +131,11 @@ async fn recover_initial_tool_registration(first_child_registered: bool) {
     })
     .await
     .expect("new worker did not settle the interrupted step");
-    next.abort();
+    stop.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("worker kept claiming after shutdown")
+        .unwrap();
     server.abort();
     assert_eq!(finished["status"], "completed", "{finished}");
     let calls = objects(&app.db.list("u", "tool_call", Some(&run_id)).unwrap());

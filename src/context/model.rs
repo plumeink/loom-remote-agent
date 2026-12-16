@@ -217,7 +217,7 @@ pub async fn complete_streaming(
         payload["response_format"] = format.clone();
     }
     let mut request = http
-        .post(url)
+        .post(url.clone())
         .timeout(Duration::from_secs(120))
         .header(
             reqwest::header::ACCEPT,
@@ -231,11 +231,25 @@ pub async fn complete_streaming(
             .ok_or_else(|| ModelError::invalid("model credential is not configured"))?;
         request = request.bearer_auth(key);
     }
-    let meter = meter::Meter::open(http, attempt.scope, &route.model).await?;
+    let meter = meter::Meter::open(
+        http,
+        attempt.scope,
+        &route.model,
+        &url,
+        route.api_key_env.as_deref(),
+    )
+    .await?;
     let mut released = false;
-    let result = send_request(request, on_text, &mut released).await;
+    let mut receipt = meter::Receipt::default();
+    let result = send_request(
+        request,
+        on_text,
+        &mut released,
+        meter.as_ref().map(|_| &mut receipt),
+    )
+    .await;
     if let Some(meter) = meter {
-        meter.settle(http, &result, released).await?;
+        meter.settle(http, &result, released, &receipt).await?;
     }
     result
 }
@@ -244,6 +258,7 @@ async fn send_request(
     request: reqwest::RequestBuilder,
     mut on_text: impl FnMut(&str),
     released: &mut bool,
+    receipt: Option<&mut meter::Receipt>,
 ) -> Result<ModelReply, ModelError> {
     let mut timing = ModelTiming {
         request_started_us: chrono::Utc::now().timestamp_micros(),
@@ -283,12 +298,15 @@ async fn send_request(
         .and_then(|v| v.split(';').next())
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
     if is_stream {
-        return stream::receive(response, timing, on_text).await;
+        return stream::receive(response, timing, on_text, receipt).await;
     }
     let body: Value = response
         .json()
         .await
         .map_err(|_| ModelError::invalid("invalid model response JSON"))?;
+    if let Some(r) = receipt {
+        r.observe(&body["id"]);
+    }
     let now = chrono::Utc::now().timestamp_micros();
     let message = &body["choices"][0]["message"];
     timing.first_content_us = message["content"]

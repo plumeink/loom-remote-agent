@@ -71,7 +71,8 @@ fn fragment<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>, ModelEr
 }
 
 #[derive(Default)]
-struct Choice {
+struct Choice<'a> {
+    receipt: Option<&'a mut super::meter::Receipt>,
     content: Option<String>,
     forwarded: usize,
     blocked: bool,
@@ -81,7 +82,7 @@ struct Choice {
     usage: Value,
 }
 
-impl Choice {
+impl Choice<'_> {
     fn ingest(
         &mut self,
         kind: &str,
@@ -101,6 +102,9 @@ impl Choice {
         }
         let chunk: Value = serde_json::from_str(data)
             .map_err(|_| ModelError::invalid("invalid model stream JSON"))?;
+        if let Some(r) = &mut self.receipt {
+            r.observe(&chunk["id"]);
+        }
         if !chunk["error"].is_null() {
             return Err(ModelError::invalid(
                 "model provider reported a stream error",
@@ -225,9 +229,13 @@ pub(super) async fn receive(
     mut response: reqwest::Response,
     mut timing: ModelTiming,
     mut on_text: impl FnMut(&str),
+    receipt: Option<&mut super::meter::Receipt>,
 ) -> Result<ModelReply, ModelError> {
     let mut decoder = SseDecoder::default();
-    let mut choice = Choice::default();
+    let mut choice = Choice {
+        receipt,
+        ..Choice::default()
+    };
     loop {
         let bytes = response
             .chunk()
@@ -438,7 +446,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut text = String::new();
-            let err = receive(response, timing(), |part| text.push_str(part))
+            let err = receive(response, timing(), |part| text.push_str(part), None)
                 .await
                 .unwrap_err();
             assert_eq!(text, expected_text);

@@ -13,6 +13,22 @@ use anyhow::Result;
 use config::{Config, EventBusConfig};
 use std::{sync::Arc, time::Duration};
 
+// Compose uses SIGTERM. Keep the bus, lease renewals and meter client alive
+// until the current step has reached its durable boundary.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[derive(Clone)]
 pub struct App {
     cfg: Arc<Config>,
@@ -67,27 +83,54 @@ async fn main() -> Result<()> {
     );
     let _plugins =
         bus::spawn_plugin_bus(app.db.clone(), bus, instance.clone(), app.catalog.clone());
+    let (stop, draining) = tokio::sync::watch::channel(false);
+    let mut steps = tokio::task::JoinSet::new();
     if cfg.role != "api" {
         tokio::spawn(dispatch::wakeup_pump(app.clone()));
         tokio::spawn(dispatch::pump(app.clone(), dispatch::retry_schedule()?));
         for i in 0..cfg.workers {
-            tokio::spawn(engine::worker(app.clone(), format!("{instance}-{i}")));
+            steps.spawn(engine::worker(
+                app.clone(),
+                format!("{instance}-{i}"),
+                draining.clone(),
+            ));
         }
     }
-    if cfg.role != "worker" {
+    let mut server = if cfg.role != "worker" {
         if let Err(error) = api::oi_connect::bootstrap_local(&app).await {
             eprintln!("Local OIS workspace setup failed: {error}");
         }
         tokio::spawn(app.catalog.clone().sync_oi_instances());
         let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
         println!("loom-harness listening on {}", listener.local_addr()?);
-        axum::serve(listener, api::router(app))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
+        let mut shutdown = draining.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, api::router(app))
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.wait_for(|value| *value).await;
+                })
+                .await
+        })
     } else {
-        tokio::signal::ctrl_c().await?;
+        tokio::spawn(async move {
+            let mut shutdown = draining;
+            let _ = shutdown.wait_for(|value| *value).await;
+            Ok(())
+        })
+    };
+    tokio::select! {
+        result = &mut server => return Ok(result??),
+        result = shutdown_signal() => result?,
+    }
+    stop.send_replace(true);
+    // Do not release a busy lease or re-admit an uncertain provider call.
+    // If the orchestrator enforces a deadline, normal crash recovery applies.
+    while let Some(done) = steps.join_next().await {
+        done?;
+    }
+    // Long-lived WebUI event streams can reconnect to the other replica.
+    if let Ok(result) = tokio::time::timeout(Duration::from_secs(3), server).await {
+        result??;
     }
     Ok(())
 }
