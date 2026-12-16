@@ -909,7 +909,13 @@ async fn suggestion(app: &App, who: &Identity, s: &str, body: &Value) -> ApiResu
         std::time::Duration::from_millis(access["timeout_ms"].as_u64().unwrap_or(15000).min(60000));
     let sample = tokio::time::timeout(
         timeout,
-        context::suggest(&app.http, &route, &messages, prompt),
+        context::suggest(
+            &app.http,
+            &route,
+            &messages,
+            prompt,
+            json!({"owner":owner,"session":s,"call":sample_id,"number":0,"kind":"suggestion"}),
+        ),
     )
     .await
     .ok()

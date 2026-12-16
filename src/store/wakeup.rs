@@ -29,6 +29,7 @@ fn find(c: &Connection, owner: &str, agent: &str, key: &str) -> Result<Option<Va
 }
 
 fn schedule(c: &Connection, owner: &str, sid: &str, request: &Value) -> Result<Value> {
+    super::matter::ensure_current(c, owner, sid)?;
     let session = load(c, owner, "session", sid)?;
     let agent = field(&session, "agent_id")?;
     let key = field(request, "key")?;

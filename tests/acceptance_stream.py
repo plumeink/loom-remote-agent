@@ -80,7 +80,80 @@ class ProtocolModel(BaseHTTPRequestHandler):
                                          "usage": {"total_tokens": 11}}).encode())
 
 
+class ArgumentsModel(BaseHTTPRequestHandler):
+    """A silent or visible malformed batch, then a buffered retry if allowed."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.server.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        attempt = len(self.server.requests)
+        self.send_response(200)
+        calls = [
+            dict(id="prefix", type="function", function=dict(name="code_exec", arguments='{"code":"return 17"}')),
+            dict(id="bad", type="function", function=dict(name="code_exec", arguments='{"code":"lost-json')),
+        ]
+        if attempt == 1:
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            delta = {"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]}
+            if self.server.mode == "visible":
+                delta["content"] = "progress"
+            chunk = {"choices": [{"delta": delta, "finish_reason": "tool_calls"}], "usage": {"total_tokens": 7}}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            return
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if attempt == 2:
+            if self.server.mode == "repair":
+                calls = [dict(id="fresh", type="function", function=dict(name="code_exec", arguments='{"code":"return 42"}'))]
+            message = {"role": "assistant", "tool_calls": calls, "content": None}
+            reason = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": "done"}
+            reason = "stop"
+        self.wfile.write(json.dumps({"choices": [{"message": message, "finish_reason": reason}],
+                                     "usage": {"total_tokens": 11}}).encode())
+
+
 class RunStream(unittest.TestCase):
+    def test_bad_tool_arguments_discard_whole_batch_and_only_retry_before_output(self):
+        for mode, requests in (("repair", 3), ("repeated", 2), ("visible", 1)):
+            with self.subTest(mode=mode), ThreadingHTTPServer(("127.0.0.1", 0), ArgumentsModel) as server:
+                server.requests, server.mode = [], mode
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                route = {"model": "deepseek-fixture", "base_url": f"http://127.0.0.1:{server.server_port}"}
+                try:
+                    with Instance(env={"LOOM_MODEL_ROUTES": json.dumps({"fixture": route})}) as app:
+                        app.api("POST", "agents", {"id": "reader", "model": {"default": "fixture"}})
+                        sid = app.api("POST", "sessions", {"agent_id": "reader"})["id"]
+                        rid = app.send(sid, "test")["run_id"]
+                        run = app.wait(rid, timeout=10)
+                        self.assertEqual(len(server.requests), requests)
+                        if mode != "visible":
+                            self.assertEqual(server.requests[0], server.requests[1])
+                        actions = app.api("GET", f"runs/{rid}/tool-calls")
+                        history = app.api("GET", f"sessions/{sid}/context/items")
+                        public = json.dumps([run, actions, history, server.requests])
+                        self.assertNotIn("lost-json", public)
+                        self.assertNotIn("return 17", public)
+                        if mode != "visible":
+                            rejected, = [c for c in app.api("GET", f"runs/{rid}/model-calls") if c.get("protocol_errors")]
+                            self.assertEqual(rejected["retry_count"], 1)
+                            self.assertEqual(len(rejected["protocol_errors"]), 1 if mode == "repair" else 2)
+                            usage = app.api("GET", f"runs/{rid}/usage")
+                            self.assertEqual(usage["tokens"]["total"], 7 + 11 * (requests - 1))
+                        if mode == "repair":
+                            self.assertEqual(run["output"], "done")
+                            self.assertEqual(len(actions), 1)
+                            self.assertIn("return 42", json.dumps(actions))
+                        else:
+                            self.assertEqual(run["status"], "failed")
+                            self.assertEqual(actions, [])
+                finally:
+                    server.shutdown()
+
     def test_protocol_markup_never_reaches_stream_history_or_dispatch(self):
         for recovery in (True, False):
             with self.subTest(recovery=recovery), ThreadingHTTPServer(("127.0.0.1", 0), ProtocolModel) as server:

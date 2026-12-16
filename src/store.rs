@@ -396,6 +396,10 @@ impl Store {
               owner TEXT NOT NULL,agent TEXT NOT NULL,mid TEXT NOT NULL,sid TEXT NOT NULL,
               position_id INTEGER NOT NULL DEFAULT 0,doc TEXT NOT NULL,
               PRIMARY KEY(owner,agent,mid),UNIQUE(owner,sid));
+            CREATE TABLE IF NOT EXISTS matter_handoffs(
+              owner TEXT NOT NULL,agent TEXT NOT NULL,mid TEXT NOT NULL,revision BIGINT NOT NULL,
+              previous_sid TEXT NOT NULL,next_sid TEXT NOT NULL,
+              PRIMARY KEY(owner,previous_sid),UNIQUE(owner,agent,mid,revision));
             CREATE TABLE IF NOT EXISTS matter_inbox(
               owner TEXT NOT NULL,agent TEXT NOT NULL,mid TEXT NOT NULL,eid TEXT NOT NULL,
               ordinal INTEGER NOT NULL,stamp INTEGER NOT NULL,marked INTEGER NOT NULL DEFAULT 0,

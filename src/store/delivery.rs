@@ -304,6 +304,9 @@ pub(super) fn apply_delivery(
         return Err(StoreError::Invalid("agent does not match session".into()));
     }
     if let Some(s) = sid {
+        if matches!(action, "attach" | "start_run" | "add_input") {
+            super::matter::ensure_current(c, owner, s)?;
+        }
         delivery["session_id"] = json!(s)
     }
     match action {

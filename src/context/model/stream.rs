@@ -354,6 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn rejected_tool_batches_can_only_retry_after_a_silent_completed_attempt() {
+        for (arguments, finish, content, retry) in [
+            ("", "tool_calls", None, true),
+            ("{\"key\":", "tool_calls", Some(""), true),
+            ("[1]", "tool_calls", None, true),
+            ("not json", "tool_calls", Some("working"), false),
+            ("{\"key\":", "length", None, false),
+            ("{\"key\":", "stop", None, false),
+        ] {
+            let mut c = Choice::default();
+            let mut t = timing();
+            let mut visible = String::new();
+            let frame = json!({"choices":[{"finish_reason":finish,"delta":{
+                "content":content, "reasoning_content":"provider-only",
+                "tool_calls":[
+                    {"index":0,"id":"ok","function":{"name":"write","arguments":"{}"}},
+                    {"index":1,"id":"bad","function":{"name":"send","arguments":arguments}}
+                ]
+            }}]})
+            .to_string();
+            c.ingest("", &frame, 10, &mut t, &mut |s| visible.push_str(s))
+                .unwrap();
+            let error = c.finish(t).unwrap_err();
+            assert_eq!(visible, content.unwrap_or_default());
+            assert_eq!(error.rejected_response.is_some(), retry, "{frame}");
+            assert!(!error.retryable); // not a transport retry or a route fallback
+        }
+    }
+
+    #[test]
     fn reconstructs_interleaved_tool_calls_in_index_order() {
         let mut c = Choice::default();
         let mut t = timing();

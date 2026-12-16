@@ -10,7 +10,7 @@ use crate::App;
 use anyhow::{Context, ensure};
 use loom_core::{
     journal::{Journal, Progress},
-    wire::{Envelope, Peer},
+    wire::{ActorRef, Envelope, InvocationContext, Peer},
 };
 use loom_oic_sdk::{
     Publication,
@@ -18,6 +18,19 @@ use loom_oic_sdk::{
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
+
+// The deploying RA is the issuer. Owner and Agent are independent identifiers:
+// use canonical, unpadded components rather than concatenating display names.
+fn workspace_invocation(deployment: String, run: &Value) -> Result<InvocationContext> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let owner = URL_SAFE_NO_PAD.encode(field(run, "owner")?);
+    let agent = URL_SAFE_NO_PAD.encode(field(run, "agent_id")?);
+    Ok(InvocationContext {
+        caller: ActorRef::new(deployment, format!("ra.{owner}.{agent}")).map_err(map_err)?,
+        on_behalf_of: None,
+        initiator: None,
+    })
+}
 
 #[derive(Clone, Deserialize, PartialEq)]
 pub(crate) struct Endpoint {
@@ -392,6 +405,10 @@ impl Store {
     ) -> Result<()> {
         // Bind the trusted calling Agent outside the model's arguments. This
         // includes Code Mode children, which always return to RA for dispatch.
+        if tracking["binding"]["managed"]["directory_policy"]["mode"] == "per_subject" {
+            body["invocation"] = json!(workspace_invocation(self.instance_id()?, &w.run)?);
+            body["session_id"] = json!(field(&w.run, "session_id")?);
+        }
         if matches!(
             body["expected_source"]["app"].as_str(),
             Some("remote-agent" | "ra-home")

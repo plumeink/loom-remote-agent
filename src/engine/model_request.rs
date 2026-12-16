@@ -38,7 +38,10 @@ pub(super) async fn complete(
             messages,
             tools,
             None,
-            call.get("inference"),
+            crate::context::ModelAttempt {
+                scope: crate::context::ModelAttempt::identity(&work.run, call_id, retries, "model"),
+                inference: call.get("inference"),
+            },
             |text| {
                 if stream_error.is_none() {
                     stream_error = stream.push(text).err();

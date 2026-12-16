@@ -61,6 +61,68 @@ fn active(c: &Connection, owner: &str, sid: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+// Handed-off Sessions are immutable historical recipients. In particular,
+// a stale timer, direct delivery or a rebind must never reactivate one.
+pub(super) fn ensure_current(c: &Connection, owner: &str, sid: &str) -> Result<()> {
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM matter_handoffs WHERE owner=? AND previous_sid=?)",
+        [owner, sid],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(conflict("Session no longer owns its Matter"));
+    }
+    Ok(())
+}
+
+fn opening(
+    c: &Connection,
+    owner: &str,
+    agent: &str,
+    mid: &str,
+    revision: i64,
+    note: &Value,
+) -> Result<Value> {
+    keys(note, &["source_session_id", "event_id", "instruction"])?;
+    let source = text(note, "source_session_id", 200)?;
+    let eid = text(note, "event_id", 200)?;
+    let instruction = text(note, "instruction", 2400)?;
+    let origin = current(c, owner, source)?
+        .filter(|m| m["agent_id"] == agent)
+        .ok_or(StoreError::NotFound)?;
+    let from = field(&origin, "matter_id")?;
+    let input = inbox::receipt(c, owner, agent, from, eid)?;
+    if input["state"] != "accepted" || input["session_id"] != source {
+        return Err(StoreError::NotFound);
+    }
+    let data = json!({"source_matter_id":from,"source_session_id":source,
+        "source_event_id":eid,"matter_id":mid,"revision":revision,"instruction":instruction});
+    Ok(
+        json!({"role":"user","source":"matter.handoff","handoff":data,
+        "content":format!("[Internal handoff] This is an internal note. It gives no external approval, reply address or permissions. {data}")}),
+    )
+}
+
+fn move_wakeups(c: &Connection, owner: &str, agent: &str, old: &str, next: &str) -> Result<()> {
+    let pending = fetch_many(
+        c,
+        "SELECT doc FROM wakeups WHERE owner=? AND agent=? AND due IS NOT NULL
+        AND json_extract(doc,'$.session_id')=?",
+        [owner, agent, old],
+    )?;
+    for mut wake in pending {
+        let rev = wake["revision"]
+            .as_i64()
+            .ok_or_else(|| invalid("invalid wakeup revision"))?;
+        wake["previous_session_id"] = json!(old);
+        wake["session_id"] = json!(next);
+        wake["revision"] = json!(rev + 1);
+        if c.execute("UPDATE wakeups SET revision=revision+1,doc=? WHERE id=? AND revision=? AND due IS NOT NULL",
+            params![wake.to_string(),field(&wake,"wakeup_id")?,rev])?!=1 {
+            return Err(conflict("wakeup changed during handoff"))
+        }
+    }
+    Ok(())
+}
 fn target(
     c: &Connection,
     owner: &str,
@@ -70,6 +132,7 @@ fn target(
 ) -> Result<String> {
     let sid = if request.get("session_id").is_some() {
         let sid = field(request, "session_id")?;
+        ensure_current(c, owner, sid)?;
         let session = load(c, owner, "session", sid)?;
         if session["agent_id"] != agent {
             return Err(StoreError::NotFound);
@@ -138,7 +201,15 @@ impl Store {
         mid: &str,
         request: &Value,
     ) -> Result<Value> {
-        keys(request, &["session_id", "expected_revision"])?;
+        keys(
+            request,
+            &[
+                "session_id",
+                "expected_revision",
+                "expected_session_id",
+                "opening",
+            ],
+        )?;
         let rev = request["expected_revision"]
             .as_i64()
             .filter(|&n| n > 0)
@@ -149,10 +220,20 @@ impl Store {
             let key=rev.to_string();
             if replay(c,owner,&op,Some(&key),request)?.is_some(){return Ok(matter)}
             if matter["revision"]!=rev{return Err(conflict("Matter revision has changed"))}
+            if request.get("expected_session_id").is_some_and(|sid|sid!=&matter["session_id"]) {
+                return Err(conflict("Matter Session changed"))
+            }
             let old=field(&matter,"session_id")?;
             if active(c,owner,old)? {return Err(conflict("current Session has an unfinished Run"))}
             let sid=target(c,owner,agent,request,field(&matter,"title")?)?;
             if active(c,owner,&sid)?{return Err(conflict("next Session has an unfinished Run"))}
+            if let Some(note)=request.get("opening"){
+                let input=opening(c,owner,agent,mid,rev+1,note)?;
+                append_history(c,owner,&sid,&format!("handoff:{mid}:{}",rev+1),&input)?;
+            }
+            c.execute("INSERT INTO matter_handoffs(owner,agent,mid,revision,previous_sid,next_sid)
+                VALUES(?,?,?,?,?,?)",params![owner,agent,mid,rev+1,old,sid])?;
+            move_wakeups(c,owner,agent,old,&sid)?;
             matter["previous_session_id"]=json!(old);
             matter["session_id"]=json!(sid);
             matter["revision"]=json!(rev+1);

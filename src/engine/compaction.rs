@@ -260,7 +260,8 @@ async fn run(
         cid,
         json!({"provider_attempts":attempts}),
     )?;
-    let patch = summarize(app, &provider.route(), &call, input, replaced, limit).await;
+    let scope = context::ModelAttempt::identity(&w.run, cid, 0, "compaction");
+    let patch = summarize(app, &provider.route(), &call, input, replaced, limit, scope).await;
     let saved = app.db.update_call(w, "compaction_call", cid, patch)?;
     if saved["status"] != "completed" {
         bail!("{}", saved["error"].as_str().unwrap_or("compaction failed"));
@@ -275,8 +276,9 @@ async fn summarize(
     input: &[Value; 2],
     replaced: usize,
     limit: usize,
+    scope: Value,
 ) -> Value {
-    let reply = match context::complete(&app.http, route, input, &[], None).await {
+    let reply = match context::complete(&app.http, route, input, &[], scope).await {
         Ok(reply) => reply,
         Err(error) => return json!({"status":"failed","error":error.to_string()}),
     };
@@ -323,6 +325,12 @@ impl Background {
         };
         let app = app.clone();
         let route = provider.route();
+        let scope = context::ModelAttempt::identity(
+            &work.run,
+            claim["id"].as_str().unwrap_or_default(),
+            0,
+            "compaction",
+        );
         tokio::spawn(async move {
             let _permit = permit;
             let limit = claim["ctx_snapshot"]["limit_bytes"]
@@ -335,6 +343,7 @@ impl Background {
                 &self.input,
                 self.replaced_bytes,
                 limit,
+                scope,
             )
             .await;
             if patch["status"] == "completed"

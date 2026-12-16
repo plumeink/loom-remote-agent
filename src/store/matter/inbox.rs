@@ -64,6 +64,8 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
             "instruction",
             "attention",
             "evidence_refs",
+            "expected_revision",
+            "expected_session_id",
         ],
     )?;
     let (agent, mid, sid) = parts(m)?;
@@ -119,6 +121,16 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
         if entry["source_session_id"] != request["source_session_id"] {
             return Err(conflict("source Session mismatch"));
         }
+        if request.get("expected_revision").is_some()
+            && instruction.is_some()
+            && (entry["instruction"] != request["instruction"]
+                || entry["evidence_refs"]
+                    != request.get("evidence_refs").cloned().unwrap_or(json!([])))
+        {
+            return Err(conflict(
+                "the transfer was already bound to a different instruction",
+            ));
+        }
         // A later notification never replaces content or transfers an accepted item again.
         if marked && entry["state"] == "queued" && entry.get("attention").is_none() {
             let stamp = advance(c, owner, agent, mid)?;
@@ -129,6 +141,21 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
                 params![stamp,entry.to_string(),owner,agent,mid,eid])?;
         }
         return Ok(());
+    }
+    if request
+        .get("expected_revision")
+        .is_some_and(|expected| expected != &m["revision"])
+    {
+        return Err(conflict("Matter revision has changed"));
+    }
+    if request
+        .get("expected_session_id")
+        .is_some_and(|expected| expected != &m["session_id"])
+    {
+        return Err(conflict("Matter Session changed"));
+    }
+    if let Some(source) = request["source_session_id"].as_str() {
+        ensure_current(c, owner, source)?;
     }
     let ordinal: i64 = c.query_row(
         "SELECT COALESCE(MAX(ordinal),0)+1 FROM matter_inbox WHERE owner=? AND agent=? AND mid=?",

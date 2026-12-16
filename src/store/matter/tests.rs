@@ -172,6 +172,67 @@ fn handoff_is_atomic_and_accepted_deliveries_never_move() {
     assert!(db.claim("worker", 60).unwrap().is_none());
 }
 #[test]
+fn handoff_moves_unfired_reminders_and_revokes_the_old_session() {
+    let db = Store::open(":memory:").unwrap();
+    let (sid, _, w) = setup(&db);
+    link(&db, &sid);
+    db.finish(&w, "completed", json!({})).unwrap();
+    let entry = send(&db, "secret note", false);
+    let next = db.claim("worker", 60).unwrap().unwrap();
+    db.finish(&next, "completed", json!({})).unwrap();
+    let schedule =
+        json!({"key":"mix","at":(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339()});
+    let wake = db.set_wakeup("u", &sid, &schedule).unwrap();
+    let mut req = json!({"expected_revision":1,"opening":{"source_session_id":sid,
+        "event_id":"not-accepted","instruction":"Review revision 2"}});
+    assert!(db.handoff_matter("u", "reader", "report", &req).is_err());
+    assert_eq!(db.wakeup("u", &sid, "mix").unwrap(), wake);
+    req["opening"]["event_id"] = entry["event_id"].clone();
+    let result = db.handoff_matter("u", "reader", "report", &req).unwrap();
+    assert_eq!(
+        result,
+        db.handoff_matter("u", "reader", "report", &req).unwrap()
+    );
+    let target = result["session_id"].as_str().unwrap();
+    let history = db.history("u", target).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert!(history.to_string().contains("Review revision 2"));
+    assert!(!history.to_string().contains("secret note"));
+    let moved = db.wakeup("u", target, "mix").unwrap();
+    assert_eq!(moved["wakeup_id"], wake["wakeup_id"]);
+    assert_eq!(moved["revision"], 2);
+    assert_eq!(moved["due_at"], wake["due_at"]);
+    assert!(db.set_wakeup("u", &sid, &schedule).is_err());
+    assert!(
+        db.bind_matter(
+            "u",
+            "reader",
+            &json!({"matter_id":"other","session_id":sid,"title":"stale","goal":"retired"})
+        )
+        .is_err()
+    );
+    assert!(
+        db.deliver(
+            "u",
+            entry["event_id"].as_str().unwrap(),
+            json!({"target":{"session_id":sid},"action":"start_run"}),
+            None
+        )
+        .is_err()
+    );
+    db.tx(|c| {
+        c.execute("UPDATE wakeups SET due=unixepoch()-1", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 1);
+    assert_eq!(db.deliver_due_wakeups(None).unwrap(), 0);
+    let delivered = db.claim("worker", 60).unwrap().unwrap();
+    assert_eq!(delivered.run["session_id"], target);
+    assert_eq!(delivered.run["input"]["wakeup_id"], wake["wakeup_id"]);
+}
+
+#[test]
 fn snapshot_marks_and_batch_boundary_are_replay_safe() {
     let db = Store::open(":memory:").unwrap();
     let (sid, _, w) = setup(&db);

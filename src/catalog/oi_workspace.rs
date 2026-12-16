@@ -425,6 +425,15 @@ pub(super) fn bind_managed(service: &Value, tools: &mut [Value]) -> R<()> {
             }
             b["managed"] = json!({"workspace_ref":reference,"host":host,"channel":channel,"revision":revision,
                 "name":info["name"],"alias":info["alias"],"manager_service":info["manager_service"],"dedicated":true,"action":name});
+            if let Some(policy) = info.get("directory_policy") {
+                if policy["mode"] == "per_subject"
+                    && (!matches!(policy["subject_kind"].as_str(), Some("session" | "agent" | "user"))
+                        || service["subject_source"] != "core")
+                {
+                    return Err("forbidden: this workspace requires an approved Core subject issuer".into());
+                }
+                b["managed"]["directory_policy"] = policy.clone();
+            }
             if let Some(old) = service.get("legacy_workspace_ref") {
                 b["managed"]["legacy_workspace_ref"] = old.clone();
                 b["managed"]["legacy_service"] = service["legacy_service"].clone();
@@ -521,7 +530,7 @@ fn profiles(settings: &Value, instance: &str, tools: &[Value]) -> R<Vec<Value>> 
                 "workspace_ref":reference, "host":m["host"], "channel":m["channel"],
                 "service":binding["service"], "managed_revision":m["revision"], "members":{},
                 "dedicated":m["dedicated"],"name":m["name"],"alias":m["alias"],
-                "legacy_workspace_ref":m["legacy_workspace_ref"]
+                "legacy_workspace_ref":m["legacy_workspace_ref"],"directory_policy":m["directory_policy"]
             })
         });
         let action = string(m, "action")?;
@@ -842,7 +851,7 @@ impl Catalog {
                     options.push(
                         json!({"instance":instance,"workspace_ref":p["workspace_ref"],
                         "service":p["service"],"host":p["host"],"actions":roles,"legacy_workspace_ref":p["legacy_workspace_ref"],
-                        "alias":project_alias(&settings,&p)?,"name":p["name"]}),
+                        "alias":project_alias(&settings,&p)?,"name":p["name"],"directory_policy":p["directory_policy"]}),
                     );
                 }
             }

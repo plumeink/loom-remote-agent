@@ -354,7 +354,9 @@ impl Catalog {
             body["workspace"] =
                 json!({"workspace_ref":managed["workspace_ref"],"revision":managed["revision"]});
         }
-        if binding["manager"] == true {
+        if binding["manager"] == true
+            || binding["managed"]["directory_policy"]["mode"] == "per_subject"
+        {
             body["idempotency_key"] = tracking["idempotency_key"].clone();
         }
         body

@@ -1,5 +1,7 @@
 # 接入 OIS、管理工作区与装配会话工具
 
+对 `per_subject` 目录，RA 从已绑定的 Run 取得用户、Agent 和会话，生成 Core 的 `invocation.caller` 与并列的 `session_id`。会话作用域与 Agent 身份分开。模型输入、Code Mode 子调用均不能指定调用者。提交重试仍逐项比较原始命令。跨版本要排空受影响的请求、同时更新 RA 和 OIS，再恢复工作区流量。签发域和编码见 [OI 目录身份契约](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/workspace-directories.md)。该约定适用于工作区，管理 SDK 和其他应用的调用身份需分开核验。
+
 新连接通过 HTTP 发现、配对并同步授权目录。原生绑定完成后，管理和执行请求通过[内嵌 OIC SDK 与 Core](#oi-events)送往 OIS。`transport: oi-http` 是目录适配器配置，不能据此推断实际调用走 HTTP。[工作区与 Service 多选](#selection) · [远程装包](#package-manager) · [显式刷新](#refresh-tools) · [升级核对](#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md)
 
 <a id="connection"></a>

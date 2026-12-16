@@ -68,6 +68,33 @@ fn submit(store: &Store, work: &Work, ep: &Endpoint) -> Envelope {
         .unwrap()
 }
 
+#[test]
+fn workspace_subject_comes_from_the_run_and_stays_outside_tool_arguments() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, work) = setup(&store);
+    let peer = endpoint("office");
+    let args = json!({"path":"report.md","content":"data"});
+    let call = store.record_call(&work, "tool_call",
+        json!({"call_key":"business","tool_id":"office.write_file","arguments":args})).unwrap();
+    let id = call["id"].as_str().unwrap();
+    let mut request = body();
+    request["arguments"] = args.clone();
+    let tool = json!({"binding":{"managed":{"directory_policy":{"mode":"per_subject","subject_kind":"session"}},
+        "service":"project","member":"write_file","source":request["expected_source"],"expected_revision":"rev"}});
+    let tracking = json!({"binding":tool["binding"],"idempotency_key":id});
+    let request = Catalog::invocation(&tool, &args, &tracking);
+    store.submit_native(&work, id, &peer, tracking, request).unwrap();
+    let cmd = store.read(|c| Ok(peer.existing(c, &store.journal, id).unwrap().unwrap().0)).unwrap();
+    let payload = &cmd["payload"];
+    assert_eq!(payload["arguments"], args);
+    assert_eq!(payload["idempotency_key"], id);
+    assert_eq!(payload["invocation"], json!({
+        "caller":{"issuer":store.instance_id().unwrap(),"subject":"ra.dQ.cmVhZGVy"}
+    }));
+    assert_eq!(payload["session_id"], work.run["session_id"]);
+    assert!(payload.get("subject").is_none());
+}
+
 async fn receive(app: &App, ep: &Endpoint, frame: &Envelope) {
     let sender = Peer::new(&ep.realm, &ep.endpoint, &ep.peer, ep.key.as_bytes()).unwrap();
     let (bytes, mac) = sender.sign(frame).unwrap();

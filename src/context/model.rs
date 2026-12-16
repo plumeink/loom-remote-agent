@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, fmt, time::Duration};
 
+mod meter;
 mod stream;
+pub use meter::ModelAttempt;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelRoute {
@@ -174,9 +176,21 @@ pub async fn complete(
     route: &ModelRoute,
     messages: &[Value],
     tools: &[Value],
-    response_format: Option<&Value>,
+    scope: Value,
 ) -> Result<ModelReply, ModelError> {
-    complete_streaming(http, route, messages, tools, response_format, None, |_| {}).await
+    complete_streaming(
+        http,
+        route,
+        messages,
+        tools,
+        None,
+        ModelAttempt {
+            scope,
+            inference: None,
+        },
+        |_| {},
+    )
+    .await
 }
 
 pub async fn complete_streaming(
@@ -185,9 +199,10 @@ pub async fn complete_streaming(
     messages: &[Value],
     tools: &[Value],
     response_format: Option<&Value>,
-    inference: Option<&Value>,
-    mut on_text: impl FnMut(&str),
+    attempt: ModelAttempt<'_>,
+    on_text: impl FnMut(&str),
 ) -> Result<ModelReply, ModelError> {
+    let inference = attempt.inference;
     let url = endpoint(route, route.api_key_env.is_some())?;
     let mut payload = json!({"model": route.model, "messages": request_messages(route, messages, tools), "stream": true, "stream_options":{"include_usage":true}});
     if !tools.is_empty() {
@@ -216,6 +231,20 @@ pub async fn complete_streaming(
             .ok_or_else(|| ModelError::invalid("model credential is not configured"))?;
         request = request.bearer_auth(key);
     }
+    let meter = meter::Meter::open(http, attempt.scope, &route.model).await?;
+    let mut released = false;
+    let result = send_request(request, on_text, &mut released).await;
+    if let Some(meter) = meter {
+        meter.settle(http, &result, released).await?;
+    }
+    result
+}
+
+async fn send_request(
+    request: reqwest::RequestBuilder,
+    mut on_text: impl FnMut(&str),
+    released: &mut bool,
+) -> Result<ModelReply, ModelError> {
     let mut timing = ModelTiming {
         request_started_us: chrono::Utc::now().timestamp_micros(),
         first_content_us: None,
@@ -224,18 +253,22 @@ pub async fn complete_streaming(
         first_output_us: None,
         generation_ended_us: None,
     };
-    let response = request.send().await.map_err(|e| ModelError {
-        message: if e.is_timeout() {
-            "model provider timed out"
-        } else {
-            "could not reach model provider"
+    let response = request.send().await.map_err(|e| {
+        *released = e.is_connect() && !e.is_timeout();
+        ModelError {
+            message: if e.is_timeout() {
+                "model provider timed out"
+            } else {
+                "could not reach model provider"
+            }
+            .into(),
+            retryable: e.is_timeout() || e.is_connect() || e.is_request(),
+            rejected_response: None,
         }
-        .into(),
-        retryable: e.is_timeout() || e.is_connect() || e.is_request(),
-        rejected_response: None,
     })?;
     let status = response.status();
     if !status.is_success() {
+        *released = matches!(status.as_u16(), 400 | 401 | 403 | 404 | 413 | 422 | 429);
         // Providers sometimes echo headers or input in their error bodies.
         return Err(ModelError {
             message: format!("model provider returned HTTP {}", status.as_u16()),
@@ -326,14 +359,29 @@ fn parse_reply(body: &Value, mut timing: ModelTiming) -> Result<ModelReply, Mode
                 ));
             }
             let func = &call["function"];
-            let args: Value = serde_json::from_str(required_text(func, "arguments")?)
-                .map_err(|_| ModelError::invalid("model tool arguments are not valid JSON"))?;
+            let name = required_text(func, "name")?;
+            let encoded = func["arguments"]
+                .as_str()
+                .ok_or_else(|| ModelError::invalid("tool arguments must be a JSON string"))?;
+            // Reject the entire batch before dispatch, including any valid prefix.
+            // SSE keeps all forwarded text in content. Only a silent, finished
+            // tool-call attempt can use the durable protocol retry; never guess
+            // missing JSON, execute a partial batch, or replay visible progress.
+            let invalid_arguments = |diagnostic| {
+                let mut error = ModelError::invalid(diagnostic);
+                if reason == "tool_calls" && content.as_deref().is_none_or(str::is_empty) {
+                    error.rejected_response = Some(Box::new(body.clone()));
+                }
+                error
+            };
+            let args: Value = serde_json::from_str(encoded)
+                .map_err(|_| invalid_arguments("model tool arguments are not valid JSON"))?;
             if !args.is_object() {
-                return Err(ModelError::invalid("tool arguments must be an object"));
+                return Err(invalid_arguments("tool arguments must be an object"));
             }
             calls.push(ModelToolCall {
                 id: id.to_owned(),
-                name: required_text(func, "name")?.to_owned(),
+                name: name.to_owned(),
                 arguments: args,
             });
         }
@@ -406,6 +454,7 @@ pub async fn suggest(
     route: &ModelRoute,
     visible_history: &[Value],
     prompt: &str,
+    scope: Value,
 ) -> Result<Option<SuggestionSample>, ModelError> {
     if prompt.trim().is_empty() {
         return Ok(None);
@@ -418,7 +467,7 @@ pub async fn suggest(
         json!({"role":"system","content":prompt}),
         json!({"role":"user","content":serde_json::to_string(&visible).unwrap()}),
     ];
-    let reply = complete(http, route, &request, &[], None).await?;
+    let reply = complete(http, route, &request, &[], scope).await?;
     let text = reply
         .content
         .filter(|_| reply.finish_reason == "stop" && reply.tool_calls.is_empty())
@@ -546,7 +595,7 @@ mod tests {
         ];
         let client = Client::new();
         assert_eq!(
-            complete(&client, &route, &messages, &[], None)
+            complete(&client, &route, &messages, &[], json!({}))
                 .await
                 .unwrap()
                 .content
@@ -560,7 +609,8 @@ mod tests {
                 &client,
                 &route,
                 &visible,
-                "Suggest one next message based on the transcript."
+                "Suggest one next message based on the transcript.",
+                json!({})
             )
             .await
             .unwrap()
