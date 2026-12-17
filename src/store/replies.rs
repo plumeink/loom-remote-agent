@@ -20,6 +20,11 @@ impl Store {
         }
         self.tx(|c| {
             let mut run = run_for_lease(c, work)?;
+            matter::forks::ensure_independent(
+                c,
+                field(&run, "owner")?,
+                field(&run, "session_id")?,
+            )?;
             let rid = field(&run, "id")?.to_owned();
             let owner = field(&run, "owner")?.to_owned();
             super::work::commit_step(c, &run)?;

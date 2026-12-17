@@ -475,6 +475,11 @@ pub async fn wakeup_pump(app: App) {
             Err(e) => eprintln!("wakeup scan: {e}"),
             _ => {}
         }
+        match app.db.pump_context(app.cfg.max_rounds) {
+            Ok(n) if n > 0 => app.ready.notify_one(),
+            Err(e) => eprintln!("context return scan: {e}"),
+            _ => {}
+        }
         match app.db.deliver_waiting_matters(app.cfg.max_rounds) {
             Ok(n) if n > 0 => app.ready.notify_one(),
             Err(e) => eprintln!("Matter Inbox scan: {e}"),

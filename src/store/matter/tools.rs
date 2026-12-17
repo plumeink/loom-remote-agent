@@ -2,6 +2,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 pub(crate) const NAMES: &[&str] = &[
+    "context.fork",
+    "context.join",
     "start_matter",
     "forward_to_matter",
     "set_matter_model",
@@ -10,6 +12,9 @@ pub(crate) const NAMES: &[&str] = &[
 ];
 
 pub(crate) fn descriptor(name: &str) -> Value {
+    if matches!(name, "context.fork" | "context.join") {
+        return forks::descriptor(name);
+    }
     let refs = json!({"type":"array","maxItems":32,"items":{"type":"string"},"description":"IDs of supporting Events visible in the source Session. Use [] if none."});
     let event = json!({"type":"string","minLength":1});
     let (description, fields, required) = match name {
@@ -57,8 +62,9 @@ fn snapshot(m: &Value, owner: &str, position: i64) -> String {
     format!("{position}.{:x}", Sha256::digest(key.to_string()))
 }
 fn inspect(c: &Connection, m: &Value, run: &mut Value, args: &Value, pull: bool) -> Result<Value> {
-    if pull && crate::store::wakeup::single_input(run) {
-        return Err(conflict("this wakeup Run cannot pull additional inputs"));
+    if pull && (crate::store::wakeup::single_input(run) || run["input"]["type"] == "context.joined")
+    {
+        return Err(conflict("this Run cannot pull additional inputs"));
     }
     let owner = field(run, "owner")?;
     let agent = field(run, "agent_id")?;
@@ -84,9 +90,9 @@ fn inspect(c: &Connection, m: &Value, run: &mut Value, args: &Value, pull: bool)
         None => now,
     };
     let token = snapshot(m, owner, position);
-    let total:i64=c.query_row("SELECT COUNT(*) FROM matter_inbox WHERE owner=? AND agent=? AND mid=? AND consumed=0 AND claim IS NULL AND stamp<=?",params![owner,agent,mid,position],|r|r.get(0))?;
+    let total:i64=c.query_row("SELECT COUNT(*) FROM matter_inbox WHERE owner=? AND agent=? AND mid=? AND consumed=0 AND claim IS NULL AND stamp<=? AND json_extract(doc,'$.context_join_id') IS NULL",params![owner,agent,mid,position],|r|r.get(0))?;
     let marked:i64=c.query_row("SELECT COUNT(*) FROM matter_inbox WHERE owner=? AND agent=? AND mid=? AND consumed=0 AND claim IS NULL AND stamp<=? AND marked=1",params![owner,agent,mid,position],|r|r.get(0))?;
-    let mut sql="SELECT doc FROM matter_inbox WHERE owner=? AND agent=? AND mid=? AND consumed=0 AND claim IS NULL AND stamp<=?".to_owned();
+    let mut sql="SELECT doc FROM matter_inbox WHERE owner=? AND agent=? AND mid=? AND consumed=0 AND claim IS NULL AND stamp<=? AND json_extract(doc,'$.context_join_id') IS NULL".to_owned();
     if args["filter"] == "marked" {
         sql.push_str(" AND marked=1")
     }
@@ -233,6 +239,11 @@ impl Store {
             }
             let args = &call["arguments"];
             let result = match name {
+                "context.fork" | "context.join" => {
+                    let receipt = self.context_action(c, &mut run, &call)?;
+                    save(c, "run", &run)?;
+                    receipt
+                }
                 "start_matter" => {
                     let mut m = start(c, owner, agent, sid, args)?;
                     if let Some(model) = args.get("initial_model") {

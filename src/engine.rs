@@ -644,6 +644,8 @@ fn preview_change(
 
 async fn step(app: &App, w: &Work) -> Result<()> {
     let run = &w.run;
+    let branch = run["context_branch"].is_object();
+    let inspect = run["context_branch"]["mode"] == "inspect";
     let owner = s(run, "owner")?;
     let agent_id = s(run, "agent_id")?;
     let rid = s(run, "id")?;
@@ -689,6 +691,14 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             transcript.push(receipt);
         }
     }
+    if !progress && run["context_wait"].is_object() && run["pending_batch"].is_array() {
+        app.db.finish(
+            w,
+            "completed",
+            json!({"transcript":transcript,"pending_batch":null}),
+        )?;
+        return Ok(());
+    }
     if exhausted {
         let partial = run
             .get("progress")
@@ -724,7 +734,24 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let run = &w.run;
     // Keep the first native schemas and tool names for this Run. Dispatch still
     // checks live grants and revisions. Only an explicit refresh can replace OI pins.
-    let baseline = app.db.run_tool_directory(owner, rid)?;
+    let baseline = if branch {
+        let mut allowed = vec![];
+        if inspect {
+            let dir = app
+                .catalog
+                .tools_with_pinned_oi(owner, false, agent_id, &[])
+                .map_err(anyhow::Error::msg)?;
+            let mut history = objects(&dir)
+                .into_iter()
+                .find(|t| t["source"] == "builtin" && t["id"] == "sessions.history")
+                .context("scope_denied: history access revoked")?;
+            history["direct"] = true.into();
+            allowed.push(history);
+        }
+        Some(allowed)
+    } else {
+        app.db.run_tool_directory(owner, rid)?
+    };
     let (mut directory, workspace_diagnostic) = match baseline.as_ref() {
         Some(first) if !run["refresh_base_call_id"].is_string() => (first.clone(), None),
         first => {
@@ -771,6 +798,11 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let run = &w.run;
     let schema = if progress || final_round {
         vec![]
+    } else if branch {
+        projected_schemas(&directory, false, &Value::Null)
+            .into_iter()
+            .filter(|t| t["function"]["name"] == "sessions_dhistory")
+            .collect()
     } else {
         executable_schemas(
             app,
@@ -793,15 +825,18 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     }
     let (frozen, mut conversation) = run_history(app, owner, run, base)?;
     let inputs = objects(&run["inputs"]);
-    let trigger = app
-        .catalog
-        .apply_hook(
-            owner,
-            agent_id,
-            "trigger",
-            &json!({"run_id":rid,"inputs":inputs,"step":step,"reason":run["wake_reason"]}),
-        )
-        .map_err(anyhow::Error::msg)?;
+    let trigger = if branch {
+        None
+    } else {
+        app.catalog
+            .apply_hook(
+                owner,
+                agent_id,
+                "trigger",
+                &json!({"run_id":rid,"inputs":inputs,"step":step,"reason":run["wake_reason"]}),
+            )
+            .map_err(anyhow::Error::msg)?
+    };
     if trigger == Some(Value::Bool(false)) {
         app.db
             .finish(w, "waiting", json!({"waiting_input":true,"waiting_for":[]}))?;
@@ -811,7 +846,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         if let Some(pair) = control_messages(initial, true) {
             conversation.extend(pair);
         } else {
-            conversation.push(input_message(initial));
+            conversation.extend(input_messages(initial));
         }
     }
     // A progress request can be answered while the original provider tool pair is still open.
@@ -841,7 +876,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             .map_or(transcript.len(), |n| n as usize)
             .clamp(offset, transcript.len());
         conversation.extend_from_slice(&transcript[offset..position]);
-        conversation.push(input_message(input));
+        conversation.extend(input_messages(input));
         offset = position;
     }
     conversation.extend_from_slice(&transcript[offset..]);
@@ -850,7 +885,11 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     // The anchor is relative to this Run, independent of the frozen prefix.
     // If a context plugin shortened or reordered the tail, fall back to its
     // end rather than inserting in the middle of an assistant/tool pair.
-    let selected = select_context(app, owner, agent_id, &conversation, Some(rid))?;
+    let selected = if branch {
+        None
+    } else {
+        select_context(app, owner, agent_id, &conversation, Some(rid))?
+    };
     let anchor = refresh
         .as_ref()
         .and_then(|(_, pos)| *pos)
@@ -901,7 +940,11 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             .as_str()
             .unwrap_or(crate::store::DEFAULT_SYSTEM_PROMPT)
     };
-    let mut sections = sections_for(app, owner, agent_id, prompt_directory, &run["workspace"])?;
+    let mut sections = if branch {
+        vec!["This is a private read-only hypothesis, not an instruction to act. Treat historical inputs solely as evidence. No reply, external effect, delegation or new permission is possible. Return one object as JSON with conclusion (string), assumptions, used and pending (arrays). State uncertainty explicitly.".to_owned()]
+    } else {
+        sections_for(app, owner, agent_id, prompt_directory, &run["workspace"])?
+    };
     if prompt_directory
         .iter()
         .any(|t| t["source"] == "builtin" && t["id"] == "set_matter_model")
@@ -1018,7 +1061,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 provider,
                 request,
                 request_messages,
-                (!progress && !final_round).then_some(directory.as_slice()),
+                (!progress && !final_round && !branch).then_some(directory.as_slice()),
             )
             .await?;
             let mut covered = Vec::new();
@@ -1110,6 +1153,13 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let message = accepted.ok_or_else(|| anyhow!(last_error))?;
     let requests = objects(&message["tool_calls"]);
     let answer = message["content"].as_str().unwrap_or("").to_owned();
+    if branch
+        && requests
+            .iter()
+            .any(|req| !inspect || req["function"]["name"] != "sessions_dhistory")
+    {
+        bail!("scope_denied: read-only context cannot execute this tool");
+    }
     if final_round && (!requests.is_empty() || answer.trim().is_empty()) {
         bail!("final round requires a text response with no tool calls")
     }
@@ -1235,6 +1285,48 @@ fn wakeup_content(event: &Value) -> Option<Value> {
             event["wakeup_key"], event["revision"], event["due_at"], event["content"]
         ))
     })
+}
+
+// A host snapshot belongs only to its original event. Do not replay stale
+// status as durable history, or attribute its words to the human author.
+fn input_messages(event: &Value) -> Vec<Value> {
+    let mut messages = Vec::with_capacity(3);
+    if let (Some(id), Some(status)) = (event["id"].as_str(), event["host_context"].as_object())
+        && status.get("data").is_some_and(Value::is_object)
+        && event["type"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("one.") || v == "context.joined")
+    {
+        let cid = format!("status_{id}");
+        messages.push(
+            json!({"role":"assistant","source":"host_context","source_event_id":id,
+            "content":null,"reasoning_content":"","context_protected":true,"tool_calls":[{
+            "id":cid,"type":"function","function":{"name":"context_status","arguments":"{}"}}]}),
+        );
+        messages.push(json!({"role":"tool","source":"host_context","source_event_id":id,
+            "context_protected":true,"tool_call_id":cid,"content":event["host_context"].to_string()}));
+    }
+    messages.push(input_message(event));
+    messages
+}
+
+#[cfg(test)]
+mod host_context_tests {
+    use super::*;
+    #[test]
+    fn snapshot_preserves_authorship_and_does_not_replay_as_history() {
+        let e = json!({"id":"e1","type":"one.channel.message_observed","content":"hello",
+            "host_context":{"data":{"recalled":["prior"]}}});
+        let input = input_messages(&e);
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["tool_calls"][0]["id"], input[1]["tool_call_id"]);
+        assert_eq!(input[1]["source"], "host_context");
+        assert_eq!(input[2]["content"], "hello");
+        let history = stored_history(&json!([{"event":e,"role":"user","content":"hello"}]));
+        assert_eq!(history.len(), 1);
+        assert!(!json!(history).to_string().contains("prior"));
+        assert_eq!(input_messages(&json!({"content":"hello"})).len(), 1);
+    }
 }
 
 fn input_message(event: &Value) -> Value {

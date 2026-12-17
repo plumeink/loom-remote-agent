@@ -29,6 +29,10 @@ impl Store {
         expect_object(&body)?;
         self.tx(|c|{
             let source=load(c,owner,"session",sid)?;
+            matter::forks::ensure_independent(c,owner,sid)?;
+            if body.get("agent_id").is_some_and(|v|v!=&source["agent_id"]){
+                return Err(StoreError::Invalid("cannot change the Agent of a history prefix".into()));
+            }
             let op=format!("branch:{sid}");
             let req=json!({"at":at,"body":body});
             let key=body["idempotency_key"].as_str();
@@ -48,6 +52,9 @@ impl Store {
                 }
             }
             doc["parent_session_id"]=json!(sid);
+            let (cut_seq,hash)=matter::forks::manual_cut(c,owner,sid,at)?;
+            doc["cut_seq"]=json!(cut_seq);
+            doc["prefix_hash"]=json!(hash);
             doc["branch_at"]=json!(at);
             doc["id"]=json!(child);
             let session=create_session_in(c,owner,doc)?;
@@ -71,6 +78,7 @@ impl Store {
         recovery: Value,
     ) -> Result<Value> {
         let run = run_for_lease(c, work)?;
+        matter::forks::ensure_independent(c, field(&run, "owner")?, field(&run, "session_id")?)?;
         let owner = field(&run, "owner")?;
         let mut call = load(c, owner, "tool_call", cid)?;
         if call["run_id"] != run["id"] {

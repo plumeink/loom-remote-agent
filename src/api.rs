@@ -433,6 +433,9 @@ async fn route(
             Ok(result)
         }
         ("POST", ["sessions"]) => {
+            if ["parent_session_id","cut_seq","prefix_hash","branch_at"].iter().any(|key|body.get(key).is_some()){
+                return Err(bad("Session ancestry is assigned by the host"));
+            }
             prepare_choices(app, o, None, &mut body)?;
             Ok(crate::store::native::session_doc(
                 &db.create_session(o, body)?,
@@ -456,6 +459,12 @@ async fn route(
                 &db.select_resources(o, sid, &session, &body)?,
             ))
         }
+        ("GET", ["context","joins",jid]) if !who.source || who.admin => Ok(db.context_join(o,jid)?),
+        ("POST", ["context","joins",jid,"release"]) if !who.source || who.admin => {
+            let result=db.release_join(o,jid,&body,app.cfg.max_rounds)?;
+            app.ready.notify_one();
+            Ok(result)
+        }
         ("POST" | "GET", ["agents", agent, "matters", rest @ ..]) => {
             if who.source && !who.admin {
                 return Err(deny());
@@ -463,6 +472,7 @@ async fn route(
             app.catalog.get_agent(o, false, agent).map_err(catalog_err)?;
             match (method,rest) {
                 ("POST",[]) => Ok(db.bind_matter(o,agent,&body)?),
+                ("POST",["promote"]) => Ok(db.promote_context(o,agent,&body)?),
                 ("GET",[]) => Ok(db.matters(o,agent,None)?),
                 ("GET",[mid]) => Ok(db.matters(o,agent,Some(mid))?),
                 ("POST",[mid,"handoff"]) => Ok(db.handoff_matter(o,agent,mid,&body)?),
@@ -496,6 +506,7 @@ async fn route(
         ("POST", ["events"]) => {
             if body.get("type").and_then(Value::as_str).is_some_and(|t| {
                 matches!(t, "agent.system_prompt_updated" | "agent.revision_applied")
+                    || matches!(t,"context.task"|"context.joined")
                     || t.split('.').next().is_some_and(|s| {
                         matches!(
                             s,
@@ -621,6 +632,7 @@ async fn route(
             Ok(db.branch(o, s, at as usize, body)?)
         }
         ("POST", ["sessions", s, "context", "previews"]) => {
+            db.ensure_independent_session(o,s)?;
             let session = db.get(o, "session", s)?;
             crate::engine::preview(
                 app,
@@ -646,6 +658,9 @@ async fn route(
         ("GET", ["runs", r, "steps"]) => Ok(db.run_steps(o, r)?),
         ("GET", ["runs", r, "tools"]) => {
             let run = db.get(o, "run", r)?;
+            if run["context_branch"].is_object() {
+                return Ok(json!(db.run_tool_directory(o,r)?.unwrap_or_default()))
+            }
             app.catalog
                 .tools(o, false, run["agent_id"].as_str().unwrap_or(""))
                 .map_err(catalog_err)
@@ -835,6 +850,7 @@ fn recent_suggestion_text(item: &Value) -> Option<Value> {
 
 async fn suggestion(app: &App, who: &Identity, s: &str, body: &Value) -> ApiResult {
     let owner = who.owner.as_str();
+    app.db.ensure_independent_session(owner, s)?;
     let subject = who.subject.as_deref().unwrap_or(owner);
     let history = app.db.history(owner, s)?;
     let items = history

@@ -407,6 +407,20 @@ impl Store {
               doc TEXT NOT NULL,PRIMARY KEY(owner,agent,mid,eid),UNIQUE(owner,agent,mid,ordinal));
             CREATE INDEX IF NOT EXISTS matter_pending ON matter_inbox(owner,agent,mid,ordinal)
               WHERE consumed=0;
+            CREATE TABLE IF NOT EXISTS context_forks(
+              child_sid TEXT PRIMARY KEY, owner TEXT NOT NULL, agent TEXT NOT NULL,
+              parent_sid TEXT NOT NULL, parent_run TEXT NOT NULL, mid TEXT, gid TEXT NOT NULL,
+              op TEXT NOT NULL, ordinal BIGINT NOT NULL, rid TEXT NOT NULL UNIQUE,
+              expires BIGINT NOT NULL, route TEXT NOT NULL, join_id TEXT, promotion TEXT,
+              UNIQUE(owner,agent,op,ordinal));
+            CREATE INDEX IF NOT EXISTS context_group ON context_forks(owner,agent,gid,ordinal);
+            CREATE INDEX IF NOT EXISTS context_parent ON context_forks(parent_run);
+            CREATE INDEX IF NOT EXISTS context_due ON context_forks(route,expires);
+            CREATE TABLE IF NOT EXISTS context_waits(
+              join_id TEXT PRIMARY KEY,owner TEXT NOT NULL,agent TEXT NOT NULL,
+              parent_run TEXT NOT NULL UNIQUE,deadline BIGINT NOT NULL,state TEXT NOT NULL,
+              doc TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS context_pending ON context_waits(state,deadline);
             CREATE TABLE IF NOT EXISTS instance_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS webui_logins(
               id TEXT PRIMARY KEY, binding BLOB NOT NULL, expires INTEGER NOT NULL);

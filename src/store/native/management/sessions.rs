@@ -71,6 +71,7 @@ impl Store {
         before: &Value,
         next: &Value,
     ) -> Result<Value> {
+        crate::store::matter::forks::ensure_independent(c, owner, sid)?;
         let mut session = load(c, owner, "session", sid)?;
         let revision = session_doc(&session)["revision"].clone();
         if next

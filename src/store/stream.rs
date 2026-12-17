@@ -31,7 +31,8 @@ impl Store {
         let attempt_id = id("attempt");
         let run_id = field(&work.run, "id")?.to_owned();
         self.tx(|c| {
-            run_for_lease(c, work)?;
+            let run = run_for_lease(c, work)?;
+            matter::forks::reserve_attempt(c, &run)?;
             let eligible: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM objects WHERE kind='model_call' AND id=? AND parent=?
                  AND owner=? AND json_extract(doc,'$.status')='pending')",

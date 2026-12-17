@@ -84,7 +84,7 @@ pub(super) async fn prepare(
         .as_u64()
         .context("missing context limit")? as usize;
     let soft_limit = limit.saturating_mul(7).div_ceil(10);
-    let history = app.db.session_compactions(
+    let mut history = app.db.session_compactions(
         s(&w.run, "owner")?,
         s(&w.run, "session_id")?,
         s(&request, "model")?,
@@ -92,6 +92,13 @@ pub(super) async fn prepare(
         s(&w.run, "id")?,
         s(&request, "call_key")?,
     )?;
+    // A promoted Session keeps its identity and history. Its former read-only
+    // projections must not be replayed in a different permission scope.
+    let scope = &w.run["context_branch"]["scope_hash"];
+    history.retain(|call| call["context_scope"] == *scope);
+    if let Some(hash) = scope.as_str() {
+        request["context_scope"] = json!(hash);
+    }
     if history.is_empty() && before_bytes < soft_limit {
         return Ok(None);
     }

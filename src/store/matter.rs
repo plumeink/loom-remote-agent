@@ -1,6 +1,7 @@
 //! Stable, owner- and Agent-scoped bindings. A Matter keeps its Inbox through a
 //! Session change. No business semantics are inferred from a title or message.
 use super::*;
+pub(crate) mod forks;
 mod inbox;
 mod models;
 #[cfg(test)]
@@ -64,6 +65,7 @@ fn active(c: &Connection, owner: &str, sid: &str) -> Result<bool> {
 // Handed-off Sessions are immutable historical recipients. In particular,
 // a stale timer, direct delivery or a rebind must never reactivate one.
 pub(super) fn ensure_current(c: &Connection, owner: &str, sid: &str) -> Result<()> {
+    forks::ensure_independent(c, owner, sid)?;
     if c.query_row(
         "SELECT EXISTS(SELECT 1 FROM matter_handoffs WHERE owner=? AND previous_sid=?)",
         [owner, sid],
@@ -167,6 +169,10 @@ fn bind(c: &Connection, owner: &str, agent: &str, request: &Value) -> Result<Val
     let op = format!("matter.bind:{agent}");
     if replay(c, owner, &op, Some(mid), request)?.is_some() {
         return lookup(c, owner, agent, mid);
+    }
+    if c.query_row("SELECT EXISTS(SELECT 1 FROM context_forks WHERE owner=? AND agent=? AND route='promote' AND json_extract(promotion,'$.matter_id')=?)",
+       [owner,agent,mid],|r|r.get::<_,bool>(0))? {
+        return Err(conflict("Matter ID reserved for pending promotion"));
     }
     let sid = target(c, owner, agent, request, title)?;
     let doc = json!({"agent_id":agent,"matter_id":mid,"title":title,"goal":goal,"session_id":sid,

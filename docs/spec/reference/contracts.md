@@ -128,9 +128,24 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 | 自定义 Lua | 独立及随包 Lua 工具按来源登记处理函数。旧直连 MCP 示例仅供[历史回归](tool-sources.md)。 |
 | OI Service 接入 | 按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [目标与验收](../goals/oi-http-workspaces.md) |
 | 系统指令 | Run 受理时绑定 Agent 的所有者指令和自写指令，显式[刷新](agent-management.md#refresh-context)后从下一次模型调用采用变更。工具、工具集及其他插件可注册、刷新、撤出 section，后续每次模型调用前核对 section 的变化 |
-| 压缩和分支 | 官方能力覆盖上下文压缩和 `branch`。压缩需要保留对所覆盖历史的追溯；分支从指定历史位置产生独立 Session，可引用原 Event。父 Run 中已经派发的工具及其迟到结果仍按原调用关联 |
+| 压缩和历史切点 | 压缩保留对所覆盖历史的追溯。派生子 Session 可引用原 Event。父 Run 中已经派发的工具及其迟到结果仍按原调用关联 |
 
-Code Mode 的 Lua 执行环境由 OI 提供。分支切点与压缩复用可对照[归档中的分支契约](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#session-branch)和[压缩流程](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#context-compaction)。
+Code Mode 的 Lua 执行环境由 OI 提供。压缩设计可对照[归档中的压缩流程](../../goal-shaping/archive/loom-agent/2026-11-23-initial/design.md#context-compaction)。
+
+<a id="context-tools"></a>
+
+### 内置上下文操作（目标契约）
+
+普通 RA Agent 在许可内可直接使用以下入口，无需 One、新插件或 OIApp。操作名和参数说明目标语义，当前接口以运行实例为准。已有[手动派生入口](../../../src/store/extensions.rs)的 `at` 从 1 起且包含该位置。该行号与稳定历史切点不同，历史 `branch.created` 记录仍按[原事件目录](event-catalog.md)解读。
+
+| 操作 | 模型表达的意图 | 宿主核对与返回 |
+| --- | --- | --- |
+| `context.fork` | `branches` 各项给名称、`simulate` 或 `inspect` 和任务，可附 `refs`。可用 `wait_for_results=true` 同时登记等待。 | 根据真实 Run 确定所有者、Agent、当前 Session、事项与代数、调用键、预算、切点和返回地址。返回组、子 Session ID、切点和受理状态。 |
+| `context.join` | 指定 `group`，可按 `child_session_ids` 选该组子集，设 RFC 3339 格式的 `until`。可用 `action=cancel` 取消未准备好结果的等待。 | 默认整组，等待有期限。逐项验证归属与去向，冲突则整批拒绝。取消运行仍走既有停止入口。 |
+
+[本仓内置描述与派生路径](../../../src/store/matter/forks.rs)将 `inspect` 限在获准的本地 `sessions.history` 读取，历史前缀按条目物化。外部调查读取、长历史分段复用和跨权限重建须按目标另验。等待与结果记录见[接回路径](../../../src/store/matter/forks/joins.rs)。
+
+`accepted` 只确认受理，`waiting` 表明等待已持久登记，`ready` 才能读取结果。原操作重试沿用请求键与规范化参数。`stale_head` 时旧执行者退出，`scope_denied` 时缩小范围，`budget_exhausted` 时回到原会话，`idempotency_conflict` 时核对原请求。禁止换键盲重试。模型不得指定任意父会话、行号、接收者或凭据。[执行与恢复](../architecture/runtime.md#context-branch)
 
 <a id="notes"></a>
 

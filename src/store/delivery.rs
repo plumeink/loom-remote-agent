@@ -122,6 +122,9 @@ impl Store {
         }
         let session = load(c, owner, "session", sid)?;
         let action = field(request, "action")?;
+        if action != "stop" {
+            matter::forks::ensure_independent(c, owner, sid)?;
+        }
         let mut delivery_body = json!({"target":{"session_id":sid}});
         let (rid, apply, delivery_action) = match action {
             "continue" => {
@@ -221,6 +224,7 @@ pub(super) fn deliver_in(
 
 pub(super) enum Admission<'a> {
     Ordinary,
+    Context(&'a Value),
     Control(&'a str),
     // The queue has already persisted a directed Delivery. Only the recipient's
     // authorized view of the source Event may become an input.
@@ -244,11 +248,24 @@ pub(super) fn apply_delivery(
     if let Some(k) = replay(c, owner, &op, key, &requested)? {
         return load(c, owner, "delivery", &k);
     }
+    let trusted_context = matches!(admission, Admission::Context(_) | Admission::Inbox(..));
     let (control_run_id, queued, event) = match admission {
+        Admission::Context(input) => (None, None, input.clone()),
         Admission::Inbox(entry, input) => (None, Some(entry), input.clone()),
         Admission::Control(rid) => (Some(rid), None, load(c, owner, "event", event_id)?),
         Admission::Ordinary => (None, None, load(c, owner, "event", event_id)?),
     };
+    if !trusted_context
+        && event["source"] == "loom"
+        && matches!(
+            event["type"].as_str(),
+            Some("context.task" | "context.joined")
+        )
+    {
+        return Err(StoreError::Conflict(
+            "context event is already directed".into(),
+        ));
+    }
     // The timer transaction creates its directed Delivery before exposing the
     // event. Neither a subscriber nor a second HTTP request can replay it.
     if event["type"] == "wakeup.due"
@@ -412,6 +429,12 @@ pub(super) fn apply_delivery(
             delivery["run_id"] = json!(rid);
             if terminal(&run["status"]) {
                 delivery["run_status"] = run["status"].clone();
+            } else if action == "add_input"
+                && (run["context_wait"].is_object() || run["input"]["type"] == "context.joined")
+            {
+                return Err(StoreError::Conflict(
+                    "a context return requires a dedicated Run".into(),
+                ));
             } else if action == "add_input" && super::wakeup::single_input(&run) {
                 return Err(StoreError::Conflict(
                     "this wakeup Run accepts only its own input".into(),
@@ -529,6 +552,11 @@ pub(super) fn apply_delivery(
                     &input_item(history_event, &did, Some(rid)),
                 )?;
                 save(c, "run", &run)?;
+                if action == "request_cancel"
+                    && (run["context_branch"].is_object() || run["context_wait"].is_object())
+                {
+                    matter::forks::finished(c, &run)?;
+                }
                 emit(
                     c,
                     owner,

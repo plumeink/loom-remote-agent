@@ -39,6 +39,8 @@ const RUN_FIXED: &[&str] = &[
     "system_prompt_event_id",
     "input",
     "inputs",
+    "context_branch",
+    "context_wait",
     "step",
     "version",
     "created_at",
@@ -253,6 +255,10 @@ impl Store {
                 )?;
             }
             merge(&mut run, &patch, RUN_FIXED)?;
+            let yielding = run["context_wait"].is_object()
+                && matches!(status, "queued" | "completed")
+                && !run["pending_batch"].is_array();
+            let status = if yielding { "completed" } else { status };
             run["status"] = json!(status);
             if terminal(&run["status"]) {
                 run["finished_us"] = json!(chrono::Utc::now().timestamp_micros());
@@ -290,20 +296,24 @@ impl Store {
                 .find_map(|k| run.get(*k))
                 .cloned()
                 .unwrap_or(Value::Null);
-                append_history(
-                    c,
-                    &owner,
-                    field(&run, "session_id")?,
-                    &format!("final:{rid}"),
-                    &json!({"role":"assistant","run_id":rid,"status":status,"content":content}),
-                )?;
+                if !yielding {
+                    append_history(
+                        c,
+                        &owner,
+                        field(&run, "session_id")?,
+                        &format!("final:{rid}"),
+                        &json!({"role":"assistant","run_id":rid,"status":status,"content":content}),
+                    )?;
+                }
                 let event = emit(
                     c,
                     &owner,
                     &format!("run.{status}"),
                     json!({"run_id":rid,"session_id":run["session_id"]}),
                 )?;
-                if status == "completed" {
+                if run["context_branch"].is_object() || run["context_wait"].is_object() {
+                    matter::forks::finished(c, &run)?;
+                } else if status == "completed" {
                     self.publish_completion(c, &run, field(&event, "id")?)?;
                 }
             }
@@ -432,6 +442,9 @@ impl Store {
             let owner = field(&run, "owner")?;
             let rid = field(&run, "id")?;
             let op = format!("record:{rid}:{kind}");
+            if run["context_branch"].is_object() {
+                matter::forks::validate_attempt(c, &run, kind, &body)?;
+            }
             let key = body["call_key"]
                 .as_str()
                 .or(body["id"].as_str())
@@ -532,6 +545,9 @@ impl Store {
             };
             let owner = field(&run, "owner")?;
             let mut call = load(c, owner, kind, cid)?;
+            if kind == "compaction_call" && patch["provider_attempts"].is_number() {
+                matter::forks::reserve_attempt(c, &run)?;
+            }
             if call["run_id"] != run["id"] {
                 return Err(StoreError::NotFound);
             }

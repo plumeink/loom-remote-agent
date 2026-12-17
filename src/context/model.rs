@@ -333,7 +333,16 @@ fn required_text<'a>(v: &'a Value, key: &str) -> Result<&'a str, ModelError> {
 
 // These reserved provider tags must only occur inside the provider's decoder.
 // Never infer executable calls or arguments from free-form assistant text.
-const DSML_PREFIXES: [&str; 4] = ["<｜DSML｜", "</｜DSML｜", "<|DSML|", "</|DSML|"];
+const DSML_PREFIXES: [&str; 8] = [
+    "<｜DSML｜",
+    "</｜DSML｜",
+    "<|DSML|",
+    "</|DSML|",
+    "<｜｜DSML｜",
+    "</｜｜DSML｜",
+    "<||DSML|",
+    "</||DSML|",
+];
 
 fn contains_dsml(text: &str) -> bool {
     DSML_PREFIXES.iter().any(|prefix| text.contains(prefix))

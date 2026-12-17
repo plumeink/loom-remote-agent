@@ -56,6 +56,15 @@ fn validate_mark(body: &Value) -> Result<()> {
 }
 
 pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -> Result<()> {
+    enqueue_input(c, owner, m, request, None)
+}
+pub(super) fn enqueue_input(
+    c: &Connection,
+    owner: &str,
+    m: &Value,
+    request: &Value,
+    reserved_delivery: Option<&str>,
+) -> Result<()> {
     keys(
         request,
         &[
@@ -103,7 +112,15 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
         }
         Some(text(request, "instruction", 16384)?)
     } else {
-        if request.get("instruction").is_some()
+        if reserved_delivery.is_some() {
+            if event["source"] != "loom"
+                || event["type"] != "context.joined"
+                || event["matter_id"] != mid
+                || event["agent_id"] != agent
+            {
+                return Err(StoreError::NotFound);
+            }
+        } else if request.get("instruction").is_some()
             || request.get("evidence_refs").is_some()
             || event["source"] == "loom"
         {
@@ -111,7 +128,7 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
                 "expected a direct external message or a verified transfer",
             ));
         }
-        if delivery::event_content(&event).is_null() {
+        if reserved_delivery.is_none() && delivery::event_content(&event).is_null() {
             return Err(invalid("missing message content"));
         }
         None
@@ -163,7 +180,9 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
         |r| r.get(0),
     )?;
     let stamp = advance(c, owner, agent, mid)?;
-    let did = id("del");
+    let did = reserved_delivery
+        .map(str::to_owned)
+        .unwrap_or_else(|| id("del"));
     let target = json!({"agent_id":agent,"session_id":sid});
     create(
         c,
@@ -198,6 +217,9 @@ pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -
     if marked {
         entry["attention"] = request["attention"].clone()
     }
+    if reserved_delivery.is_some() {
+        entry["context_join_id"] = event["join_id"].clone();
+    }
     if let Some(goal) = instruction {
         entry["instruction"] = goal.into();
         entry["source_session_id"] = request["source_session_id"].clone();
@@ -213,8 +235,16 @@ fn projection(c: &Connection, owner: &str, entry: &Value) -> Result<Value> {
     if let Some(goal) = entry.get("instruction") {
         let content = json!({"instruction":goal,"source_session_id":entry["source_session_id"],"event_id":eid,
             "evidence_refs":entry["evidence_refs"],"matter_id":entry["matter_id"]});
+        // Release remains the host's responsibility after a transfer. Do not
+        // copy the source Matter's private context into this projection.
+        let hosted = event["context_join_gate"] == true;
         event = json!({"id":eid,"event_id":eid,"type":"matter.transfer","source":"loom","owner":owner,
             "source_session_id":entry["source_session_id"],"content":format!("[Internal transfer] {content}")});
+        if hosted {
+            event["context_join_gate"] = json!(true);
+        }
+    } else if event["source"] == "loom" && event["type"] == "context.joined" {
+        event = forks::result_input(c, owner, event)?;
     } else {
         event["content"] = delivery::event_content(&event);
     }
@@ -320,9 +350,12 @@ impl Store {
             delivery::Admission::Inbox(&receipt, &input),
         )?;
         let rid = field(&accepted, "run_id")?;
+        let dedicated = first["context_join_id"].is_string();
         consume(c, owner, first, rid)?;
         let mut run = load(c, owner, "run", rid)?;
-        for entry in items {
+        // A continuation has a distinct delivery obligation. Never combine it
+        // with fresh input or let an unrelated busy Run claim it as a pull.
+        for entry in items.take_while(|e| !dedicated && e["context_join_id"].is_null()) {
             append(c, owner, &mut run, entry, 0)?;
         }
         run["matter_id"] = m["matter_id"].clone();

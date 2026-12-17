@@ -196,6 +196,128 @@ async fn restart_after_outer_registration_respects_executor_availability() {
 }
 
 #[tokio::test]
+async fn native_context_fork_uses_ordinary_worker_and_read_only_provider_contract() {
+    let home = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let observed = requests.clone();
+    let model=Router::new().route("/v1/chat/completions",post(move|Json(request):Json<Value>|{
+        let observed=observed.clone();
+        async move {
+            let mut calls=observed.lock().await;
+            calls.push(request);
+            let call=|name:&str,args:Value|json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+                "tool_calls":[{"id":"proposal","type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]});
+            let answer=|text:&str|json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}]});
+            Json(match calls.len(){
+                1=>call("context_dfork",json!({"branches":[{"mode":"simulate","task":"invent alternatives","name":"A"},
+                       {"mode":"inspect","task":"check local evidence","name":"B"}],"wait_for_results":true})),
+                2=>call("code_exec",json!({"code":"return 42"})),
+                3=>call("sessions_dhistory",json!({})),
+                4=>answer(r#"{"conclusion":"requires confirmation","assumptions":[]}"#),
+                _=>answer("new answer")
+            })
+        }
+    }));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, model).await.unwrap() });
+    let mut app = open_app(home.path(), &endpoint);
+    app.db = app.db.with_catalog(app.catalog.clone()).unwrap();
+    app.catalog
+        .create_agent(
+            "u",
+            false,
+            json!({"id":"reader","name":"reader","model":{"default":"fixture"},
+           "tools":[{"tool":"context.fork"},{"tool":"context.join"},{"tool":"sessions.history"}]}),
+        )
+        .unwrap();
+    let parent = app
+        .db
+        .bind_matter(
+            "u",
+            "reader",
+            &json!({"matter_id":"design","title":"Design","goal":"verify"}),
+        )
+        .unwrap();
+    let e = app
+        .db
+        .post_event(
+            "u",
+            json!({"source":"user","type":"message","content":"Can we do this?"}),
+            None,
+        )
+        .unwrap();
+    let receipt = app
+        .db
+        .post_matter_input(
+            "u",
+            "reader",
+            "design",
+            &json!({"event_id":e["id"]}),
+            Some(4),
+        )
+        .unwrap();
+    let next = || app.db.claim("test", 120).unwrap().unwrap();
+    let first = next();
+    step(&app, &first).await.unwrap();
+    let yielded = app
+        .db
+        .get("u", "run", s(&receipt, "run_id").unwrap())
+        .unwrap();
+    assert_eq!(yielded["status"], "completed", "{yielded}");
+    assert!(yielded["context_wait"]["join_id"].is_string());
+    let simulator = next();
+    let denied = step(&app, &simulator).await.unwrap_err();
+    assert!(denied.to_string().contains("scope_denied"));
+    app.db
+        .finish(&simulator, "failed", json!({"error":denied.to_string()}))
+        .unwrap();
+    assert_eq!(
+        app.db
+            .list("u", "tool_call", Some(s(&simulator.run, "id").unwrap()))
+            .unwrap(),
+        json!([])
+    );
+    let inspector = next();
+    step(&app, &inspector).await.unwrap();
+    let after_read = next();
+    assert_eq!(after_read.run["id"], inspector.run["id"]);
+    step(&app, &after_read).await.unwrap();
+    assert_eq!(app.db.pump_context(None).unwrap(), 1);
+    let resumed = next();
+    assert_eq!(resumed.run["session_id"], parent["session_id"]);
+    assert_eq!(resumed.run["input"]["results"][0]["state"], "failed");
+    assert_eq!(resumed.run["input"]["results"][1]["state"], "ready");
+    step(&app, &resumed).await.unwrap();
+    let completed = app
+        .db
+        .get("u", "run", s(&resumed.run, "id").unwrap())
+        .unwrap();
+    assert_eq!(completed["output"], "new answer");
+    let records = requests.lock().await;
+    assert_eq!(records.len(), 5);
+    assert!(records[0]["tools"].to_string().contains("context_dfork"));
+    assert!(objects(&records[1]["tools"]).is_empty());
+    assert_eq!(objects(&records[2]["tools"]).len(), 1);
+    assert_eq!(
+        records[2]["tools"][0]["function"]["name"],
+        "sessions_dhistory"
+    );
+    assert!(records[3]["messages"].to_string().contains("context.task"));
+    assert!(
+        records[4]["messages"]
+            .to_string()
+            .contains("requires confirmation")
+    );
+    assert!(
+        !records[4]["messages"]
+            .to_string()
+            .contains("invent alternatives")
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn restart_after_first_child_registration_completes_that_child_once() {
     recover_initial_tool_registration(true).await;
 }

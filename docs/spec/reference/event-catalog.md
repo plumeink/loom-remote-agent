@@ -55,7 +55,7 @@
 | `run.reply_ready` | 答复内容、目标和 replyq 待发项已持久化 | `run_id:string, session_id:string, reply_id:string` | 通知发送器从 replyq 领取，由目标的实际确认决定交付结果。 |
 | `run.completed`、`run.failed` | Run 直接进入终态，或已准备的 Reply 得到明确交付结果 | 两种变体：直接结束 `{run_id:string,session_id:string}`；Reply 结算 `{run_id:string,reply_id:string}` | 经 run_id 查询权威结果及所属 Session。监听器须能接受只带 reply_id 的变体。 |
 | `run.cancelled` | control Delivery 成功取消运行，或宿主终态提交路径结束运行 | `run_id:string, session_id:string, delivery_id?:string`，由 control Delivery 产生时必带 delivery_id | 宿主提交终态时撤销执行租约。 |
-| `branch.created` | 宿主按父 Session 的指定历史位置创建独立分支 | `parent_session_id:string, session_id:string, at:integer`，at 从 1 起，含指定位置 | 分支历史已固定。 |
+| `branch.created` | 宿主从父历史创建子 Session | 共有 `parent_session_id:string, session_id:string`。手动入口的 `at:integer` 从 1 起且含指定位置。[内置派生](contracts.md#context-tools)使用 `cut_seq:integer, group:string`。 | 表示子会话已创建，不代表结果就绪、接回或交付。不得把行号当稳定切点。 |
 | `dispatch.triggered` | direct 触发未指定原事件，或 schedule 到期 | `dispatch_id:string, due?:integer`，仅 schedule 带 due（Unix UTC 秒） | 调度器使用该 Event 进行当次规则求值；direct 指定原 Event 时复用它。 |
 | `dispatch.message` | 正式 Dispatch 求值中的某个目标附带替换消息，该项目投递成功 | `dispatch_id:string, source_event_id:string, content:json`，来源 ID 为触发此求值的 Event | 同事务生成该目标的 Delivery；预演只返回求值结果。 |
 
@@ -71,6 +71,13 @@
 ```
 
 自动保存的大结果可在内容块内带 `note_ref`；顶层 result 本身带该键时，tool Event 也在顶层复制它。外部结果端点强制 Idempotency-Key，核验 tool 绑定的来源、作业及当前状态。工具历史中的 `role:"tool"` 条目引用 Event ID，与总线 Event 各有自己的结构。[Delivery 与 Run](../../../src/store/delivery.rs) · [等待与工具、模型事件](../../../src/store/work.rs) · [系统提示](../../../src/store/prompt.rs) · [审批和分支](../../../src/store/extensions.rs) · [Reply 结算](../../../src/store/replies.rs) · [定时触发](../../../src/dispatch.rs) · [派生消息](../../../src/store/dispatch.rs)
+
+### 派生任务的内部 Event
+
+除已发布的 `branch.created` 外，宿主还直接保存两类 `source="loom"` 的定向 Event。它们沿任务和等待记录推进，不能假定收到同名总线通知就能启动或接管运行。
+
+- [`context.task`](../../../src/store/matter/forks.rs) 将任务、模式、引用及允许的背景作为 `content` 交给子 Session 对应的 Run。
+- [`context.joined`](../../../src/store/matter/forks/joins.rs) 带 `join_id, group, parent_event_id, parent_run_id, context_join_gate, matter_id, agent_id, results`。独立会话的 `matter_id` 可为空。各成员记录 `session_id, mode, state, result_ref, result_id`。结果引用仅在目标运行准备输入时核对和展开。等待就绪与原问题已经答复分别判定。
 
 ## 谁需要监听
 
