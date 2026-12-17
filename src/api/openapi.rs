@@ -88,6 +88,9 @@ const ADMIN: &[(&str, &str)] = &[
 ];
 pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value {
     let mut routes = PUBLIC.to_vec();
+    if !who.source {
+        routes.push(("agents/{id}/interpret", "post"));
+    }
     if !who.source || who.admin {
         routes.push(("sessions/{id}/wakeups", "get post"));
         routes.extend([
@@ -185,6 +188,19 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
             if matches!(method, "post" | "patch") {
                 op["requestBody"] =
                     json!({"content":{"application/json":{"schema":{"type":"object"}}}});
+            }
+            if path == "agents/{id}/interpret" {
+                op["summary"] = json!(
+                    "One stateless JSON interpretation using the owned Agent's default model"
+                );
+                op["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{
+                    "type":"object","additionalProperties":false,"required":["instruction","input"],
+                    "properties":{"instruction":{"type":"string","minLength":1,"description":"Up to 8192 UTF-8 bytes"},
+                        "input":{"type":"object","description":"Up to 65536 bytes of compact JSON"}}
+                }}}});
+                op["responses"]["422"] =
+                    json!({"description":"The answer was not a complete JSON object"});
+                op["responses"]["429"] = json!({"description":"Background capacity exhausted"});
             }
             if path == "sessions/{id}/wakeups" {
                 if method == "get" {

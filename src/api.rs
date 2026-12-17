@@ -9,6 +9,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 pub(crate) mod oi_connect;
+mod interpret;
 mod openapi;
 mod stream;
 mod webui;
@@ -351,6 +352,7 @@ async fn route(
             .create_agent(o, who.admin, body)
             .map_err(catalog_err),
         ("GET", ["agents", id]) => app.catalog.get_agent(o, who.admin, id).map_err(catalog_err),
+        ("POST", ["agents", id, "interpret"]) => interpret::run(app, who, id, body).await,
         ("DELETE", ["agents", id]) => app
             .catalog
             .delete_agent(o, who.admin, id, &body)
