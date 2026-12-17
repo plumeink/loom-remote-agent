@@ -508,6 +508,50 @@ impl Store {
         self.update_call_then(work, kind, cid, patch, |_| Ok(()))
     }
 
+    /// Retain the event marker so re-granting a tool cannot restore a
+    /// revoked projection or make the original event snapshot visible again.
+    pub(crate) fn invalidate_host_context(&self, work: &Work) -> Result<()> {
+        self.tx(|c| {
+            let mut run = run_for_lease(c, work)?;
+            if run["current_host_context"] == work.run["current_host_context"] {
+                run["current_host_context"]["context"] = Value::Null;
+                save(c, "run", &run)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Keep the host's replacement snapshot separate from the business
+    /// receipt. Both commit together, including when resuming a partial batch.
+    pub(crate) fn commit_host_result(
+        &self,
+        work: &Work,
+        cid: &str,
+        result: Value,
+        update: Value,
+    ) -> Result<Value> {
+        self.update_call_then(
+            work,
+            "tool_call",
+            cid,
+            json!({"status":"completed", "result":result}),
+            |c| {
+                let mut run = load(
+                    c,
+                    field(&work.run, "owner")?,
+                    "run",
+                    field(&work.run, "id")?,
+                )?;
+                // Late receipts after Stop are historical effects only.
+                if !terminal(&run["status"]) {
+                    run["current_host_context"] = update;
+                    save(c, "run", &run)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
     pub(super) fn update_call_then(
         &self,
         work: &Work,

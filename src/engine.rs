@@ -106,6 +106,11 @@ fn stored_history(v: &Value) -> Vec<Value> {
         let Some(role) = m["role"].as_str() else {
             continue;
         };
+        // The Session keeps failures for diagnostics. They were never
+        // accepted as assistant answers, including on an ordinary new Run.
+        if role == "assistant" && m["status"] == "failed" {
+            continue;
+        }
         if !matches!(role, "user" | "assistant" | "tool") {
             continue;
         }
@@ -187,13 +192,11 @@ fn run_history(
     app: &App,
     owner: &str,
     run: &Value,
-    mut base: Vec<Value>,
+    base: Vec<Value>,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     if run["input"]["type"] != "run.control" || run["input"]["source"] != "loom" {
         return Ok((vec![], stored_history(&Value::Array(base))));
     }
-    // A Run failure stored for display is not something the assistant told the user.
-    base.retain(|m| m["role"] != "assistant" || m["status"] != "failed");
     let checkpoint = &run["continuation_checkpoint"];
     let Some(call_id) = checkpoint["model_call_id"].as_str() else {
         return Ok((vec![], stored_history(&Value::Array(base))));
@@ -209,7 +212,9 @@ fn run_history(
     }
     let frozen = app.db.get(owner, "model_call", call_id)?;
     let mut history = objects(&frozen["messages"]);
-    history.retain(|m| m["role"] != "system" && m["source"] != "goal");
+    history.retain(|m| {
+        m["role"] != "system" && !matches!(m["source"].as_str(), Some("goal" | "host_context"))
+    });
     for message in &mut history {
         message.as_object_mut().unwrap().remove("context_protected");
         if message["source"] != "tool_evidence" && message["content"].is_array() {
@@ -664,6 +669,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         .min();
     let exhausted = budget.is_some_and(|n| round >= n);
     let final_round = budget.is_some_and(|n| n.checked_sub(1) == Some(round));
+    let penultimate = budget.is_some_and(|n| n.checked_sub(2) == Some(round));
     let policy = if goal.is_some() {
         app.catalog.goal_strategy(&json!({"completed":run["goal_completed"]==true,"cancelled":false,"budget_exhausted":exhausted,"unrecoverable":false,"waiting":false})).map_err(anyhow::Error::msg)?
     } else {
@@ -700,17 +706,13 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         return Ok(());
     }
     if exhausted {
-        let partial = run
-            .get("progress")
-            .filter(|p| !p.is_null())
-            .cloned()
-            .or_else(|| {
-                transcript
-                    .iter()
-                    .rev()
-                    .find_map(|m| m.get("content").filter(|c| !c.is_null()).cloned())
-            });
-        app.db.finish(w,"failed",json!({"stop_reason":"model round budget exhausted","partial_result":partial,"transcript":transcript}))?;
+        // A raw tool receipt or draft cannot stand in for a progress report.
+        let mut patch =
+            json!({"stop_reason":"model round budget exhausted","transcript":transcript});
+        if let Some(progress) = run["progress"].as_str().filter(|p| !p.trim().is_empty()) {
+            patch["partial_result"] = json!(progress);
+        }
+        app.db.finish(w, "failed", patch)?;
         return Ok(());
     }
     if progress && final_round {
@@ -796,7 +798,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         w
     };
     let run = &w.run;
-    let schema = if progress || final_round {
+    let mut schema = if progress || final_round {
         vec![]
     } else if branch {
         projected_schemas(&directory, false, &Value::Null)
@@ -804,15 +806,33 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             .filter(|t| t["function"]["name"] == "sessions_dhistory")
             .collect()
     } else {
+        // A nominated tool is visible for this request only. Only an actual
+        // search below updates the Run's persistent presentation list.
+        let visible = discovery::nomination(run, prompt_directory).and_then(|tool| {
+            let id = tool["id"].as_str()?;
+            app.catalog
+                .authorize(owner, false, agent_id, id, tool)
+                .ok()?;
+            Some(json!([id]))
+        });
         executable_schemas(
             app,
             owner,
             agent_id,
             prompt_directory,
             goal.is_some() && run["goal_completed"] != true,
-            &run["disclosed_host_tools"],
+            visible.as_ref().unwrap_or(&run["disclosed_host_tools"]),
         )
     };
+    // A deferred signature discovered now would first be usable after the
+    // tool window has closed. Preserve all currently offered operations.
+    let pause_discovery =
+        run["discovery_pause"] == json!([round, run["inputs"].as_array().map(Vec::len)]);
+    if pause_discovery
+        || (penultimate && round > 0 && discovery::progressive_hosts(prompt_directory))
+    {
+        schema.retain(|s| s["function"]["name"] != "search_tools");
+    }
     let all_history = app.db.history(owner, sid)?;
     let history_items = objects(&all_history);
     // Build a fixed start-of-run prefix. Later independent work is outside this Run's input.
@@ -824,7 +844,30 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         base.push(item);
     }
     let (frozen, mut conversation) = run_history(app, owner, run, base)?;
-    let inputs = objects(&run["inputs"]);
+    let mut inputs = objects(&run["inputs"]);
+    let snapshot = &run["current_host_context"];
+    if let Some(input) = current_host_input(&mut inputs)
+        && input["id"] == snapshot["event_id"]
+        && let Some(id) = snapshot["tool_id"].as_str()
+    {
+        let current = snapshot["context"].is_object()
+            && prompt_directory.iter().any(|t| {
+                t["source"] == "host"
+                    && t["id"] == id
+                    && t["revision"] == snapshot["revision"]
+                    && app.catalog.authorize(owner, false, agent_id, id, t).is_ok()
+            });
+        if !current && snapshot["context"].is_object() {
+            app.db.invalidate_host_context(w)?;
+        }
+        // A progress reply can run before asynchronous siblings have settled.
+        // Do not expose a partial batch, or fall back to the initial material.
+        input["host_context"] = if current && !(progress && run["pending_batch"].is_array()) {
+            snapshot["context"].clone()
+        } else {
+            Value::Null
+        };
+    }
     let trigger = if branch {
         None
     } else {
@@ -979,7 +1022,14 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         sections.push(format!("Return the final answer as a JSON value matching this schema. Intermediate tool results retain their own types.\n{}",run["result_schema"]));
     }
     if final_round {
-        sections.push("This is the final model round allowed for this Run. Give the user a final answer now, using only the evidence already available. If the request is complete, give the result. Otherwise, state what was completed, the specific blocker or remaining work, and the next concrete step. Take the latest tool results and errors into account. Use the user's language and honor any required output schema.".into());
+        sections.push("This is the final model round allowed for this Run. All tools are closed. Output only the final answer, without calls or tool markup. Use the user's language and honor any required output schema. Use the actual receipts and current status. A directory listing proves existence only. If something remains unresolved, state the verified progress, specific gap and next step. Do not claim an unconfirmed action.".into());
+    } else if !progress {
+        if pause_discovery {
+            sections.push("The previous discovery batch added nothing. Search is paused for this request. Use only an already available operation that can change the result or answer from current evidence.".into());
+        }
+        if penultimate {
+            sections.push("Two model rounds remain including this one. This is the last chance to use an available tool. Check the results already received. If sufficient, deliver now. Otherwise use this batch only to resolve a gap that could change the answer. The next round can only deliver text.".into());
+        }
     }
     let continuation = !progress
         && !final_round
@@ -1000,6 +1050,9 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     messages = project_tool_images(messages);
     let insert = usize::from(messages.first().is_some_and(|m| m["role"] == "system"));
     messages.splice(insert..insert, frozen);
+    if final_round {
+        discovery::close(&mut messages);
+    }
     let limit = context::context_limit(agent) as usize;
     context::bound_tool_results(
         &mut messages,
@@ -1049,7 +1102,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         };
         let key = format!("model:{step}:{}:{name}", inputs.len());
         let previous = app.db.model_call_by_key(owner, rid, &key)?;
-        let call = if let Some(old) = previous {
+        let mut call = if let Some(old) = previous {
             old
         } else {
             let before_bytes = context::input_bytes(request_messages);
@@ -1106,7 +1159,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         };
         if call["status"] == "completed" {
             directory = objects(&call["tool_directory"]);
-            accepted = Some(call["message"].clone());
+            accepted = Some((call["message"].take(), call["tools"].take()));
             break;
         }
         if call["status"] == "failed" {
@@ -1121,7 +1174,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         match response {
             Ok(reply) if matches!(reply.finish_reason.as_str(), "stop" | "tool_calls") => {
                 directory = objects(&call["tool_directory"]);
-                accepted = Some(reply.message);
+                accepted = Some((reply.message, call["tools"].take()));
                 break;
             }
             Ok(reply) => {
@@ -1150,7 +1203,13 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             }
         }
     }
-    let message = accepted.ok_or_else(|| anyhow!(last_error))?;
+    let Some((message, offered)) = accepted else {
+        if final_round {
+            app.db.finish(w,"failed",json!({"round":round+1,"stop_reason":"no valid final response","error":last_error,"transcript":transcript,"pending_batch":null}))?;
+            return Ok(());
+        }
+        bail!(last_error)
+    };
     let requests = objects(&message["tool_calls"]);
     let answer = message["content"].as_str().unwrap_or("").to_owned();
     if branch
@@ -1161,7 +1220,9 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         bail!("scope_denied: read-only context cannot execute this tool");
     }
     if final_round && (!requests.is_empty() || answer.trim().is_empty()) {
-        bail!("final round requires a text response with no tool calls")
+        app.db.finish(w,"failed",json!({"round":round+1,"stop_reason":"no valid final response",
+            "error":"final round requires a text response with no tool calls","transcript":transcript,"pending_batch":null}))?;
+        return Ok(());
     }
     if progress {
         let patch = if requests.is_empty() && !answer.trim().is_empty() {
@@ -1228,8 +1289,10 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     let mut waits = vec![];
     let mut marked = run["goal_completed"] == true;
     let mut disclosed = run["disclosed_host_tools"].clone();
+    let mut stalled = true;
     for (i, req) in requests.iter().enumerate() {
         let name = s(&req["function"], "name")?;
+        stalled &= name == "search_tools";
         let args = serde_json::from_str(req["function"]["arguments"].as_str().unwrap_or("{}"))
             .unwrap_or(Value::Null);
         let provider_id = s(req, "id")?;
@@ -1246,15 +1309,25 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         let (call_id, out) = tools::top(
             app,
             w,
-            &directory,
+            tools::Offer {
+                directory: &directory,
+                schemas: &offered,
+            },
             name,
             args,
             &format!("tool:{step}:{}:{i}", inputs.len()),
             requests.len(),
         )
         .await?;
-        if name == "search_tools" && discovery::progressive_hosts(&directory) {
-            disclosed = discovery::disclose(&directory, &disclosed, &out);
+        if name == "search_tools" {
+            let receipt = discovery::receipt(run, &transcript, &disclosed, req, &out);
+            let repeated = receipt["discovery_repeated"] == true;
+            stalled &= repeated && out["has_more"] == false;
+            if !repeated && discovery::progressive_hosts(&directory) {
+                disclosed = discovery::disclose(&directory, &disclosed, &out);
+            }
+            transcript.push(receipt);
+            continue;
         }
         if let Some(list) = out["waiting_for"].as_array() {
             waits.extend(list.iter().cloned());
@@ -1264,7 +1337,9 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 .push(json!({"role":"tool","tool_call_id":provider_id,"content":out.to_string()}));
         }
     }
-    let patch = json!({"transcript":transcript,"round":round+1,"goal_completed":marked,"disclosed_host_tools":disclosed,"pending_batch":if pending.is_empty(){Value::Null}else{json!(pending)},"waiting_for":waits,"next_reason":"tool_result","wake_reason":null});
+    let patch = json!({"transcript":transcript,"round":round+1,"goal_completed":marked,"disclosed_host_tools":disclosed,
+        "discovery_pause":stalled.then_some((round+1,inputs.len())),
+        "pending_batch":if pending.is_empty(){Value::Null}else{json!(pending)},"waiting_for":waits,"next_reason":"tool_result","wake_reason":null});
     app.db.finish(
         w,
         if waits.is_empty() {
@@ -1287,15 +1362,32 @@ fn wakeup_content(event: &Value) -> Option<Value> {
     })
 }
 
+fn host_event(event: &Value) -> bool {
+    event["id"].is_string()
+        && event["host_context"]["data"].is_object()
+        && event["type"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("one.") || v == "context.joined")
+}
+
+// Only the most recent host input describes current state. Keep the older
+// authors' words in the request but never reintroduce their initial snapshots
+// when a later input takes over the Run's single replacement slot.
+fn current_host_input(inputs: &mut [Value]) -> Option<&mut Value> {
+    let mut host_inputs = inputs.iter_mut().rev().filter(|event| host_event(event));
+    let current = host_inputs.next()?;
+    for previous in host_inputs {
+        previous["host_context"] = Value::Null;
+    }
+    Some(current)
+}
+
 // A host snapshot belongs only to its original event. Do not replay stale
 // status as durable history, or attribute its words to the human author.
 fn input_messages(event: &Value) -> Vec<Value> {
     let mut messages = Vec::with_capacity(3);
     if let (Some(id), Some(status)) = (event["id"].as_str(), event["host_context"].as_object())
-        && status.get("data").is_some_and(Value::is_object)
-        && event["type"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("one.") || v == "context.joined")
+        && host_event(event)
     {
         let cid = format!("status_{id}");
         messages.push(
@@ -1303,8 +1395,19 @@ fn input_messages(event: &Value) -> Vec<Value> {
             "content":null,"reasoning_content":"","context_protected":true,"tool_calls":[{
             "id":cid,"type":"function","function":{"name":"context_status","arguments":"{}"}}]}),
         );
-        messages.push(json!({"role":"tool","source":"host_context","source_event_id":id,
-            "context_protected":true,"tool_call_id":cid,"content":event["host_context"].to_string()}));
+        // Hints are transport metadata. Do not turn even a rejected ID into
+        // a statement or instruction visible to the model.
+        let content = if status.contains_key("discovery_hint") {
+            let mut public = status.clone();
+            public.remove("discovery_hint");
+            Value::Object(public).to_string()
+        } else {
+            event["host_context"].to_string()
+        };
+        messages.push(
+            json!({"role":"tool","source":"host_context","source_event_id":id,
+            "context_protected":true,"tool_call_id":cid,"content":content}),
+        );
     }
     messages.push(input_message(event));
     messages
@@ -1313,14 +1416,52 @@ fn input_messages(event: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod host_context_tests {
     use super::*;
+
+    #[test]
+    fn later_host_input_supersedes_earlier_state_but_keeps_authorship() {
+        let mut inputs = vec![
+            json!({"id":"e1","type":"one.message","content":"first","host_context":{"data":{"old":true}}}),
+            json!({"id":"e2","type":"context.joined","content":"second","host_context":{"data":{}}}),
+            json!({"id":"e3","type":"message","content":"third"}),
+        ];
+        assert_eq!(current_host_input(&mut inputs).unwrap()["id"], "e2");
+        let messages: Vec<_> = inputs.iter().flat_map(input_messages).collect();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0]["content"], "first");
+        assert_eq!(messages[2]["source_event_id"], "e2");
+        assert_eq!(messages[3]["content"], "second");
+        assert_eq!(messages[4]["content"], "third");
+    }
+
+    #[test]
+    fn failed_diagnostics_do_not_become_previous_answers() {
+        let history = stored_history(&json!([
+            {"role":"user","content":"request"},
+            {"role":"assistant","status":"progress","content":"waiting"},
+            {"role":"tool","status":"failed","content":"denied"},
+            {"role":"assistant","status":"failed","content":"discarded"},
+            {"role":"assistant","status":"completed","content":"verified"}
+        ]));
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[1]["content"], "waiting");
+        assert_eq!(history[2]["source"], "tool_evidence");
+        assert_eq!(history[3]["content"], "verified");
+    }
+
     #[test]
     fn snapshot_preserves_authorship_and_does_not_replay_as_history() {
         let e = json!({"id":"e1","type":"one.channel.message_observed","content":"hello",
-            "host_context":{"data":{"recalled":["prior"]}}});
+            "host_context":{"data":{"recalled":["prior"]},"discovery_hint":"unmentioned.tool"}});
         let input = input_messages(&e);
         assert_eq!(input.len(), 3);
         assert_eq!(input[0]["tool_calls"][0]["id"], input[1]["tool_call_id"]);
         assert_eq!(input[1]["source"], "host_context");
+        assert!(
+            !input[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("discovery_hint")
+        );
         assert_eq!(input[2]["content"], "hello");
         let history = stored_history(&json!([{"event":e,"role":"user","content":"hello"}]));
         assert_eq!(history.len(), 1);

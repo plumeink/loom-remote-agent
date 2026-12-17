@@ -48,7 +48,23 @@ pub(super) async fn complete(
                 }
             },
         )
-        .await;
+        .await
+        .and_then(|reply| {
+            // A structurally valid call is still invalid on a text-only
+            // closing turn. Discard its draft with the attempt, record
+            // usage, and use the same bounded protocol-repair budget.
+            if call["reason"] == "round_limit_summary" && !reply.tool_calls.is_empty() {
+                return Err(ModelError {
+                    message: "final round requires a text response with no tool calls".into(),
+                    retryable: false,
+                    rejected_response: Some(Box::new(json!({
+                        "choices":[{"message":reply.message,"finish_reason":reply.finish_reason}],
+                        "usage":reply.usage
+                    }))),
+                });
+            }
+            Ok(reply)
+        });
         if stream_error.is_none()
             && let Ok(reply) = &response
             && matches!(reply.finish_reason.as_str(), "stop" | "tool_calls")

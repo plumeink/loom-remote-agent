@@ -36,7 +36,10 @@ struct Binding {
 pub(super) struct HostTools(BTreeMap<(String, String), Binding>);
 
 pub(crate) enum Outcome {
-    Returned(Value),
+    Returned {
+        result: Value,
+        context: Option<Value>,
+    },
     Rejected(u16),
     Uncertain,
 }
@@ -197,6 +200,12 @@ impl Catalog {
         if !response.status().is_success() {
             return Ok(Outcome::Uncertain);
         }
+        // Only a trusted host can opt into the envelope. A tool returning
+        // arbitrary JSON (including a key named host_context) cannot do so.
+        let envelope = response
+            .headers()
+            .get("loom-host-context")
+            .is_some_and(|v| v == "1");
         let mut data = Vec::new();
         loop {
             match response.chunk().await {
@@ -214,12 +223,25 @@ impl Catalog {
             .to_str()
             .map_err(|_| "invalid host credential")?
             .trim_start_matches("Bearer ");
-        let Ok(result) = serde_json::from_slice::<Value>(&data) else {
+        let Ok(mut result) = serde_json::from_slice::<Value>(&data) else {
             return Ok(Outcome::Uncertain);
         };
         if result.get("waiting_for").is_some() || result.to_string().contains(secret) {
             return Ok(Outcome::Uncertain);
         }
-        Ok(Outcome::Returned(result))
+        let context = if envelope {
+            if !result["host_context"]["data"].is_object()
+                || result.get("result").is_none()
+                || result["result"].get("waiting_for").is_some()
+            {
+                return Ok(Outcome::Uncertain);
+            }
+            let status = result["host_context"].take();
+            result = result["result"].take();
+            Some(status)
+        } else {
+            None
+        };
+        Ok(Outcome::Returned { result, context })
     }
 }

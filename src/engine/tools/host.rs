@@ -41,7 +41,25 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
         app.db
             .update_call(w, "tool_call", cid, json!({"host_attempts":attempts}))?;
         match app.catalog.invoke_host(&current, &request).await {
-            Ok(Outcome::Returned(value)) => return settle(app, w, call, Ok(value)),
+            Ok(Outcome::Returned { result, context }) => {
+                let Some(event) = w.run["inputs"].as_array().and_then(|inputs| inputs.last())
+                else {
+                    return settle(app, w, call, Ok(result));
+                };
+                if let Some(mut status) = context
+                    && call["entry"] == "direct"
+                    && super::super::host_event(event)
+                {
+                    status.as_object_mut().unwrap().remove("discovery_hint");
+                    status["source_tool_call_id"] = json!(cid);
+                    let update = json!({"event_id":event["id"],"tool_id":name,
+                        "revision":tool["revision"],"context":status});
+                    let receipt = store_parts(app, call, result)?;
+                    let saved = app.db.commit_host_result(w, cid, receipt, update)?;
+                    return Ok(result_of(&saved));
+                }
+                return settle(app, w, call, Ok(result));
+            }
             Ok(Outcome::Rejected(status)) if attempts == 1 => {
                 return settle(
                     app,

@@ -132,19 +132,22 @@ pub(super) fn wire_message(message: &Value) -> Value {
 }
 
 fn request_messages(route: &ModelRoute, messages: &[Value], tools: &[Value]) -> Vec<Value> {
-    let replay_reasoning = !tools.is_empty() && route.requires_reasoning();
+    let replay_reasoning = route.requires_reasoning();
     messages
         .iter()
         .map(|message| {
             let mut wire = wire_message(message);
-            // Host summaries, Session history and control markers can have no model
-            // reasoning. DeepSeek requires the string even then on tool-enabled turns.
-            // Normalize only on the wire so saved checkpoints and their hashes still replay.
-            if replay_reasoning
-                && wire["role"] == "assistant"
-                && wire["reasoning_content"].is_null()
-            {
-                wire["reasoning_content"] = json!("");
+            // Closing disables new operations. It does not change the wire
+            // contract of previous native calls, including host markers.
+            if replay_reasoning && wire["role"] == "assistant" {
+                let paired = wire["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty());
+                if (tools.is_empty() && paired)
+                    || (!tools.is_empty() && wire["reasoning_content"].is_null())
+                {
+                    wire["reasoning_content"] = json!("");
+                }
             }
             wire
         })
@@ -552,6 +555,34 @@ mod tests {
                 .is_none()
         );
         assert!(messages[1].get("reasoning_content").is_none());
+    }
+    #[test]
+    fn tool_free_request_uses_empty_provider_fields_on_native_and_host_pairs() {
+        let mut route = ModelRoute {
+            model: "deepseek-fixture".into(),
+            base_url: String::new(),
+            api_key_env: None,
+            replay_reasoning: false,
+        };
+        let messages = [
+            json!({"role":"assistant","source":"host_context","tool_calls":[{"id":"host"}],"content":null}),
+            json!({"role":"tool","tool_call_id":"host","content":"{}"}),
+            json!({"role":"user","content":"input"}),
+            json!({"role":"assistant","tool_calls":[{"id":"native"}],"content":null,"reasoning_content":"fixture-marker"}),
+            json!({"role":"tool","tool_call_id":"native","content":"{}"}),
+        ];
+        for alias in [false, true] {
+            if alias {
+                route.model = "gateway".into();
+                route.replay_reasoning = true;
+            }
+            let wire = request_messages(&route, &messages, &[]);
+            assert_eq!(wire[0]["reasoning_content"], "");
+            assert_eq!(wire[3]["reasoning_content"], "");
+            assert_eq!(wire[0]["tool_calls"][0]["id"], wire[1]["tool_call_id"]);
+            assert_eq!(wire[3]["tool_calls"][0]["id"], wire[4]["tool_call_id"]);
+            assert!(wire[2].get("reasoning_content").is_none());
+        }
     }
     #[test]
     fn preserves_tool_pair_and_provider_continuation() {

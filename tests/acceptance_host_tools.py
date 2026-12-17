@@ -17,6 +17,7 @@ class HostTools(unittest.TestCase):
         self.requests = []
         self.secret = "fixture-host-secret"
         self.respond = lambda n: (200, {"message": "confirmed"})
+        self.context_header = False
         host = self
 
         class Endpoint(BaseHTTPRequestHandler):
@@ -31,6 +32,8 @@ class HostTools(unittest.TestCase):
                 body = json.dumps(result).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
+                if host.context_header:
+                    self.send_header("Loom-Host-Context", "1")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -154,6 +157,274 @@ class HostTools(unittest.TestCase):
         self.assertIn("device_ditem_u00",worker)
         self.assertNotIn("device_ditem_u01",worker)
         self.no_secrets(self.provider.calls)
+
+    def nominated_run(self, respond):
+        self.api("PATCH", "agents/main", {"tools": [t["id"] for t in self.group]})
+        text = "请用 device.item_31 检查一次。"
+        event = self.api("POST", "events", {
+            "source": "user", "type": "one.channel.message_observed", "content": text,
+            "payload": {"channel": "one", "text": text},
+            "host_context": {"data": {}, "discovery_hint": "device.item_31"},
+        })
+        self.provider.respond = respond
+        delivery = self.api("POST", f"events/{event['id']}/deliveries",
+                            {"target": {"session_id": self.sid}, "action": "start_run"})
+        run = self.app.wait(delivery["run_id"], timeout=15)
+        self.assertEqual(run["status"], "completed", run)
+        self.assertFalse(self.provider.errors)
+        return run
+
+    def test_host_nomination_expires_after_one_request(self):
+        # A repeated guess on the next request must not reach the host.
+        name = "device_ditem_u31"
+        answers = iter([tool(name, {"mode": "read"}), tool(name, {"mode": "read"}), answer("done")])
+        run = self.nominated_run(lambda p: next(answers))
+        names = [[t["function"]["name"] for t in p["tools"] if t["function"]["name"].startswith("device_d")]
+                 for p in self.provider.calls]
+        self.assertEqual(names, [[name], [], []])
+        self.assertNotIn("discovery_hint", json.dumps(self.provider.calls))
+        self.assertEqual([r[-1]["tool_id"] for r in self.requests], ["device.item_31"])
+        self.assertFalse(run.get("disclosed_host_tools"))
+
+    def test_host_nomination_cannot_survive_revocation_before_dispatch(self):
+        def respond(payload):
+            if len(self.provider.calls) == 1:
+                self.api("PATCH", "agents/main", {"tools": []})
+                return tool("device_ditem_u31", {"mode": "read"})
+            return answer("done")
+
+        run = self.nominated_run(respond)
+        self.assertIn("device_ditem_u31", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
+        call, = self.api("GET", f"runs/{run['id']}/tool-calls")
+        self.assertEqual(call["status"], "failed")
+        self.assertFalse(self.requests)
+
+    def test_authorized_snapshot_replaces_only_the_current_input_after_a_batch(self):
+        self.context_header = True
+        self.respond = lambda n: (200, {
+            "result": {"observed": n}, "host_context": {
+                "source": "fixture", "data": {"current": f"snapshot-{n}"},
+                "discovery_hint": "device.item_12",
+            },
+        })
+        batch = tool("device_ditem_u31", {"mode": "read"})
+        message = batch["choices"][0]["message"]
+        message["tool_calls"].extend(tool("device_ditem_u31", {"mode": "next"})["choices"][0]["message"]["tool_calls"])
+        responses = iter([batch, answer("done")])
+        run = self.nominated_run(lambda p: next(responses))
+        calls = self.api("GET", f"runs/{run['id']}/tool-calls")
+        self.assertEqual([c["result"] for c in calls], [{"observed": 1}, {"observed": 2}])
+        self.assertEqual(calls[0]["step"], calls[1]["step"])
+        initial, updated = self.provider.calls
+        messages = updated["messages"]
+        self.assertEqual([m for m in initial["messages"] if m["role"] == "user"],
+                         [m for m in messages if m["role"] == "user"])
+        self.assertNotIn("snapshot-1", json.dumps(updated))
+        self.assertNotIn("discovery_hint", json.dumps(updated))
+        self.assertNotIn("device_ditem_u12", json.dumps(updated))
+        status, = [json.loads(m["content"]) for m in messages if m["role"] == "tool"
+                   and m["tool_call_id"].startswith("status_")]
+        self.assertEqual(status["data"]["current"], "snapshot-2")
+        self.assertEqual(status["source_tool_call_id"], calls[-1]["id"])
+        self.assertEqual([json.loads(m["content"]) for m in messages[-2:]],
+                         [{"observed": 1}, {"observed": 2}])
+        self.provider.respond = lambda p: answer("new run")
+        self.app.wait(self.app.send(self.sid, "next")["run_id"])
+        self.assertNotIn("snapshot-", json.dumps(self.provider.calls[-1]))
+
+    def test_business_data_without_host_header_cannot_replace_status(self):
+        value = {"result": "business", "host_context": {"data": {"fake": True}}}
+        self.respond = lambda n: (200, value)
+        replies = iter([tool("device_ditem_u31", {}), answer("done")])
+        self.nominated_run(lambda _: next(replies))
+        receipts = [json.loads(m["content"]) for m in self.provider.calls[1]["messages"]
+                    if m["role"] == "tool"]
+        self.assertEqual(receipts, [{"data": {}}, value])
+
+    def test_retried_read_and_ordinary_sibling_preserve_one_trusted_replacement(self):
+        business = {"host_context": {"data": {"claim": "untrusted"}}}
+
+        def read(n):
+            if n == 1:
+                return 503, {}
+            self.context_header = n == 2
+            if self.context_header:
+                return 200, {"result": {"read": True}, "host_context": {
+                    "data": {"references": ["old-v3"], "constraints": ["private"]},
+                    "source_tool_call_id": "forged",
+                }}
+            return 200, business
+
+        self.respond = read
+        batch = tool("device_ditem_u31", {"mode": "first"})
+        batch["choices"][0]["message"]["tool_calls"].extend(
+            tool("device_ditem_u31", {"mode": "second"})["choices"][0]["message"]["tool_calls"])
+        replies = iter([batch, answer("done")])
+        run = self.nominated_run(lambda _: next(replies))
+        first, second = self.api("GET", f"runs/{run['id']}/tool-calls")
+        self.assertEqual([r[2] for r in self.requests], [first["id"], first["id"], second["id"]])
+        initial, updated = self.provider.calls
+        self.assertNotIn("old-v3", json.dumps(initial))
+        receipts = [json.loads(m["content"]) for m in updated["messages"] if m["role"] == "tool"]
+        self.assertEqual(receipts, [
+            {"source_tool_call_id": first["id"],
+             "data": {"references": ["old-v3"], "constraints": ["private"]}},
+            {"read": True}, business,
+        ])
+
+    def test_revocation_before_model_request_discards_the_host_snapshot(self):
+        self.context_header = True
+        def revoke(_):
+            self.api("PATCH", "agents/main", {"tools": []})
+            return 200, {"result": {"ok": True}, "host_context": {"data": {"private": "revoked"}}}
+        self.respond = revoke
+        replies = iter([tool("device_ditem_u31", {}), answer("done")])
+        self.nominated_run(lambda _: next(replies))
+        updated = self.provider.calls[-1]
+        self.assertNotIn("revoked", json.dumps(updated))
+        self.assertNotIn("context_status", json.dumps(updated))
+        self.assertEqual(json.loads(updated["messages"][-1]["content"]), {"ok": True})
+
+    def test_regrant_requires_fresh_evidence_before_restoring_status(self):
+        self.context_header = True
+
+        def revoke(_):
+            self.api("PATCH", "agents/main", {"tools": []})
+            return 200, {"result": {"ok": True}, "host_context": {"data": {"revoked": True}}}
+
+        def respond(_):
+            if len(self.provider.calls) == 1:
+                return tool("device_ditem_u31", {})
+            if len(self.provider.calls) == 2:
+                self.api("PATCH", "agents/main", {"tools": [t["id"] for t in self.group]})
+                return tool("search_tools", {"query": "device.item_31"})
+            return answer("done")
+
+        self.respond = revoke
+        self.nominated_run(respond)
+        initial, denied, regranted = self.provider.calls
+        self.assertIn("context_status", json.dumps(initial))
+        self.assertNotIn("context_status", json.dumps([denied, regranted]))
+        self.assertIn("device_ditem_u31", [t["function"]["name"] for t in regranted["tools"]])
+
+    def test_progress_cannot_publish_a_partial_batch_after_restart(self):
+        self.app.stop()
+        job = self.app.home / "tools" / "ci"
+        job.mkdir(parents=True)
+        (job / "tool.yaml").write_text(json.dumps({
+            "id": "ci", "handler": "handler.lua", "exposure": "direct",
+            "input_schema": {"type": "object"}, "allowed_agents": ["main"],
+        }), encoding="utf8")
+        (job / "handler.lua").write_text(
+            'return function(ctx,args) return {status="accepted",job_id="T42"} end',
+            encoding="utf8")
+        self.app.start()
+        self.api("PATCH", "agents/main", {"tools": ["device.item_31", "home.ci"]})
+        self.context_header = True
+        self.respond = lambda _: (200, {
+            "result": {"observed": True}, "host_context": {"data": {"revision": "e17-v3"}},
+        })
+        batch = tool("device_ditem_u31", {"mode": "read"})
+        batch["choices"][0]["message"]["tool_calls"].extend(
+            tool("home_dci", {})["choices"][0]["message"]["tool_calls"])
+        replies = iter([batch, answer("waiting for T42"), answer("done")])
+        self.provider.respond = lambda _: next(replies)
+        event = self.api("POST", "events", {
+            "type": "one.channel.message_observed", "content": "check",
+            "host_context": {"data": {"revision": "initial-snapshot"}},
+        })
+        rid = self.api("POST", f"events/{event['id']}/deliveries",
+                       {"target": {"session_id": self.sid}, "action": "start_run"})["run_id"]
+        self.app.wait(rid, ("waiting",), timeout=10)
+        self.app.stop()
+        self.app.start()
+        self.app.send(self.sid, "status?", action="add_input", run_id=rid, respond_now=True)
+        state = self.app.wait(rid, ("waiting",), timeout=10)
+        self.assertEqual(state["progress"], "waiting for T42")
+        first, pending = self.api("GET", f"runs/{rid}/tool-calls")
+        self.api("POST", f"tool-calls/{pending['id']}/results",
+                 {"job_id": "T42", "status": "completed", "result": "confirmed"},
+                 token="source-token", key="done")
+        self.assertEqual(self.app.wait(rid, timeout=10)["output"], "done")
+        initial, progress, final = self.provider.calls
+        self.assertIn("initial-snapshot", json.dumps(initial))
+        self.assertNotIn("context_status", json.dumps(progress))
+        self.assertNotIn("initial-snapshot", json.dumps(final))
+        self.assertIn("e17-v3", json.dumps(final))
+        self.assertIn(first["id"], json.dumps(final))
+        self.assertIn("confirmed", json.dumps(final))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_repeated_batch_pauses_discovery_and_final_turn_keeps_observations(self):
+        self.api("PATCH", "agents/main", {"tools": [t["id"] for t in self.group], "max_rounds": 5})
+        find = lambda: tool("search_tools", {"query": "device.item_31"})
+        repeat = find()
+        repeat["choices"][0]["message"]["tool_calls"].extend(find()["choices"][0]["message"]["tool_calls"])
+        read = tool("device_ditem_u31", {"mode": "read"})
+        read["choices"][0]["message"].update(content="unverified draft", reasoning_content="private continuation")
+        replies = iter([find(), repeat, read, tool("device_ditem_u31", {"mode": "next"}), answer("verified")])
+        self.provider.respond = lambda _: next(replies)
+        run = self.app.wait(self.app.send(self.sid, "inspect")["run_id"])
+        self.assertEqual(run["output"], "verified")
+        _, _, paused, last_tools, final = self.provider.calls
+        for m in paused["messages"][-2:]:
+            self.assertTrue(json.loads(m["content"])["unchanged"])
+        for request in (paused, last_tools):
+            names = [t["function"]["name"] for t in request["tools"]]
+            self.assertIn("device_ditem_u31", names)
+            self.assertNotIn("search_tools", names)
+        self.assertIn("Two model rounds remain", last_tools["messages"][0]["content"])
+        self.assertFalse(final.get("tools"))
+        for text in ("search_tools", "unverified draft", "private continuation"):
+            self.assertNotIn(text, json.dumps(final))
+        self.assertEqual([m["role"] for m in final["messages"][-4:]], ["assistant", "tool"] * 2)
+        self.assertIn("confirmed", final["messages"][-1]["content"])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_invalid_final_turn_is_incomplete_and_never_dispatches(self):
+        self.api("PATCH", "agents/main", {"max_rounds": 1})
+        for invalid in (answer("<｜DSML｜invoke>bad"), tool("send_umain_umessage", {"text": "bad"})):
+            invalid["usage"] = {"total_tokens": 7}
+            self.provider.respond = lambda p: invalid
+            run = self.app.wait(self.app.send(self.sid, "finish")["run_id"])
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["stop_reason"], "no valid final response")
+            self.assertFalse(run.get("output"))
+            self.assertFalse(self.requests)
+            self.assertEqual(self.api("GET", f"runs/{run['id']}/tool-calls"), [])
+            self.assertEqual(self.api("GET", f"runs/{run['id']}/usage")["tokens"]["total"], 14)
+
+    def test_closing_turn_keeps_required_provider_fields_on_each_native_pair(self):
+        self.app.stop()
+        routes = json.loads(self.app.env["LOOM_MODEL_ROUTES"])
+        routes["fixture"]["model"] = "deepseek-fixture"
+        self.app.env["LOOM_MODEL_ROUTES"] = json.dumps(routes)
+        self.app.start()
+        self.api("PATCH", "agents/main", {"max_rounds": 2})
+
+        def respond(payload):
+            if payload.get("tools"):
+                reply = tool("device_ditem_u31", {"mode": "read"})
+                reply["choices"][0]["message"].update(content="draft", reasoning_content="fixture-marker")
+                return reply
+            for message in payload["messages"]:
+                if message.get("tool_calls") and not isinstance(message.get("reasoning_content"), str):
+                    return 400
+            return answer("done")
+
+        run = self.nominated_run(respond)
+        self.assertEqual(run["output"], "done")
+        initial, final = self.provider.calls
+        self.assertTrue(initial["tools"])
+        self.assertFalse(final.get("tools"))
+        messages = [m for m in final["messages"] if m["role"] != "system"]
+        self.assertEqual([m["role"] for m in messages], ["assistant", "tool", "user", "assistant", "tool"])
+        self.assertEqual(messages[0]["tool_calls"][0]["function"]["name"], "context_status")
+        for index in [0, 3]:
+            self.assertIsNone(messages[index]["content"])
+            self.assertEqual(messages[index]["reasoning_content"], "")
+            self.assertEqual(messages[index]["tool_calls"][0]["id"], messages[index + 1]["tool_call_id"])
+        self.assertNotIn("fixture-marker", json.dumps([final, run["output"]]))
 
     def test_discovery_rechecks_revocations(self):
         self.api("PATCH","agents/main",{"tools":[t["id"] for t in self.group]})

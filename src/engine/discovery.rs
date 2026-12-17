@@ -1,6 +1,6 @@
 use super::*;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 20;
@@ -33,7 +33,145 @@ pub(super) fn shown(tool: &Value, visible: &Value, progressive: bool) -> bool {
             .is_some_and(|ids| ids.contains(&tool["id"]))
 }
 
+// A host can nominate one signature for the first request. Never scan
+// conversation history, tool replies, transferred work or the host's snapshot.
+pub(super) fn nomination<'a>(run: &Value, directory: &'a [Value]) -> Option<&'a Value> {
+    let [event] = run["inputs"].as_array()?.as_slice() else {
+        return None;
+    };
+    let hint = event["host_context"]["discovery_hint"].as_str()?;
+    let text = event["content"].as_str()?;
+    if run["round"].as_u64().unwrap_or_default() != 0
+        || run["context_branch"].is_object()
+        || event["source"] != "user"
+        || event.get("source_session_id").is_some()
+        || matches!(
+            event["type"].as_str(),
+            Some("matter.transfer" | "context.joined")
+        )
+        || (event["payload"].is_object() && event["payload"]["text"] != text)
+        || text.len() > 16384
+        || text.contains("search_tools")
+        || !progressive_hosts(directory)
+    {
+        return None;
+    }
+    let words: HashSet<_> = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '.' | '-'))
+        .map(|word| word.trim_end_matches('.'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut matches = directory
+        .iter()
+        .filter(|tool| tool["id"].as_str().is_some_and(|id| words.contains(id)));
+    let tool = matches.next()?;
+    (matches.next().is_none() && tool["id"] == hint && deferred(tool) && tool["direct"] == true)
+        .then_some(tool)
+}
+
 const MAX_HOST_RESULTS: usize = 8;
+
+// Only compare actual, freshly authorized catalog pages. A new offset,
+// revision, input, or previously evicted signature is useful again. Do not
+// cache or short-circuit reads or effects based on their arguments.
+pub(super) fn receipt(
+    run: &Value,
+    transcript: &[Value],
+    visible: &Value,
+    request: &Value,
+    result: &Value,
+) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut receipt =
+        json!({"role":"tool","tool_call_id":request["id"],"content":result.to_string()});
+    let Some(items) = result["items"].as_array() else {
+        return receipt;
+    };
+    let args: Value = serde_json::from_str(request["function"]["arguments"].as_str().unwrap_or(""))
+        .unwrap_or_default();
+    let key = json!([
+        run["tool_directory_revision"],
+        run["inputs"].as_array().map(Vec::len),
+        args["offset"].as_u64().unwrap_or(0),
+        items.is_empty().then_some(&args),
+        result
+    ]);
+    let fingerprint = json!(format!("{:x}", Sha256::digest(key.to_string())));
+    let available = items.iter().all(|item| {
+        item["available"] != "next_request"
+            || visible
+                .as_array()
+                .is_some_and(|ids| ids.contains(&item["id"]))
+    });
+    if available
+        && transcript
+            .iter()
+            .rev()
+            .any(|m| m["discovery_page"] == fingerprint)
+    {
+        receipt["content"] = json!(json!({"unchanged":true,"has_more":result["has_more"],
+            "next_offset":result["next_offset"],
+            "notice":"This authorized page adds no tools. Use an already listed operation if needed or answer with the available evidence."}).to_string());
+        receipt["discovery_repeated"] = true.into();
+    }
+    receipt["discovery_page"] = fingerprint;
+    receipt
+}
+
+/// Closing is a projection, never an edit of an accepted ModelCall or
+/// a replayable transcript. Keep the inventory itself when listing tools
+/// was the last operation. Otherwise omit superseded discovery pairs, even
+/// within a mixed batch. Provider IDs are only unique within one batch.
+pub(super) fn close(messages: &mut Vec<Value>) {
+    let last_action = messages.iter().rposition(|m| {
+        m["role"] == "assistant"
+            && m.get("source_event_id").is_none()
+            && m["tool_calls"].as_array().is_some_and(|calls| {
+                calls
+                    .iter()
+                    .any(|c| c["function"]["name"] != "search_tools")
+            })
+    });
+    let mut omit = HashSet::new();
+    let mut index = 0;
+    messages.retain_mut(|m| {
+        let before_action = last_action.is_some_and(|i| index <= i);
+        index += 1;
+        if m["role"] == "tool" {
+            if m["source"] == "host_context"
+                && let Some(text) = m["content"].as_str()
+                && let Ok(mut status) = serde_json::from_str::<Value>(text)
+                && let Some(fields) = status.as_object_mut()
+            {
+                fields.remove("discovery");
+                m["content"] = json!(status.to_string());
+            }
+            return !m["tool_call_id"].as_str().is_some_and(|id| omit.remove(id));
+        }
+        if m["role"] != "assistant" {
+            return true;
+        }
+        omit.clear();
+        m.as_object_mut().unwrap().remove("reasoning_content");
+        if let Some(calls) = m.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            calls.retain(|c| {
+                if before_action
+                    && c["function"]["name"] == "search_tools"
+                    && let Some(id) = c["id"].as_str()
+                {
+                    omit.insert(id.to_owned());
+                    return false;
+                }
+                true
+            });
+            if calls.is_empty() {
+                return false;
+            }
+            m["content"] = Value::Null;
+        }
+        true
+    });
+}
 
 // Only the trusted discovery handler can extend this presentation list.
 // It belongs to a single Run. A lookup never mutates the permission scope.
@@ -66,7 +204,7 @@ pub(super) fn host_schema(directory: &[Value]) -> Value {
     let mut f = schema();
     let provider = &mut f["function"];
     let mut description = format!(
-        "搜索授权工具。必填 query，输入组名、关键词或操作名。可用 toolset 进一步限定范围。搜索后下一轮直接调用返回的 name，按新显示的参数填写。可用组 {}",
+        "搜索尚未显示且确有需要的授权工具。必填 query，输入组名、关键词或操作名。可用 toolset 限定范围。结果只说明工具可用。下一轮从已显示的签名直接调用 name，勿把 id 当函数名或反复查询同一页。每批最多保留最近八项。可用组 {}",
         json!(groups)
     );
     if directory.iter().any(|t| t["source"] == "oi") {
@@ -274,6 +412,115 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unchanged_still_visible_page_is_repeated() {
+        let run = json!({"inputs":[{}],"tool_directory_revision":1});
+        let result =
+            json!({"items":[{"id":"docs.read","available":"next_request"}],"has_more":false});
+        let query = |offset: usize| json!({"id":"x","function":{"arguments":json!({"query":"docs","offset":offset}).to_string()}});
+        let visible = json!(["docs.read"]);
+        let prior = [receipt(&run, &[], &Value::Null, &query(0), &result)];
+        let repeated = |r: &Value, ids: &Value, offset, page: &Value| {
+            receipt(r, &prior, ids, &query(offset), page)["discovery_repeated"] == true
+        };
+        assert!(repeated(&run, &visible, 0, &result));
+        assert!(!repeated(&run, &visible, 1, &result));
+        assert!(!repeated(&run, &json!([]), 0, &result));
+        assert!(!repeated(&run, &visible, 0, &json!({"items":[]})));
+        for (key, value) in [
+            ("inputs", json!([{}, {}])),
+            ("tool_directory_revision", json!(2)),
+        ] {
+            let mut changed = run.clone();
+            changed[key] = value;
+            assert!(!repeated(&changed, &visible, 0, &result));
+        }
+    }
+
+    #[test]
+    fn close_preserves_mixed_batches_and_handles_reused_provider_ids() {
+        let mut messages = vec![
+            json!({"role":"user","content":"original"}),
+            json!({"role":"assistant","content":"draft","tool_calls":[
+                {"id":"a","function":{"name":"search_tools"}},{"id":"b","function":{"name":"read"}}]}),
+            json!({"role":"tool","tool_call_id":"b","content":"read receipt"}),
+            json!({"role":"tool","tool_call_id":"a","content":"prior inventory"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"verify"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"verification"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"search_tools"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"requested inventory"}),
+        ];
+        close(&mut messages);
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[0]["content"], "original");
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "b");
+        assert_eq!(messages[1]["content"], Value::Null);
+        assert_eq!(messages[2]["content"], "read receipt");
+        assert_eq!(messages[4]["content"], "verification");
+        assert_eq!(messages[6]["content"], "requested inventory");
+    }
+
+    #[test]
+    fn nomination_needs_one_user_input_and_one_exact_authorized_host_id() {
+        let dir: Vec<_> = [
+            "obsidian.search_notes",
+            "notes.read",
+            "media.open",
+            "work.status",
+        ]
+        .map(|id| json!({"source":"host","id":id,"direct":true,"deferred":true}))
+        .into();
+        let input = |text: &str| {
+            json!({"type":"one.channel.message_observed","source":"user",
+            "content":text,"payload":{"channel":"one","text":text},
+            "host_context":{"data":{},"discovery_hint":"obsidian.search_notes"}})
+        };
+        let event = input("请用 obsidian.search_notes 查询一次。");
+        let run = json!({"inputs":[event], "round":0});
+        assert_eq!(nomination(&run, &dir), Some(&dir[0]));
+        assert!(nomination(&run, &dir[..3]).is_none());
+        for invalid in [
+            json!({"inputs":[event,event]}),
+            json!({"inputs":[event],"round":1}),
+            json!({"inputs":[event],"context_branch":{"mode":"inspect"}}),
+            json!({"inputs":[input("x.obsidian.search_notes")]}),
+            json!({"inputs":[input("obsidian.search_notes_extra")]}),
+            json!({"inputs":[input("search_tools obsidian.search_notes")]}),
+            json!({"inputs":[input("obsidian.search_notes 或 notes.read")]}),
+            json!({"inputs":[input("obsidian_dsearch_unotes")]}),
+            json!({"inputs":[input("查看近况")],"transcript":[event]}),
+        ] {
+            assert!(nomination(&invalid, &dir).is_none(), "{invalid}");
+        }
+        for (path, value) in [
+            ("/source", json!("loom")),
+            ("/type", json!("matter.transfer")),
+            ("/host_context/discovery_hint", json!("notes.read")),
+            ("/payload/text", json!("outer channel message")),
+            (
+                "/content",
+                json!([{"type":"text","text":"obsidian.search_notes"}]),
+            ),
+        ] {
+            let mut altered = event.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(
+                nomination(&json!({"inputs":[altered]}), &dir).is_none(),
+                "{path}"
+            );
+        }
+        for (key, value) in [
+            ("source", json!("oi")),
+            ("id", json!("other")),
+            ("direct", json!(false)),
+        ] {
+            let mut altered = dir.clone();
+            altered[0][key] = value;
+            assert!(nomination(&run, &altered).is_none());
+        }
+    }
 
     fn tool(id: &str, name: &str, direct: bool) -> Value {
         json!({"id":id,"source":"oi","model_name":name,"direct":direct,"toolset":"office.docs",

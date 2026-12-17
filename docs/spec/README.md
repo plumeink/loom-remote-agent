@@ -2,10 +2,11 @@
 
 从[项目目标与职责边界](goals/project.md)开始。Remote Agent 管理 Agent、对话、推理和上下文，保留管理自身状态和上下文的内置工具，外部执行统一经 OI 接入。开发时按[运行架构](architecture/runtime.md)、[双向接入](architecture/oi-integration.md)和各项现行契约核对。
 
-运行实例用 `GET /api/openapi.json` 列出当前身份可用的入口。[部署手册](../../deploy/README.md)说明怎样启动，[跨仓验收](../acceptance/core-oi.md)说明怎样验证，[联验记录](../acceptance/core-oi-results.md)只证明当次所列范围。统一调用身份与 One 的宿主扩展单列为待实现设计。
+运行实例用 `GET /api/openapi.json` 列出当前身份可用的入口。[部署手册](../../deploy/README.md)说明怎样启动，[跨仓验收](../acceptance/core-oi.md)说明怎样验证，[联验记录](../acceptance/core-oi-results.md)只证明当次所列范围。统一调用身份仍是目标设计，已接入的宿主工具见[当前契约](reference/contracts.md#host-tools)。
 
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
+| 工具返回后如何带入相关旧经历、核对材料送达，并为答复留出一轮？ | [验收目标](goals/project.md#evidence-tests) · [批次与收尾](architecture/runtime.md#evidence-loop) · [宿主回执协议](reference/contracts.md#host-context) · [无效终答](reference/contracts.md#模型与交付) |
 | 同一 Agent 如何试想两个方案，接回结论或独立接续？ | [Matter、Session 与 Branch](concepts/domain.md) · [内置操作目标](reference/contracts.md#context-tools) · [运行与恢复](architecture/runtime.md#context-branch) · [普通 RA 和 One 验收](goals/project.md#branch-tests) |
 | 如何用脚本或 Compose 部署、复用独立 OI、准备第一个执行器？ | [发行组合与初始化](architecture/oi-integration.md#deployment) · [部署验收](goals/project.md#deployment-tests) · [内置工具边界](reference/contracts.md#builtin-tools) · [RA HOME 文件视图](reference/home.md#ra-home) |
 | 改了系统指令、工具或 Skill，怎样让当前 Run 用到？ | [刷新范围与参数](reference/agent-management.md#refresh-context) · [请求边界与历史追溯](architecture/runtime.md#run-tool-refresh) |

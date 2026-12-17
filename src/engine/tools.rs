@@ -35,6 +35,30 @@ fn native_tool_id<'a>(dir: &'a [Value], name: &str) -> Option<&'a str> {
         })
 }
 
+// Use the actual accepted request on both fresh execution and replay. The
+// full tool directory includes hidden tools and is not proof of disclosure.
+pub(super) struct Offer<'a> {
+    pub directory: &'a [Value],
+    pub schemas: &'a Value,
+}
+
+impl<'a> Offer<'a> {
+    fn contains(&self, name: &str) -> bool {
+        self.schemas
+            .as_array()
+            .is_some_and(|items| items.iter().any(|s| s["function"]["name"] == name))
+    }
+
+    fn native_id(&self, name: &str) -> Option<&'a str> {
+        let id = native_tool_id(self.directory, name)?;
+        let hidden = self
+            .directory
+            .iter()
+            .any(|t| t["id"] == id && discovery::deferred(t));
+        (!hidden || self.contains(name)).then_some(id)
+    }
+}
+
 fn program_tool_id<'a>(dir: &'a [Value], name: &str) -> Option<&'a str> {
     dir.iter()
         .find_map(|tool| tool["id"].as_str().filter(|id| *id == name))
@@ -138,18 +162,20 @@ async fn referenced_note(
     .await??)
 }
 
-pub async fn top(
+pub(super) async fn top(
     app: &App,
     w: &Work,
-    dir: &[Value],
+    offer: Offer<'_>,
     name: &str,
     args: Value,
     key: &str,
     batch_size: usize,
 ) -> Result<(String, Value)> {
+    let dir = offer.directory;
     let discoverable = || w.run["refresh_base_call_id"].is_string() || discovery::enabled(dir);
     let (id, kind) = match name {
-        "search_tools" if discoverable() => (name, "discovery"),
+        "search_tools" if discoverable() && offer.contains(name) => (name, "discovery"),
+        "search_tools" => ("", "direct"),
         "refresh_context"
             if w.run["refresh_base_call_id"].is_string() || discovery::refreshable(dir) =>
         {
@@ -157,30 +183,19 @@ pub async fn top(
         }
         "code_exec" => ("code_exec", "code"),
         _ => {
-            let native = native_tool_id(dir, name)
-                .filter(|id| {
-                    dir.iter().any(|t| {
-                        t["id"] == *id
-                            && discovery::shown(
-                                t,
-                                &w.run["disclosed_host_tools"],
-                                discovery::progressive_hosts(dir),
-                            )
-                    })
+            let native = offer.native_id(name).or_else(|| {
+                if matches!(
+                    app.db
+                        .executor(w.run["owner"].as_str()?, w.run["agent_id"].as_str()?),
+                    Ok(Some(_))
+                ) {
+                    return None;
+                }
+                dir.iter().find_map(|t| {
+                    let id = t["id"].as_str()?;
+                    (t["source"] == "builtin" && model_name(t, id) == name).then_some(id)
                 })
-                .or_else(|| {
-                    if matches!(
-                        app.db
-                            .executor(w.run["owner"].as_str()?, w.run["agent_id"].as_str()?),
-                        Ok(Some(_))
-                    ) {
-                        return None;
-                    }
-                    dir.iter().find_map(|t| {
-                        let id = t["id"].as_str()?;
-                        (t["source"] == "builtin" && model_name(t, id) == name).then_some(id)
-                    })
-                });
+            });
             (native.unwrap_or(""), "direct")
         }
     };
@@ -594,6 +609,37 @@ mod alias_tests {
         }
         assert_eq!(program_tool_id(&dir, "self.get"), Some("self.get"));
         assert_eq!(program_tool_id(&dir, "self_dupdate"), Some("self.update"));
+    }
+
+    #[test]
+    fn deferred_host_dispatch_checks_the_specific_accepted_request() {
+        let dir = [
+            "obsidian.search_notes",
+            "notes.read",
+            "media.open",
+            "work.status",
+        ]
+        .map(|id| json!({"source":"host","id":id,"direct":true,"deferred":true}));
+        let initial = json!(projected_schemas(
+            &dir,
+            false,
+            &json!(["obsidian.search_notes"])
+        ));
+        let first = Offer {
+            directory: &dir,
+            schemas: &initial,
+        };
+        assert_eq!(
+            first.native_id("obsidian_dsearch_unotes"),
+            Some("obsidian.search_notes")
+        );
+        assert!(first.native_id("notes_dread").is_none());
+        let next = json!(projected_schemas(&dir, false, &Value::Null));
+        let later = Offer {
+            directory: &dir,
+            schemas: &next,
+        };
+        assert!(later.native_id("obsidian_dsearch_unotes").is_none());
     }
 
     #[test]
