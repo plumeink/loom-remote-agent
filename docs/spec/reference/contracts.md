@@ -227,7 +227,7 @@ Code Mode 的 Lua 执行环境由 OI 提供。压缩设计可对照[归档中的
 
 ## 模型与交付
 
-收尾请求的 `reason` 为 `round_limit_summary`，工具和执行目录均为空。正文出现 DSML 工具标记时，任何轮次都拒绝整次响应，绝不从正文提取动作。收尾时返回结构化工具请求也按协议错误丢弃。两类错误共用同一 ModelCall 的重试预算，最多修正一次。拒绝证据和用量见 `protocol_errors` 与 `rejected_usage`。收尾仍无可接受的回复时，Run 标记 `failed` 并记录 `stop_reason="no valid final response"` 和具体错误，保留已取得的回执，不将中间进度作为成功输出。[批次和收尾](../architecture/runtime.md#evidence-loop)
+收尾请求的 `reason` 为 `round_limit_summary`，工具和执行目录均为空。DeepSeek 和启用 `replay_reasoning` 的路线仅在发送收尾请求时将历史工具批次表示为只读证据，本地 ModelCall 保留配对记录。正文出现 DSML 工具标记时，任何轮次都拒绝整次响应，绝不从正文提取动作。收尾时返回结构化工具请求也按协议错误丢弃。两类错误共用同一 ModelCall 的重试预算，最多修正一次。修正时明确返回格式，不重放被拒正文。拒绝证据和用量见 `protocol_errors` 与 `rejected_usage`。收尾仍无可接受的回复时，Run 标记 `failed` 并记录 `stop_reason="no valid final response"` 和具体错误，保留已取得的回执，不将中间进度作为成功输出。[批次和收尾](../architecture/runtime.md#evidence-loop)
 
 模型以 `tool_calls` 正常结束，任一函数的参数字符串却无法解析为 JSON 对象时，RA 丢弃整批调用。即便前几个调用合法也不派发。仅当这次响应没有正文、尚未执行本批动作，才可从同一 ModelCall 的现有重试预算中请求一次重新生成。工具目录、上下文和推理配置沿用原请求，错误参数不会送回模型，也不会由宿主补全。拒绝记录、用量和消耗的重试次数与该次流的丢弃同事务保存，接手的 Worker 沿用这个计数。已出现正文、重试预算用尽或再次格式错误时停止。这一机制发生在工具派发前，不能用于重放已提交或结果未知的工具。参见[流式验收](../../../tests/acceptance_stream.py)。
 

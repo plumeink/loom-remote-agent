@@ -132,7 +132,14 @@ class RunStream(unittest.TestCase):
                         run = app.wait(rid, timeout=10)
                         self.assertEqual(len(server.requests), requests)
                         if mode != "visible":
-                            self.assertEqual(server.requests[0], server.requests[1])
+                            first, repair = server.requests[:2]
+                            self.assertEqual(first | {"messages": repair["messages"]}, repair)
+                            self.assertEqual(first["messages"][1:], repair["messages"][1:])
+                            prompt = repair["messages"][0]
+                            self.assertEqual(prompt["role"], "system")
+                            self.assertTrue(prompt["content"].startswith(first["messages"][0]["content"]))
+                            self.assertIn("previous response was rejected", prompt["content"])
+                            self.assertIn("native structured tool interface", prompt["content"])
                         actions = app.api("GET", f"runs/{rid}/tool-calls")
                         history = app.api("GET", f"sessions/{sid}/context/items")
                         public = json.dumps([run, actions, history, server.requests])
@@ -170,7 +177,11 @@ class RunStream(unittest.TestCase):
                         rid = app.send(sid, "test")["run_id"]
                         run = app.wait(rid, timeout=10)
                         self.assertEqual(len(server.requests), 2)
-                        self.assertEqual(server.requests[0], server.requests[1])
+                        first, repair = server.requests
+                        self.assertEqual(first.get("tools"), repair.get("tools"))
+                        self.assertEqual(first["messages"][1:], repair["messages"][1:])
+                        self.assertIn("previous response was rejected", repair["messages"][0]["content"])
+                        self.assertNotIn("hidden-arg", json.dumps(repair))
                         req = Request(f"{app.base}/api/runs/{rid}/stream", headers={"Authorization": "Bearer user-token"})
                         with urlopen(req, timeout=5) as response:
                             rows = list(events(response))

@@ -394,7 +394,27 @@ class HostTools(unittest.TestCase):
             self.assertEqual(self.api("GET", f"runs/{run['id']}/tool-calls"), [])
             self.assertEqual(self.api("GET", f"runs/{run['id']}/usage")["tokens"]["total"], 14)
 
-    def test_closing_turn_keeps_required_provider_fields_on_each_native_pair(self):
+    def test_repair_of_a_rejected_final_turn_never_repeats_a_side_effect(self):
+        self.api("PATCH", "agents/main", {"max_rounds": 2})
+        replies = iter([
+            tool("send_umain_umessage", {"text": "original"}),
+            answer("<｜DSML｜invoke>rejected-draft"),
+            answer("confirmed once"),
+        ])
+        self.provider.respond = lambda _: next(replies)
+        run = self.app.wait(self.app.send(self.sid, "invoke")["run_id"])
+        self.assertEqual(run["output"], "confirmed once")
+        _, first, repair = self.provider.calls
+        self.assertEqual(first["messages"][-1]["role"], "tool")
+        self.assertFalse(repair.get("tools"))
+        self.assertFalse(any(m.get("tool_calls") or m["role"] == "tool" for m in repair["messages"]))
+        self.assertIn("previous response was rejected", repair["messages"][0]["content"])
+        self.assertIn("confirmed", repair["messages"][-1]["content"])
+        self.assertNotIn("rejected-draft", json.dumps(repair))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(self.api("GET", f"runs/{run['id']}/tool-calls")), 1)
+
+    def test_deepseek_closes_with_data_instead_of_a_native_tool_continuation(self):
         self.app.stop()
         routes = json.loads(self.app.env["LOOM_MODEL_ROUTES"])
         routes["fixture"]["model"] = "deepseek-fixture"
@@ -407,9 +427,8 @@ class HostTools(unittest.TestCase):
                 reply = tool("device_ditem_u31", {"mode": "read"})
                 reply["choices"][0]["message"].update(content="draft", reasoning_content="fixture-marker")
                 return reply
-            for message in payload["messages"]:
-                if message.get("tool_calls") and not isinstance(message.get("reasoning_content"), str):
-                    return 400
+            if any(m.get("tool_calls") or m["role"] == "tool" for m in payload["messages"]):
+                return answer("<｜DSML｜invoke>must not run")
             return answer("done")
 
         run = self.nominated_run(respond)
@@ -418,12 +437,20 @@ class HostTools(unittest.TestCase):
         self.assertTrue(initial["tools"])
         self.assertFalse(final.get("tools"))
         messages = [m for m in final["messages"] if m["role"] != "system"]
-        self.assertEqual([m["role"] for m in messages], ["assistant", "tool", "user", "assistant", "tool"])
-        self.assertEqual(messages[0]["tool_calls"][0]["function"]["name"], "context_status")
-        for index in [0, 3]:
-            self.assertIsNone(messages[index]["content"])
-            self.assertEqual(messages[index]["reasoning_content"], "")
-            self.assertEqual(messages[index]["tool_calls"][0]["id"], messages[index + 1]["tool_call_id"])
+        self.assertEqual([m["role"] for m in messages], ["user"] * 3)
+        self.assertIn("device.item_31", messages[1]["content"])
+        for idx, name in [(0, "context_status"), (2, "device_ditem_u31")]:
+            block = messages[idx]["content"]
+            record = json.loads(block[block.index("{"):])
+            self.assertEqual(record["requests"][0]["operation"], name)
+            self.assertEqual(record["requests"][0]["id"], record["receipts"][0]["id"])
+        self.assertIn("confirmed", messages[2]["content"])
+        self.assertNotIn("draft", messages[2]["content"])
+        self.assertEqual(len(self.requests), 1)
+        saved = self.api("GET", f"runs/{run['id']}/model-calls")[-1]
+        self.assertEqual(saved["reason"], "round_limit_summary")
+        self.assertEqual(saved["messages"][-1]["role"], "tool")
+        self.assertEqual(saved["messages"][-2]["tool_calls"][0]["id"], saved["messages"][-1]["tool_call_id"])
         self.assertNotIn("fixture-marker", json.dumps([final, run["output"]]))
 
     def test_discovery_rechecks_revocations(self):
