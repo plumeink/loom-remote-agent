@@ -223,6 +223,34 @@ pub(super) async fn top(
     };
     Ok((cid, output))
 }
+fn matches_workspace(tool: &Value, project: &Value) -> bool {
+    let binding = &tool["binding"];
+    let workspace = &binding["workspace"];
+    tool["source"] == "oi"
+        && workspace.is_object()
+        && project["workspace_ref"].is_string()
+        && project["instance"].is_string()
+        && workspace["instance"] == project["instance"]
+        && (workspace["workspace_ref"] == project["workspace_ref"]
+            || binding["managed"]["legacy_workspace_ref"] == project["workspace_ref"])
+}
+
+fn retain_session_choices(tools: &mut Vec<Value>, session: &Value) {
+    let projects = crate::catalog::selectors(session);
+    let services = session["services"].as_array();
+    tools.retain(|tool| {
+        if tool["source"] != "oi" {
+            return true;
+        }
+        if tool["binding"]["workspace"].is_object() {
+            return projects
+                .iter()
+                .any(|project| matches_workspace(tool, project));
+        }
+        services.is_none_or(|selected| selected.contains(&tool["toolset"]))
+    });
+}
+
 fn search(app: &App, w: &Work, directory: &[Value], call: &Value) -> Result<Value> {
     let current = app
         .db
@@ -251,13 +279,7 @@ fn search(app: &App, w: &Work, directory: &[Value], call: &Value) -> Result<Valu
                         })
                 });
             }
-            if let Some(selected) = current["services"].as_array() {
-                tools.retain(|t| {
-                    t["source"] != "oi"
-                        || t["binding"]["workspace"].is_object()
-                        || selected.contains(&t["toolset"])
-                });
-            }
+            retain_session_choices(tools, &current);
             discovery::search(directory, tools, &call["arguments"])
         });
     settle(app, w, call, value)
@@ -480,13 +502,19 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                 Ok(pending(s(call,"id")?))
             }
             "self.get"|"self.history"|"self.capabilities"|"self.update"|"self.restore"=>Ok(app.catalog.self_call(&w.run,&snapshot,call).map_err(anyhow::Error::msg)?),
-            "sessions.history"=>Ok(app.db.history(owner,sid)?),
+            "sessions.history"=>Ok(host::history_for_tool(app.db.history(owner,sid)?)),
             "context.preview"=>super::preview_change(app,owner,sid,agent,args.get("patch")),
             "events.search"=>{
                 if args["scope"]!="current_agent_inbox"{bail!("unsupported event scope")}
                 let deliveries=app.db.list(owner,"delivery",None)?;
                 let mut events=vec![];
-                for delivery in objects(&deliveries){if delivery["target"]["agent_id"]==agent && delivery["target"]["session_id"].is_null(){events.push(app.db.get(owner,"event",s(&delivery,"event_id")?)?)}}
+                for delivery in objects(&deliveries) {
+                    if delivery["target"]["agent_id"]==agent && delivery["target"]["session_id"].is_null() {
+                        let mut event=app.db.get(owner,"event",s(&delivery,"event_id")?)?;
+                        host::strip_projection(&mut event);
+                        events.push(event);
+                    }
+                }
                 Ok(json!(events))
             }
             "write_note"=>Ok(json!(app.notes.write_once(sid,s(call,"id")?,s(args,"description")?,s(args,"body")?)?)),
@@ -571,6 +599,33 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
 #[cfg(test)]
 mod alias_tests {
     use super::*;
+
+    #[test]
+    fn discovery_excludes_removed_workspace_even_when_service_is_selected() {
+        let workspace = json!({"source":"oi","toolset":"t","binding":{
+            "workspace":{"instance":"local","workspace_ref":"project"},
+            "managed":{"legacy_workspace_ref":"old-project"}
+        }});
+        let service = json!({"source":"oi","toolset":"t"});
+        let mut tools = vec![workspace.clone(), service.clone()];
+        retain_session_choices(
+            &mut tools,
+            &json!({"workspaces":[
+            {"instance":"remote","workspace_ref":"project"}
+        ],"services":["t"]}),
+        );
+        assert_eq!(tools, vec![service]);
+        let mut tools = vec![workspace.clone()];
+        retain_session_choices(
+            &mut tools,
+            &json!({"workspaces":[
+            {"instance":"local","workspace_ref":"old-project"}
+        ],"services":[]}),
+        );
+        assert_eq!(tools, vec![workspace]);
+        retain_session_choices(&mut tools, &json!({"workspaces":[]}));
+        assert!(tools.is_empty());
+    }
 
     #[test]
     fn legacy_workspace_session_is_trusted_only_for_the_declared_oi_contract() {

@@ -219,6 +219,34 @@ class WorkspaceSelection(unittest.TestCase):
                    "service_hosts": {self.x: []}}})
         self.rejected(self.session, services=[self.x])
 
+    def test_discovery_keeps_initial_hint_and_checks_current_project_before_listing(self):
+        source = self.peer.catalog[0]
+        source["actions"].append(member("files-a", "find_files"))
+        source["metadata"].update(workspace_id=source.pop("workspace_id"), alias=source.pop("alias"),
+                                  name=source["name"], directory_policy={"mode": "shared"},
+                                  binding_revision=source["revision"])
+        self.assertTrue(self.refresh()["healthy"])
+        sid = self.session(workspaces=[self.a])["id"]
+        entered, release = threading.Event(), threading.Event()
+        self.peer.model_gate = (entered, release)
+        try:
+            rid = self.app.send(sid, 'use ["search_tools", {"query":"mac"}]')["run_id"]
+            self.assertTrue(entered.wait(6))
+            initial = next(m["content"] for m in self.peer.models[0]["messages"]
+                           if m["role"] == "system" and "Current workspace:" in m["content"])
+            self.assertIn('"alpha_find_files":"direct"', initial)
+            self.assertIn('"binding_revision":"r1"', initial)
+            self.assertIn('"scope":"shared"', initial)
+            self.assertNotIn('"workspace_ref":"b"', initial)
+            self.app.api("PATCH", "sessions/" + sid, {"workspaces": [self.b]})
+        finally:
+            release.set()
+        self.assertEqual(self.app.wait(rid)["status"], "completed")
+        self.assertEqual(self.peer.calls, [])
+        reply = self.peer.models[1]["messages"][-1]
+        self.assertEqual(reply["role"], "tool")
+        self.assertEqual(json.loads(reply["content"])["items"], [])
+
     def test_pinned_alias_survives_switch_and_unrelated_connection_changes(self):
         s = self.session(workspaces=[self.a])
         entered, release = threading.Event(), threading.Event()

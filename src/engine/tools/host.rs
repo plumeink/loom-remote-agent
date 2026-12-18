@@ -1,6 +1,26 @@
 use super::*;
 use crate::catalog::host_tools::Outcome;
 
+// A status projection is scoped to one input. Re-reading a Session or Inbox
+// must not publish that projection again as permanent tool evidence. Remove
+// only the reserved envelope on the copy, never fields in the user's content.
+pub(super) fn strip_projection(event: &mut Value) {
+    if super::super::is_host_input(event)
+        && let Some(fields) = event.as_object_mut()
+    {
+        fields.remove("host_context");
+    }
+}
+
+pub(super) fn history_for_tool(mut history: Value) -> Value {
+    for item in history.as_array_mut().into_iter().flatten() {
+        if let Some(event) = item.get_mut("event") {
+            strip_projection(event);
+        }
+    }
+    history
+}
+
 /// The trusted identity comes from the admitted Run and persisted ToolCall.
 /// On process recovery the same request and idempotency key are reconstructed.
 pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> {
@@ -48,7 +68,7 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                 };
                 if let Some(mut status) = context
                     && call["entry"] == "direct"
-                    && super::super::host_event(event)
+                    && super::super::has_host_snapshot(event)
                 {
                     status.as_object_mut().unwrap().remove("discovery_hint");
                     status["source_tool_call_id"] = json!(cid);

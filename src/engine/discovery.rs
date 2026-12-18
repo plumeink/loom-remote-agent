@@ -225,25 +225,70 @@ pub(super) fn host_schema(directory: &[Value]) -> Value {
     f
 }
 
+// Project only the consumer contract. The connection, transport, settings
+// revision and physical directory never belong in the model's environment.
+fn workspace_entry(tool: &Value) -> Option<Value> {
+    if tool["source"] != "oi" {
+        return None;
+    }
+    let workspace = &tool["binding"]["workspace"];
+    let mut entry = json!({
+        "host":workspace["host"].as_str()?,
+        "workspace_ref":workspace["workspace_ref"].as_str()?,
+        "alias":workspace["alias"].as_str()
+    });
+    if let Some(revision) = workspace["managed_revision"].as_str().filter(|r| {
+        !r.is_empty()
+            && r.len() <= 128
+            && r.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }) {
+        entry["binding_revision"] = json!(revision);
+    }
+    let policy = &tool["binding"]["managed"]["directory_policy"];
+    match (policy["mode"].as_str(), policy["subject_kind"].as_str()) {
+        (Some("shared"), _) => entry["scope"] = json!("shared"),
+        (Some("per_subject"), Some(kind @ ("session" | "agent" | "user"))) => {
+            entry["scope"] = json!(kind);
+        }
+        _ => {}
+    }
+    Some(entry)
+}
+
+// These workspace actions locate candidates without returning file contents.
+// Never classify by a model alias, execute a probe or infer an authorization.
+fn discovery_action(tool: &Value) -> bool {
+    matches!(
+        tool["binding"]["source"]["action"].as_str(),
+        Some("directory_info" | "list_directory" | "find_files" | "list_skills")
+    )
+}
+
 pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
-    let mut projects = std::collections::BTreeSet::new();
-    for tool in directory
-        .iter()
-        .filter(|t| t["source"] == "oi" && t["binding"]["workspace"].is_object())
-    {
-        let workspace = &tool["binding"]["workspace"];
-        let host = workspace["host"].as_str()?;
-        let reference = workspace["workspace_ref"].as_str()?;
-        projects.insert(
-            json!({"host":host,"workspace_ref":reference,"alias":workspace["alias"]}).to_string(),
-        );
+    let mut projects = std::collections::BTreeMap::new();
+    for tool in directory {
+        let Some(entry) = workspace_entry(tool) else {
+            continue;
+        };
+        let project = projects.entry(entry.to_string()).or_insert(entry);
+        if discovery_action(tool)
+            && let Some(id) = tool["id"].as_str()
+        {
+            let via = if tool["direct"] == true {
+                "direct"
+            } else {
+                "code_exec"
+            };
+            project["discover"][tools::model_name(tool, id)] = json!(via);
+        }
     }
     if projects.is_empty() {
         return None;
     }
     Some(format!(
-        "Current workspace: {}. Each tool prefix selects its own project. Relative paths and terminal commands start there. Do not reuse handles or Skill references across projects.",
-        projects.into_iter().collect::<Vec<_>>().join(", ")
+        "Current workspace: {}. Initial Run snapshot. Use search_tools with a Host, alias or workspace_ref to check current entries. Discovery locates candidates only. Each prefix selects its own relative root. Do not reuse handles or Skill references across projects.",
+        json!(projects.into_values().collect::<Vec<_>>())
     ))
 }
 
@@ -365,12 +410,21 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
         } else {
             id.to_owned()
         };
-        let fields = format!(
+        let mut fields = format!(
             "{id} {name} {} {}",
             tool["toolset"].as_str().unwrap_or_default(),
             tool["description"].as_str().unwrap_or_default()
         )
         .to_lowercase();
+        let workspace = workspace_entry(tool);
+        if let Some(project) = &workspace {
+            for key in ["host", "workspace_ref", "alias"] {
+                if let Some(value) = project[key].as_str() {
+                    fields.push(' ');
+                    fields.push_str(&value.to_lowercase());
+                }
+            }
+        }
         let topic = tool["toolset_description"]
             .as_str()
             .unwrap_or_default()
@@ -381,7 +435,11 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
         {
             let exact = id.eq_ignore_ascii_case(&query) || name.eq_ignore_ascii_case(&query);
             matches.push((
-                (!exact, !terms.iter().all(|term| fields.contains(term))),
+                (
+                    !exact,
+                    !terms.iter().all(|term| fields.contains(term)),
+                    !(workspace.is_some() && discovery_action(tool)),
+                ),
                 id,
                 name,
                 tool,
@@ -400,10 +458,14 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
                 return json!({"id":id,"name":name,"toolset":tool["toolset"],"direct":true,
                     "description":tool["description"],"available":"next_request"});
             }
-            json!({
+            let mut item = json!({
                 "id":id, "name":name, "toolset":tool["toolset"], "direct":tool["direct"] == true,
                 "description":tool["description"], "parameters":tool["input_schema"]
-            })
+            });
+            if let Some(workspace) = workspace_entry(tool) {
+                item["workspace"] = workspace;
+            }
+            item
         })
         .collect();
     Ok(json!({"items":items, "has_more":has_more, "next_offset":has_more.then_some(next)}))
@@ -605,6 +667,65 @@ mod tests {
                     .starts_with("stable instructions\n\nCurrent workspace:")
             );
         }
+    }
+
+    #[test]
+    fn workspace_discovery_is_scoped_to_snapshot_and_live_binding() {
+        let mut find = tool("office.work.locate", "desk_locate", false);
+        find["binding"] = json!({
+            "source":{"action":"find_files","app":"unpublished-child"},
+            "workspace":{"workspace_ref":"prj-2","host":"lab","alias":"desk",
+                "managed_revision":"pub-3","settings_revision":"private-connection"},
+            "managed":{"directory_policy":{"mode":"per_subject","subject_kind":"session"},
+                "root":"/secret/root","name":"private-display-name"}
+        });
+        let mut list = find.clone();
+        list["id"] = json!("office.work.list");
+        list["model_name"] = json!("desk_list");
+        list["binding"]["source"]["action"] = json!("list_directory");
+        list["direct"] = json!(true);
+        let mut edit = find.clone();
+        edit["id"] = json!("office.work.edit");
+        edit["model_name"] = json!("desk_find_files");
+        edit["binding"]["source"]["action"] = json!("edit_file");
+        let mut unselected = find.clone();
+        unselected["id"] = json!("office.other.locate");
+        unselected["binding"]["workspace"]["workspace_ref"] = json!("prj-other");
+        let directory = vec![edit.clone(), list.clone(), find.clone()];
+        let hint = workspace_hint(&directory).unwrap();
+        assert_eq!(hint.matches("prj-2").count(), 1);
+        assert!(hint.contains(r#""desk_locate":"code_exec""#));
+        assert!(hint.contains(r#""desk_list":"direct""#));
+        assert!(!hint.contains("desk_find_files"));
+        let first = search(&directory, &directory, &json!({"query":"LAB","limit":1})).unwrap();
+        assert_eq!(first["items"][0]["name"], "desk_list");
+        assert_eq!(
+            first["items"][0]["workspace"],
+            json!({
+                "workspace_ref":"prj-2","host":"lab","alias":"desk",
+                "binding_revision":"pub-3","scope":"session"
+            })
+        );
+        for secret in [
+            "unpublished-child",
+            "private-connection",
+            "/secret/root",
+            "private-display-name",
+        ] {
+            assert!(!hint.contains(secret) && !first.to_string().contains(secret));
+        }
+
+        // The Run keeps its prefix. A new search sees neither revoked entries
+        // nor a rebound target or a sibling project outside its selection.
+        list["binding"]["workspace"]["managed_revision"] = json!("pub-4");
+        let live = [find, list, unselected];
+        let available = search(&directory, &live, &json!({"query":"prj-2"})).unwrap();
+        assert_eq!(available["items"].as_array().unwrap().len(), 1);
+        assert_eq!(available["items"][0]["name"], "desk_locate");
+        assert_eq!(
+            search(&directory, &live, &json!({"query":"prj-other"})).unwrap()["items"],
+            json!([])
+        );
     }
 
     #[test]

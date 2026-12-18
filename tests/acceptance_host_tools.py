@@ -241,6 +241,57 @@ class HostTools(unittest.TestCase):
                     if m["role"] == "tool"]
         self.assertEqual(receipts, [{"data": {}}, value])
 
+    def test_new_host_input_without_observations_retires_the_previous_environment(self):
+        # The first input points to a candidate, not its contents. No tool ID
+        # appears in the user's words. Only an actual authorized read resolves it.
+        self.api("PATCH", "agents/main", {"tools": ["ask_user", "device.item_31"]})
+        self.context_header = True
+        self.respond = lambda _: (200, {
+            "result": {"reading": "17 C"},
+            "host_context": {"data": {"environment": [{"ref": "sensor-84", "ver": 2}]}},
+        })
+        replies = iter([tool("device_ditem_u31", {"mode": "sensor-84"}),
+                        tool("ask_uuser", {"question": "Which location next?"}),
+                        answer("done")])
+        self.provider.respond = lambda _: next(replies)
+        event = self.api("POST", "events", {
+            "source": "user", "type": "one.channel.message_observed", "content": "Check the room.",
+            "host_context": {"data": {"environment": [{"ref": "sensor-84", "ver": 1}]}},
+        })
+        rid = self.api("POST", f"events/{event['id']}/deliveries", {
+            "target": {"session_id": self.sid}, "action": "start_run",
+        })["run_id"]
+        self.assertEqual(self.app.wait(rid, ("waiting", "failed"), timeout=15)["status"], "waiting")
+        read, question = self.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual(read["tool_id"], "device.item_31")
+        self.assertEqual(read["result"], {"reading": "17 C"})
+        self.app.stop()
+        self.app.start()
+        # The new host observation failed. A real receipt remains history, but
+        # the old host projection must not silently become current again.
+        update = self.api("POST", "events", {
+            "source": "user", "type": "one.channel.message_observed", "content": "The garage.",
+        })
+        self.api("POST", f"events/{update['id']}/deliveries", {
+            "target": {"session_id": self.sid}, "action": "add_input",
+            "run_id": rid, "question_id": question["id"],
+        })
+        self.assertEqual(self.app.wait(rid, timeout=15)["output"], "done")
+        initial, refreshed, final = self.provider.calls
+        self.assertIn("device_ditem_u31", [t["function"]["name"] for t in initial["tools"]])
+        self.assertNotIn("17 C", json.dumps(initial))
+        for call, version in [(initial, 1), (refreshed, 2)]:
+            status, = [json.loads(m["content"]) for m in call["messages"] if m["role"] == "tool"
+                       and m["tool_call_id"].startswith("status_")]
+            self.assertEqual(status["data"]["environment"], [{"ref": "sensor-84", "ver": version}])
+        self.assertEqual(status["source_tool_call_id"], read["id"])
+        self.assertNotIn("context_status", json.dumps(final))
+        self.assertIn("17 C", json.dumps(final))
+        self.assertEqual([m["content"] for m in final["messages"] if m["role"] == "user"],
+                         ["Check the room.", "The garage."])
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.provider.errors)
+
     def test_retried_read_and_ordinary_sibling_preserve_one_trusted_replacement(self):
         business = {"host_context": {"data": {"claim": "untrusted"}}}
 

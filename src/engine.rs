@@ -1362,22 +1362,29 @@ fn wakeup_content(event: &Value) -> Option<Value> {
     })
 }
 
-fn host_event(event: &Value) -> bool {
+fn is_host_input(event: &Value) -> bool {
     event["id"].is_string()
-        && event["host_context"]["data"].is_object()
         && event["type"]
             .as_str()
             .is_some_and(|v| v.starts_with("one.") || v == "context.joined")
 }
 
-// Only the most recent host input describes current state. Keep the older
-// authors' words in the request but never reintroduce their initial snapshots
-// when a later input takes over the Run's single replacement slot.
+fn has_host_snapshot(event: &Value) -> bool {
+    is_host_input(event) && event["host_context"]["data"].is_object()
+}
+
+// Select the latest host input *before* validating its snapshot. Missing or
+// malformed observation data must not make an older environment current again.
+// Ordinary follow-ups (e.g. progress requests) do not change the host scope.
 fn current_host_input(inputs: &mut [Value]) -> Option<&mut Value> {
-    let mut host_inputs = inputs.iter_mut().rev().filter(|event| host_event(event));
+    let mut host_inputs = inputs.iter_mut().rev().filter(|event| is_host_input(event));
     let current = host_inputs.next()?;
     for previous in host_inputs {
-        previous["host_context"] = Value::Null;
+        previous.as_object_mut()?.remove("host_context");
+    }
+    if !has_host_snapshot(current) {
+        current.as_object_mut()?.remove("host_context");
+        return None;
     }
     Some(current)
 }
@@ -1387,7 +1394,7 @@ fn current_host_input(inputs: &mut [Value]) -> Option<&mut Value> {
 fn input_messages(event: &Value) -> Vec<Value> {
     let mut messages = Vec::with_capacity(3);
     if let (Some(id), Some(status)) = (event["id"].as_str(), event["host_context"].as_object())
-        && host_event(event)
+        && has_host_snapshot(event)
     {
         let cid = format!("status_{id}");
         messages.push(
@@ -1431,6 +1438,27 @@ mod host_context_tests {
         assert_eq!(messages[2]["source_event_id"], "e2");
         assert_eq!(messages[3]["content"], "second");
         assert_eq!(messages[4]["content"], "third");
+    }
+
+    #[test]
+    fn absent_or_malformed_host_observation_clears_only_the_projection() {
+        for next in [
+            json!({"id":"e2","type":"one.message","content":"new"}),
+            json!({"id":"e2","type":"context.joined","content":"new","host_context":{"data":[]}}),
+        ] {
+            let mut inputs = vec![
+                json!({"id":"e1","type":"one.message","content":"first","host_context":{"data":{"old":true}}}),
+                next,
+                json!({"id":"e3","type":"message","content":"progress"}),
+            ];
+            assert!(current_host_input(&mut inputs).is_none());
+            assert!(inputs.iter().all(|e| e.get("host_context").is_none()));
+            let messages: Vec<_> = inputs.iter().flat_map(input_messages).collect();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[0]["content"], "first");
+            assert_eq!(messages[1]["content"], "new");
+            assert_eq!(messages[2]["content"], "progress");
+        }
     }
 
     #[test]

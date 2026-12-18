@@ -59,6 +59,10 @@ RA 每次派发都复核有效授权与运行租约，通过 POST 发送 `{owner
 
 输入事件为 `one.*` 或 `context.joined` 且具有对象型 `host_context.data` 时，模型收到标明 `source=host_context` 的 `context_status` 配对记录和单独的用户原话。来源标记保存在 ModelCall 中。该记录代表宿主已经完成的查询，不登记为模型主动发起的 ToolCall。
 
+宿主可在 `host_context.data` 中附带有界环境观察，例如候选题名、来源引用、版本与尚未核实的归属。接入方按本次主体、模型、受众及用途控制范围和预算。RA 原样传递这些观察。候选命中不会自动提名工具、授予权限或触发读取。已获准且直接展示的工具可以当轮使用，延迟展示的工具沿用 `search_tools`。`discovery_hint` 保持上文对用户原话的要求。
+
+组装时先定位当前 Run 中最近的 `one.*` 或 `context.joined` 输入，再验证其快照。缺少快照或 `data` 类型不合要求时，本次无状态投影，不能沿用更早的环境或工具更新。普通 RA 补充消息和进度询问不切换宿主输入。新的 Run 或交接后的 Session 需要独立准备观察。模型通过 `sessions.history` 和 `events.search` 回查这些事件时，仅去掉事件顶层的 `host_context`，保留消息正文、业务载荷和实际回执。原始事件和原 ModelCall 仍供获授权方核对。
+
 当本次直接调用的宿主工具有新材料时，接收端可在 HTTP 成功响应中设置 `Loom-Host-Context: 1`，返回以下结构。整个响应仍受 1 MiB 和凭证检查限制。
 
 ```json

@@ -21,6 +21,12 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 
 每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_context({"scopes":["tools"]})`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
 
+### 环境感知验收
+
+同一 Agent 的两个 Session 选不同项目。收到没有附路径的邀请时，各自能从[工作区入口](../reference/oi-http-workspaces.md#environment)看出可以在哪里查找，搜索可用操作时能区分同名项目及只能经 Code Mode 使用的工具。即使宿主带入了上一次错过活动的经历，RA 也不主动遍历文件、指定检查内容或替 Agent 作出承诺。
+
+取消选择、撤权或改绑后再搜索，原操作不得作为可用入口返回。新获准成员按刷新规则进入相应 Run。比对两次模型请求，核对固定前缀、工具回执和调用来源，不能把旧提示、工具搜索结果或目录命中当成已经读过的证据。
+
 <a id="directory-tests"></a>
 
 ## 目标验收 · 同一会话使用共享代码与专属报告目录

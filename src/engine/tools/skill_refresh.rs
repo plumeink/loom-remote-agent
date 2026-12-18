@@ -9,15 +9,7 @@ const MAX_TOKEN_BYTES: usize = 1024;
 
 fn action<'a>(tools: &'a [Value], project: &Value, name: &str) -> Option<&'a Value> {
     tools.iter().find(|tool| {
-        let binding = &tool["binding"];
-        let workspace = &binding["workspace"];
-        tool["source"] == "oi"
-            && binding["source"]["action"] == name
-            && workspace.is_object()
-            && project["workspace_ref"].is_string()
-            && workspace["instance"] == project["instance"]
-            && (workspace["workspace_ref"] == project["workspace_ref"]
-                || binding["managed"]["legacy_workspace_ref"] == project["workspace_ref"])
+        matches_workspace(tool, project) && tool["binding"]["source"]["action"] == name
     })
 }
 

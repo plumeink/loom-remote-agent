@@ -40,6 +40,78 @@ fn open_app(home: &Path, endpoint: &str) -> App {
     }
 }
 
+#[tokio::test]
+async fn history_and_inbox_tools_preserve_authorship_without_replaying_host_projections()
+-> Result<()> {
+    let home = tempfile::tempdir()?;
+    let app = open_app(home.path(), "http://127.0.0.1:0/v1");
+    let agent = app
+        .catalog
+        .create_agent(
+            "u",
+            false,
+            json!({"id":"reader","model":"fixture","tools":["sessions.history","events.search"]}),
+        )
+        .unwrap();
+    let session = app.db.create_session("u", json!({"agent_id":"reader"}))?;
+    let event = app.db.post_event(
+        "u",
+        json!({
+            "type":"one.message","source":"user","content":"original words",
+            "payload":{"host_context":"ordinary user data"},
+            "host_context":{"data":{"ref":"expired-ref"},"discovery_hint":"hidden-tool"}
+        }),
+        None,
+    )?;
+    let eid = s(&event, "id")?;
+    app.db.deliver(
+        "u",
+        eid,
+        json!({"action":"attach","target":{"agent_id":"reader"}}),
+        None,
+    )?;
+    app.db.deliver(
+        "u",
+        eid,
+        json!({"action":"start_run","target":{"session_id":session["id"]},
+        "agent_snapshot":agent}),
+        None,
+    )?;
+    let work = app.db.claim("reader", 10)?.unwrap();
+    let directory = app.catalog.tools("u", false, "reader").unwrap();
+    for (id, args) in [
+        ("sessions.history", json!({})),
+        ("events.search", json!({"scope":"current_agent_inbox"})),
+    ] {
+        let call = app.db.record_call(
+            &work,
+            "tool_call",
+            json!({
+                "call_key":id,"tool_id":id,"arguments":args,"entry":"program","directory":directory
+            }),
+        )?;
+        let result = tools::resume(&app, &work, &call).await?;
+        let shown = if id == "sessions.history" {
+            &result[0]["event"]
+        } else {
+            &result[0]
+        };
+        assert_eq!(shown["id"], eid, "{result}");
+        assert_eq!(shown["content"], "original words");
+        assert_eq!(shown["payload"]["host_context"], "ordinary user data");
+        assert!(shown.get("host_context").is_none());
+    }
+    assert_eq!(
+        app.db.get("u", "event", eid)?["host_context"],
+        event["host_context"]
+    );
+    assert_eq!(
+        app.db.history("u", s(&session, "id")?)?[0]["event"]["host_context"],
+        event["host_context"]
+    );
+    Ok(())
+}
+
 async fn recover_initial_tool_registration(first_child_registered: bool) {
     let home = tempfile::tempdir().unwrap();
     let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
