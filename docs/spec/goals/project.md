@@ -75,6 +75,21 @@ Agent 应能根据新回执修正判断，在有限轮数内留下可核对的�
 
 [请求组装与收尾](../architecture/runtime.md#evidence-loop) · [宿主回执协议](../reference/contracts.md#host-context) · [本地验收](../../../tests/acceptance_host_tools.py)
 
+<a id="private-reflection-tests"></a>
+
+### 无来信时的私人思考与主动联系（跨仓验收目标）
+
+接入方可以只交办一次私人思考。RA 应让当前承办者看到获准的线索，保留思考、决定与实际操作各自的来源。验证时分别查看投递、模型输入、工具回执和对方可见的消息。
+
+| 场景 | 可核对的结果 |
+| --- | --- |
+| 没有外部事件、到期事项或用户要求，先不安排回顾，再由 One 安排一次。分别提供一条旧经历和空材料。 | RA 不自行启动推理。收到交办后，生活 Matter 当前的 Session 可在两种情况下思考。没有虚构发言人或联系指令。选择休息时，对话页没有新增消息。 |
+| 同一机会在承办者忙碌时重投并重启。另在模型暂不可用且双方都无活动 Run 时交接未读输入，再恢复模型。 | 同一 Event 在目标 Matter 只对应一个 Delivery。凭原回执能找到接手的 Session 和 Run。重试没有重新抽取另一段记忆，也没有同时在新旧 Session 开始同一次思考。 |
+| 私人输入和一条真实来信同批接纳，再将其中一项材料撤回。 | 每条输入可追溯。新推理不把过期观察当作当前状态。私人终答不会作为自动回复出现。显式回复只关联获准的来信，不夹带私人材料。 |
+| 私下想起一件作品，准备分享。分别让另一 Session 先完成分享、让对方要求暂缓联系、让首次发送成功后回执丢失。 | 接入方据最新修订决定沿用原回执或暂停。结果不明时能查原操作，不能换号再发。核对目标对话实际新增的消息，至多一份。没有已读依据就不声称对方看过。 |
+
+[运行与交接](../architecture/runtime.md#private-reflection) · [私人输入的来源](../reference/contracts.md#private-input) · [宿主工具回执](../reference/contracts.md#host-tools) · [One 联验](https://github.com/wyw-ai/loom-one/blob/main/docs/spec/goals/parallel-life.md#private-initiative-tests)
+
 <a id="branch-tests"></a>
 
 ### 普通 RA 与 One 的并行接续验收（目标）

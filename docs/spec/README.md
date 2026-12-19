@@ -7,6 +7,7 @@
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
 | 工具返回后如何带入相关旧经历、核对材料送达，并为答复留出一轮？ | [验收目标](goals/project.md#evidence-tests) · [批次与收尾](architecture/runtime.md#evidence-loop) · [宿主回执协议](reference/contracts.md#host-context) · [无效终答](reference/contracts.md#模型与交付) |
+| 没有来信时，One 如何在主 Session 私下思考，想联系别人时又如何确认发送结果？ | [职责与接续](architecture/runtime.md#private-reflection) · [输入来源与回执](reference/contracts.md#private-input) · [验收目标](goals/project.md#private-reflection-tests) |
 | 同一 Agent 如何试想两个方案，接回结论或独立接续？ | [Matter、Session 与 Branch](concepts/domain.md) · [内置操作目标](reference/contracts.md#context-tools) · [运行与恢复](architecture/runtime.md#context-branch) · [普通 RA 和 One 验收](goals/project.md#branch-tests) |
 | 如何用脚本或 Compose 部署、复用独立 OI、准备第一个执行器？ | [发行组合与初始化](architecture/oi-integration.md#deployment) · [部署验收](goals/project.md#deployment-tests) · [内置工具边界](reference/contracts.md#builtin-tools) · [RA HOME 文件视图](reference/home.md#ra-home) |
 | 改了系统指令、工具或 Skill，怎样让当前 Run 用到？ | [刷新范围与参数](reference/agent-management.md#refresh-context) · [请求边界与历史追溯](architecture/runtime.md#run-tool-refresh) |

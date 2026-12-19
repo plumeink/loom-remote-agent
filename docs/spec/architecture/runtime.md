@@ -64,6 +64,21 @@ flowchart TD
 
 上下文扩展可选择、编辑和排序获准材料。压缩产物记录其覆盖的历史范围，供后续组装引用。已经发出的工具及迟到回执保留原 Run 归属。派生不会转移原输入的交付权。
 
+<a id="private-reflection"></a>
+
+### 私人思考如何接续到主动联系
+
+**现有能力。** One 已会在个人时间产生 `one.activity.idle_observed`，将它交给生活 Matter。RA 通过 [Matter Inbox](../reference/contracts.md#matter) 定位当前承办 Session，按 Event 去重，保存 Delivery 与 Run。接入方可通过[宿主状态和工具回执](../reference/contracts.md#host-context)提供观察并核实执行结果。RA 的 [Session 一次性唤醒](../reference/contracts.md#wakeups)用于已指定的会话回访。生活节奏始终由 One 维护。
+
+**联动目标。** [One 的自主思考](https://github.com/wyw-ai/loom-one/blob/main/docs/spec/architecture/context.md#private-initiative)复用上述通路。下面各步要能分别核对。
+
+1. **取得个人时间。** 即使没有新的外部事件，One 也可根据休息安排、可用预算和当前活动认领一次思考机会。One 合并重复机会，按授权选取少量自然浮现的记忆，允许一条也没有。RA 收到这次交办才接续，无需轮询记忆或为每个人设定联系周期。
+2. **交给主 Session。** 目标始终是生活 Matter。主 Session 是它当前绑定的 Session。忙时静默排队，恢复或交接后用原 Event 查收件回执，按当前绑定继续。已被接纳的输入按原 Run 核实结果。处理尚未确定时不另投一次。并行处理具体事务的 Session 仍可独立推进。
+3. **据实思考。** RA 按[输入来源](../reference/contracts.md#private-input)组装历史和本轮投影。模型可查获准的当前认识、约定或原经历，决定继续做自己的事、稍后再想、联系对方或结束。私人终答仅归原 Run。后续复查由 One 按新修订重新提供当下材料，旧观察不能代替新授权。
+4. **单独核对发送。** 有联系意愿时，One 核对对象、渠道、此刻能否打扰、内容范围及其他 Session 已有的联系。决定发送后经显式工具执行，例如[主对话的 `send_main_message`](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/main-delivery.md)。RA 核实工具授权和运行归属，保存调用与回执。One 在提交时复查相关修订，处理其他 Session 已发、请求暂缓或权限变化。可以推迟或放弃。发送结果由实际渠道确认。
+
+一次唤醒可以没有发送。一次联系也可以由办理具体事务的 Session 按授权直接发起，无需先唤醒主 Session。RA 保留可核对的执行记录，One 据此更新经历和后续安排。[验收场景](../goals/project.md#private-reflection-tests)
+
 <a id="context-branch"></a>
 
 ## 同一 Agent 的并行思考与接回（目标）

@@ -171,4 +171,6 @@ harness 提供统一的 settings 注册与管理机制。插件包声明配置�
 
 ### One 的宿主需求
 
-One 自己组织 Matter、注意力和个人经历。RA 提供通用的投递、会话和推理能力。接入需要的空闲 Matter、静默入队、标记和领取须与现有按场合接件区分。[现有接件与目标策略](../../../spec/architecture/oi-integration.md#inbound) · [One 的收件要求](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)
+One 自己组织 Matter、注意力和个人经历。RA 提供通用的投递、会话和推理能力。已确定事项的交办沿 [Matter 收件与交接](../../../spec/reference/contracts.md#matter)接续。新来信的归属由 One 按[收件要求](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)确定。[按场合接件](../../../spec/architecture/oi-integration.md#inbound)仍可独立使用。
+
+没有来信、现场变化或到期交办时，One 也能为自己留出思考的时间。One 按生活节奏和预算决定何时思考，选取这次自然想起且允许使用的材料，交给生活 Matter 当前的 Session。RA 负责可靠接续、按来源组装输入和保留真实回执。私人思考可以直接结束。要联系别人，需另行发起获准的发送操作。普通 Agent 无需随之启用后台推理。[私人思考与主动联系](../../../spec/architecture/runtime.md#private-reflection) · [验收目标](../../../spec/goals/project.md#private-reflection-tests)
