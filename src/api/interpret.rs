@@ -73,24 +73,11 @@ pub(super) async fn run(app: &App, who: &Identity, agent_id: &str, body: Value) 
     )
     .await
     .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "interpretation failed".into()))?;
-    let invalid = || {
-        ApiError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "expected a complete JSON object".into(),
-        )
-    };
-    if reply.finish_reason != "stop" || !reply.tool_calls.is_empty() {
-        return Err(invalid());
-    }
-    let content = reply
-        .content
-        .as_deref()
-        .filter(|t| t.len() <= 65536)
-        .ok_or_else(invalid)?;
-    let output: Value = serde_json::from_str(content).map_err(|_| invalid())?;
-    if !output.is_object() {
-        return Err(invalid());
-    }
+    let output = checked_output(
+        &reply.finish_reason,
+        !reply.tool_calls.is_empty(),
+        reply.content.as_deref(),
+    )?;
     let current = app
         .catalog
         .get_agent(&who.owner, false, agent_id)
@@ -101,9 +88,49 @@ pub(super) async fn run(app: &App, who: &Identity, agent_id: &str, body: Value) 
     Ok(json!({"attempt":call,"output":output,"usage":reply.usage,"model":name}))
 }
 
+// A caller can reduce the next batch without obtaining the rejected response
+// or a provider diagnostic. Never parse a valid-looking prefix on length.
+fn checked_output(reason: &str, tools: bool, content: Option<&str>) -> ApiResult {
+    let invalid = |code: &str| ApiError(StatusCode::UNPROCESSABLE_ENTITY, code.into());
+    if reason == "length" {
+        return Err(invalid("interpret_truncated"));
+    }
+    let Some(text) = content.filter(|s| reason == "stop" && !tools && s.len() <= 65536) else {
+        return Err(invalid("interpret_invalid_output"));
+    };
+    let output: Value = serde_json::from_str(text).map_err(|e| {
+        invalid(if e.is_eof() && !text.trim().is_empty() {
+            "interpret_incomplete_json"
+        } else {
+            "interpret_invalid_json"
+        })
+    })?;
+    if !output.is_object() {
+        return Err(invalid("interpret_invalid_output"));
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_answers_have_closed_diagnostics_and_no_partial_payload() {
+        for (reason, tools, content, code) in [
+            ("length", false, "{}", "interpret_truncated"),
+            ("stop", false, "{\"private\":", "interpret_incomplete_json"),
+            ("stop", false, "{private}", "interpret_invalid_json"),
+            ("stop", false, "[]", "interpret_invalid_output"),
+            ("tool_calls", true, "{}", "interpret_invalid_output"),
+            ("stop", true, "{}", "interpret_invalid_output"),
+            ("private", false, "{}", "interpret_invalid_output"),
+        ] {
+            let error = checked_output(reason, tools, Some(content)).unwrap_err();
+            assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(error.1, code);
+        }
+        assert!(checked_output("stop", false, Some("{}")).is_ok());
+    }
     #[test]
     fn interpretation_cannot_be_a_source_call_or_a_session_override() {
         let mut who: Identity = serde_json::from_value(json!({"owner":"test"})).unwrap();

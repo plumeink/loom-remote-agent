@@ -96,6 +96,7 @@ pub(super) async fn complete(
     call_id: &str,
     call: &Value,
     route: &ModelRoute,
+    projection_tool: Option<&Value>,
 ) -> store::Result<Result<ModelReply, ModelError>> {
     let messages = call["messages"]
         .as_array()
@@ -121,6 +122,27 @@ pub(super) async fn complete(
             repair,
             closing || tools.is_empty(),
         );
+        // The tool could have been revoked during compaction, lease recovery
+        // or backoff. Never resend its snapshot under a stale grant.
+        if let Some(tool) = projection_tool
+            && app
+                .catalog
+                .authorize(
+                    work.run["owner"].as_str().unwrap_or_default(),
+                    false,
+                    work.run["agent_id"].as_str().unwrap_or_default(),
+                    tool["id"].as_str().unwrap_or_default(),
+                    tool,
+                )
+                .is_err()
+        {
+            app.db.invalidate_host_context(work)?;
+            return Ok(Err(ModelError {
+                message: "host projection lost its authorization".into(),
+                retryable: false,
+                rejected_response: None,
+            }));
+        }
         // Opening each attempt checks the Run lease again after any backoff.
         let mut stream = app.db.start_text_stream(work, call_id)?;
         let mut stream_error = None;

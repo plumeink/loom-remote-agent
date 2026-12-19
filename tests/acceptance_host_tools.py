@@ -226,6 +226,15 @@ class HostTools(unittest.TestCase):
                    and m["tool_call_id"].startswith("status_")]
         self.assertEqual(status["data"]["current"], "snapshot-2")
         self.assertEqual(status["source_tool_call_id"], calls[-1]["id"])
+        before, after = self.api("GET", f"runs/{run['id']}/model-calls")
+        for saved, wire, source in [(before, initial, None), (after, updated, calls[-1]["id"])]:
+            projection = saved["ctx_snapshot"]["host_projection"]
+            index = projection["message_index"]
+            receipt = saved["messages"][index]
+            self.assertEqual(receipt["source_event_id"], projection["source_event_id"])
+            self.assertEqual(projection["source_tool_call_id"], source)
+            self.assertEqual(wire["messages"][index]["content"], receipt["content"])
+            self.assertNotIn("host_projection", json.dumps(wire))
         self.assertEqual([json.loads(m["content"]) for m in messages[-2:]],
                          [{"observed": 1}, {"observed": 2}])
         self.provider.respond = lambda p: answer("new run")
@@ -335,6 +344,37 @@ class HostTools(unittest.TestCase):
         self.assertNotIn("revoked", json.dumps(updated))
         self.assertNotIn("context_status", json.dumps(updated))
         self.assertEqual(json.loads(updated["messages"][-1]["content"]), {"ok": True})
+
+    def test_revocation_during_retry_does_not_resubmit_old_observation(self):
+        self.context_header = True
+        self.respond = lambda _: (200, {
+            "result": {"ok": True}, "host_context": {"data": {"ref": "opaque-v7"}},
+        })
+
+        def respond(payload):
+            if len(self.provider.calls) == 1:
+                return tool("device_ditem_u31", {})
+            self.api("PATCH", "agents/main", {"tools": []})
+            return 503
+
+        self.api("PATCH", "agents/main", {"tools": [t["id"] for t in self.group]})
+        event = self.api("POST", "events", {
+            "source": "user", "type": "one.message", "content": "check device.item_31",
+            "host_context": {"data": {}, "discovery_hint": "device.item_31"},
+        })
+        self.provider.respond = respond
+        rid = self.api("POST", f"events/{event['id']}/deliveries", {
+            "target": {"session_id": self.sid}, "action": "start_run",
+        })["run_id"]
+        self.assertEqual(self.app.wait(rid, timeout=15)["status"], "failed")
+        self.assertFalse(self.provider.errors)
+        self.assertEqual(len(self.requests), 1)
+        initial, rejected = self.provider.calls
+        self.assertNotIn("opaque-v7", json.dumps(initial))
+        self.assertIn("opaque-v7", json.dumps(rejected))
+        last = self.api("GET", f"runs/{rid}/model-calls")[-1]
+        self.assertFalse(last["retryable"])
+        self.assertIn("host projection", last["error"])
 
     def test_regrant_requires_fresh_evidence_before_restoring_status(self):
         self.context_header = True

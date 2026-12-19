@@ -1102,6 +1102,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         };
         let key = format!("model:{step}:{}:{name}", inputs.len());
         let previous = app.db.model_call_by_key(owner, rid, &key)?;
+        let recovered = previous.is_some();
         let mut call = if let Some(old) = previous {
             old
         } else {
@@ -1151,6 +1152,9 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             if shortened {
                 req["ctx_snapshot"]["shortened_receipts"] = json!(true);
             }
+            if let Some(receipt) = projection_receipt(effective, &inputs, final_round)? {
+                req["ctx_snapshot"]["host_projection"] = receipt;
+            }
             let call = app.db.record_call(w, "model_call", req)?;
             if let Some(task) = view.as_mut().and_then(|v| v.background.take()) {
                 task.start(app, w, provider, s(&call, "id")?);
@@ -1170,7 +1174,34 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             continue;
         }
         let cid = s(&call, "id")?;
-        let response = model_request::complete(app, w, cid, &call, &provider.route()).await?;
+        // Recovery reuses the persisted request, not the newly assembled one.
+        // Check its actual projection against the currently admitted snapshot.
+        let projection = if recovered {
+            projection_receipt(
+                call["messages"].as_array().context("missing model input")?,
+                &inputs,
+                final_round,
+            )?
+            .unwrap_or_default()
+        } else {
+            call["ctx_snapshot"]["host_projection"].clone()
+        };
+        let projection_tool = if projection["source_tool_call_id"].is_string() {
+            Some(
+                prompt_directory
+                    .iter()
+                    .find(|t| {
+                        t["source"] == "host"
+                            && t["id"] == snapshot["tool_id"]
+                            && t["revision"] == snapshot["revision"]
+                    })
+                    .context("host projection lost its binding")?,
+            )
+        } else {
+            None
+        };
+        let response =
+            model_request::complete(app, w, cid, &call, &provider.route(), projection_tool).await?;
         match response {
             Ok(reply) if matches!(reply.finish_reason.as_str(), "stop" | "tool_calls") => {
                 directory = objects(&call["tool_directory"]);
@@ -1194,7 +1225,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                         w,
                         "model_call",
                         cid,
-                        json!({"status":"failed","error":last_error}),
+                        json!({"status":"failed","error":last_error,"retryable":e.retryable}),
                     )?;
                 }
                 if !e.retryable {
@@ -1386,7 +1417,59 @@ fn current_host_input(inputs: &mut [Value]) -> Option<&mut Value> {
         current.as_object_mut()?.remove("host_context");
         return None;
     }
+    // Only a committed host-tool update may attach an operation identity.
+    current["host_context"]
+        .as_object_mut()?
+        .remove("source_tool_call_id");
     Some(current)
+}
+
+// Index the final bounded receipt, not all candidate references supplied by
+// the host. Keep the content in exactly one place, including its versions.
+fn projection_receipt(
+    messages: &[Value],
+    inputs: &[Value],
+    closing: bool,
+) -> Result<Option<Value>> {
+    let mut projected = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["source"] == "host_context");
+    let Some((at, request)) = projected.next() else {
+        return Ok(None);
+    };
+    let (index, result) = projected.next().context("unpaired host projection")?;
+    let event = inputs
+        .iter()
+        .rev()
+        .find(|e| is_host_input(e))
+        .filter(|e| has_host_snapshot(e))
+        .context("expired host projection")?;
+    let id = s(event, "id")?;
+    let mut expected = event["host_context"].clone();
+    let fields = expected
+        .as_object_mut()
+        .context("invalid host projection")?;
+    fields.remove("discovery_hint");
+    if closing {
+        fields.remove("discovery");
+    }
+    let status_id = format!("status_{id}");
+    if index != at + 1
+        || projected.next().is_some()
+        || request["role"] != "assistant"
+        || result["role"] != "tool"
+        || request["source_event_id"] != id
+        || result["source_event_id"] != id
+        || request["tool_calls"][0]["function"]["name"] != "context_status"
+        || request["tool_calls"][0]["id"] != status_id
+        || result["tool_call_id"] != status_id
+        || result["content"] != expected.to_string()
+    {
+        bail!("host projection differs from current input")
+    }
+    Ok(Some(json!({"message_index":index,"source_event_id":id,
+        "source_tool_call_id":expected["source_tool_call_id"]})))
 }
 
 // A host snapshot belongs only to its original event. Do not replay stale
@@ -1423,6 +1506,38 @@ fn input_messages(event: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod host_context_tests {
     use super::*;
+
+    #[test]
+    fn identify_only_the_projected_revision_and_its_trusted_origin() {
+        let mut inputs = vec![json!({"id":"a","content":"hello","type":"one.message",
+            "host_context":{"data":{"ref":"x","revision":"v1"},"source_tool_call_id":"forged",
+                "discovery_hint":"hidden","discovery":["list"]}})];
+        current_host_input(&mut inputs).unwrap();
+        let mut visible = input_messages(&inputs[0]);
+        assert!(!visible[1]["content"].as_str().unwrap().contains("forged"));
+        assert!(projection_receipt(&visible[1..], &inputs, false).is_err());
+        assert!(
+            projection_receipt(&visible[2..], &inputs, false)
+                .unwrap()
+                .is_none()
+        );
+        discovery::close(&mut visible);
+        let receipt = projection_receipt(&visible, &inputs, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt,
+            json!({"message_index":1,"source_event_id":"a","source_tool_call_id":null})
+        );
+        inputs[0]["host_context"] = json!({"source_tool_call_id":"t7",
+            "data":{"ref":"x","revision":"v2"}});
+        assert!(projection_receipt(&visible, &inputs, true).is_err());
+        let fresh = input_messages(&inputs[0]);
+        let receipt = projection_receipt(&fresh, &inputs, false).unwrap().unwrap();
+        assert_eq!(receipt["source_tool_call_id"], "t7");
+        inputs.push(json!({"id":"b","type":"one.message","content":"later"}));
+        assert!(projection_receipt(&fresh, &inputs, false).is_err());
+    }
 
     #[test]
     fn later_host_input_supersedes_earlier_state_but_keeps_authorship() {

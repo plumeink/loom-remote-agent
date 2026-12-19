@@ -198,8 +198,11 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                     "properties":{"instruction":{"type":"string","minLength":1,"description":"Up to 8192 UTF-8 bytes"},
                         "input":{"type":"object","description":"Up to 65536 bytes of compact JSON"}}
                 }}}});
-                op["responses"]["422"] =
-                    json!({"description":"The answer was not a complete JSON object"});
+                op["responses"]["422"] = json!({
+                    "description":"Rejected interpretation. No partial output is returned.",
+                    "content":{"application/json":{"schema":{"type":"object","required":["error"],
+                    "properties":{"error":{"enum":["interpret_truncated","interpret_incomplete_json","interpret_invalid_json","interpret_invalid_output"]}}}}}
+                });
                 op["responses"]["429"] = json!({"description":"Background capacity exhausted"});
             }
             if path == "sessions/{id}/wakeups" {
