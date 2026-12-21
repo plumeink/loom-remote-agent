@@ -250,6 +250,114 @@ class HostTools(unittest.TestCase):
                     if m["role"] == "tool"]
         self.assertEqual(receipts, [{"data": {}}, value])
 
+    def cognitive_run(self, sid, snapshot):
+        event = self.api("POST", "events", {
+            "type": "one.channel.message_observed", "source": "user", "content": "my words",
+            "host_context": {"data": {"current_cognition": snapshot, "visible": "present"}},
+        })
+        delivery = self.api("POST", f"events/{event['id']}/deliveries",
+                            {"target": {"session_id": sid}, "action": "start_run"})
+        rid = delivery["run_id"]
+        run = self.app.wait(rid, timeout=15)
+        self.assertEqual(run["status"], "completed", run)
+        self.assertFalse(self.provider.errors)
+        return self.api("GET", f"runs/{rid}/model-calls")
+
+    def test_cognition_uses_only_current_host_grant_across_restart_and_compaction(self):
+        self.api("PATCH", "agents/main", {"context_bytes": 8000})
+        for text in ("first", "EARLY-HISTORY " * 1800, "previous"):
+            self.app.send(self.sid, text, action="attach")
+        summaries, decisions = [], []
+
+        def respond(p):
+            if "Summarize" in p["messages"][0]["content"]:
+                summaries.append(p)
+                return answer("historical summary")
+            decisions.append(p)
+            return answer("accepted")
+
+        self.provider.respond = respond
+        old = {"revision": 8, "items": [{"description": "view-before-change"}]}
+        new = {"revision": 9, "items": [{"description": "view-after-change"}]}
+        first = self.cognitive_run(self.sid, old)
+        self.app.stop()
+        self.app.start()
+        second = self.cognitive_run(self.sid, new)
+        # A second Session has no access until its own host explicitly supplies the view.
+        sid = self.api("POST", "sessions", {"agent_id": "main"})["id"]
+        self.app.wait(self.app.send(sid, "no host")["run_id"])
+        third = self.cognitive_run(sid, new)
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("EARLY-HISTORY", str(summaries))
+        self.assertNotIn("current_cognition", str(summaries))
+        self.assertEqual(len(decisions), 4)
+        self.assertNotIn("view-before-change", str(decisions[1:]))
+        self.assertNotIn("current_cognition", str(decisions[2]))
+        for saved, wire, expected in [(first, decisions[0], old), (second, decisions[1], new),
+                                       (third, decisions[3], new)]:
+            call, = [c for c in saved if c["reason"] != "compaction"]
+            projection = call["ctx_snapshot"]["host_projection"]
+            self.assertEqual(projection["cognition_revision"], expected["revision"])
+            self.assertNotIn("items", projection)
+            messages = wire["messages"]
+            self.assertEqual(messages[-1]["content"], "my words")
+            self.assertNotIn("view-", messages[0]["content"])
+            view = json.loads(messages[projection["message_index"]]["content"])
+            self.assertEqual(view["data"]["current_cognition"], expected)
+
+    def test_late_or_conflicting_update_cannot_restore_withdrawn_cognition(self):
+        self.context_header = True
+        v1 = {"revision": 1, "items": ["withdrawn"]}
+        v2 = {"revision": 2, "items": []}
+        bad = {"revision": 2, "items": ["inconsistent"]}
+        v3 = {"revision": 3, "items": ["successor"]}
+        revisions = [v2, v1, bad, v3]
+        self.respond = lambda n: (200, {
+            "result": {"read": n},
+            "host_context": {"data": {"observation": n, "current_cognition": revisions[n-1]}},
+        })
+        replies = iter([tool("send_umain_umessage", {"text": "observe"}) for _ in revisions]
+                       + [answer("done")])
+        self.provider.respond = lambda _: next(replies)
+        calls = self.cognitive_run(self.sid, v1)
+        self.assertEqual(len(calls), 5)
+        for i, expected in enumerate([v1, v2, None, None, v3]):
+            projection = calls[i]["ctx_snapshot"]["host_projection"]
+            wire = self.provider.calls[i]["messages"]
+            status = json.loads(wire[projection["message_index"]]["content"])
+            self.assertEqual(status["data"].get("current_cognition"), expected)
+            self.assertEqual(projection.get("cognition_revision"), expected and expected["revision"])
+            if i:
+                self.assertEqual(status["data"]["observation"], i)
+                self.assertEqual(json.loads(wire[-1]["content"]), {"read": i})
+                self.assertNotIn("withdrawn", str(wire))
+            self.assertNotIn("inconsistent", str(wire))
+
+    def test_model_switch_uses_current_authorized_event(self):
+        view = {"revision": 12, "items": ["retained-observation"]}
+        self.cognitive_run(self.sid, view)
+        self.app.stop()
+        routes = json.loads(self.app.env["LOOM_MODEL_ROUTES"])
+        routes["fixture"]["model"] = "changed-model"
+        self.app.env["LOOM_MODEL_ROUTES"] = json.dumps(routes)
+        self.app.start()
+        self.cognitive_run(self.sid, view)
+        self.app.wait(self.app.send(self.sid, "no snapshot")["run_id"])
+        before, after, ordinary = self.provider.calls
+        self.assertEqual([before["model"], after["model"]], ["fixture", "changed-model"])
+        for payload in (before, after):
+            self.assertEqual(str(payload).count("retained-observation"), 1)
+        self.assertNotIn("retained-observation", str(ordinary))
+
+    def test_malformed_cognition_does_not_replace_other_observations(self):
+        call, = self.cognitive_run(self.sid, {"revision": -1, "items": ["unavailable"]})
+        projection = call["ctx_snapshot"]["host_projection"]
+        self.assertNotIn("cognition_revision", projection)
+        wire = self.provider.calls[0]["messages"]
+        self.assertNotIn("unavailable", str(wire))
+        receipt = json.loads(wire[projection["message_index"]]["content"])
+        self.assertEqual(receipt["data"], {"visible": "present"})
+
     def test_new_host_input_without_observations_retires_the_previous_environment(self):
         # The first input points to a candidate, not its contents. No tool ID
         # appears in the user's words. Only an actual authorized read resolves it.

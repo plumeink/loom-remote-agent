@@ -7,6 +7,7 @@ mod context;
 mod database;
 mod dispatch;
 mod engine;
+mod host_projection;
 mod store;
 
 use anyhow::Result;

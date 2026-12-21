@@ -1,6 +1,7 @@
 """API acceptance for context, Goal, suggestions and Notes with a local provider.
 
-Run after cargo build: python tests/acceptance_context.py -v
+The isolated Code Mode fixtures require cargo build --features legacy-fixtures.
+Run with that test binary: python tests/acceptance_context.py -v
 """
 
 import base64

@@ -1417,6 +1417,7 @@ fn current_host_input(inputs: &mut [Value]) -> Option<&mut Value> {
         current.as_object_mut()?.remove("host_context");
         return None;
     }
+    crate::host_projection::prepare(&mut current["host_context"]);
     // Only a committed host-tool update may attach an operation identity.
     current["host_context"]
         .as_object_mut()?
@@ -1468,8 +1469,12 @@ fn projection_receipt(
     {
         bail!("host projection differs from current input")
     }
-    Ok(Some(json!({"message_index":index,"source_event_id":id,
-        "source_tool_call_id":expected["source_tool_call_id"]})))
+    let mut receipt = json!({"message_index":index,"source_event_id":id,
+        "source_tool_call_id":expected["source_tool_call_id"]});
+    if let Some(version) = crate::host_projection::revision(&expected) {
+        receipt["cognition_revision"] = json!(version);
+    }
+    Ok(Some(receipt))
 }
 
 // A host snapshot belongs only to its original event. Do not replay stale

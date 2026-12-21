@@ -544,7 +544,7 @@ impl Store {
                 )?;
                 // Late receipts after Stop are historical effects only.
                 if !terminal(&run["status"]) {
-                    run["current_host_context"] = update;
+                    crate::host_projection::replace(&mut run, update);
                     save(c, "run", &run)?;
                 }
                 Ok(())
