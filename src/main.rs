@@ -12,7 +12,8 @@ mod store;
 
 use anyhow::Result;
 use config::{Config, EventBusConfig};
-use std::{sync::Arc, time::Duration};
+use config::Provider;
+use std::{collections::BTreeMap, sync::{Arc, RwLock}, time::Duration};
 
 // Compose uses SIGTERM. Keep the bus, lease renewals and meter client alive
 // until the current step has reached its durable boundary.
@@ -39,6 +40,43 @@ pub struct App {
     notes: Arc<context::NoteStore>,
     ready: Arc<tokio::sync::Notify>,
     suggestion_slots: Arc<tokio::sync::Semaphore>,
+    models: Arc<RwLock<BTreeMap<String, Provider>>>,
+}
+
+impl App {
+    pub(crate) fn model(&self, id: &str) -> Option<Provider> {
+        self.models.read().ok()?.get(id).cloned()
+    }
+
+    pub(crate) fn model_ids(&self) -> Vec<String> {
+        self.models
+            .read()
+            .map(|routes| routes.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn replace_models(
+        &self,
+        routes: BTreeMap<String, Provider>,
+    ) -> anyhow::Result<()> {
+        {
+            let mut current = self
+                .models
+                .write()
+                .map_err(|_| anyhow::anyhow!("model route lock poisoned"))?;
+            *current = routes;
+        }
+        self.catalog
+            .set_models(self.model_ids().into_iter())
+            .map_err(anyhow::Error::msg)
+    }
+
+    pub(crate) fn models(&self) -> BTreeMap<String, Provider> {
+        self.models
+            .read()
+            .map(|routes| routes.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[tokio::main]
@@ -48,9 +86,17 @@ async fn main() -> Result<()> {
     let state = cfg.home.join("state");
     std::fs::create_dir_all(&state)?;
     let db = store::Store::open(state.join("loom.db"))?;
+    db.import_model_routes(&cfg.models)?;
+    let mut routes = BTreeMap::new();
+    for (id, mut provider, has_secret) in db.list_model_routes()? {
+        if has_secret {
+            provider.api_key = Some(db.model_route_secret(&id)?);
+        }
+        routes.insert(id, provider);
+    }
     let catalog = catalog::Catalog::open(&cfg.home)
         .map_err(anyhow::Error::msg)?
-        .with_models(cfg.models.keys().cloned());
+        .with_models(routes.keys().cloned());
     let app = App {
         db: db.with_catalog(catalog.clone())?,
         catalog,
@@ -62,6 +108,7 @@ async fn main() -> Result<()> {
             .build()?,
         ready: Default::default(),
         suggestion_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        models: Arc::new(RwLock::new(routes)),
     };
     let instance = uuid::Uuid::new_v4().simple().to_string();
     let bus: Arc<dyn bus::EventBus> = match &cfg.event_bus {

@@ -1092,7 +1092,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 continue;
             }
         }
-        let Some(provider) = app.cfg.models.get(&name) else {
+        let Some(provider) = app.model(&name) else {
             continue;
         };
         let request_messages = if provider.images {
@@ -1112,7 +1112,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             let mut view = compaction::prepare(
                 app,
                 w,
-                provider,
+                &provider,
                 request,
                 request_messages,
                 (!progress && !final_round && !branch).then_some(directory.as_slice()),
@@ -1157,7 +1157,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             }
             let call = app.db.record_call(w, "model_call", req)?;
             if let Some(task) = view.as_mut().and_then(|v| v.background.take()) {
-                task.start(app, w, provider, s(&call, "id")?);
+                task.start(app, w, &provider, s(&call, "id")?);
             }
             call
         };

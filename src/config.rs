@@ -1,5 +1,6 @@
 use crate::context::ModelRoute;
 use anyhow::{Context, Result, bail};
+use reqwest::Url;
 use serde::Deserialize;
 use std::{collections::BTreeMap, env, num::NonZeroU64, path::PathBuf};
 
@@ -16,7 +17,7 @@ pub struct Identity {
     pub approve: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 pub struct Provider {
     pub base_url: String,
     pub model: String,
@@ -25,6 +26,8 @@ pub struct Provider {
     pub images: bool,
     #[serde(default)]
     pub replay_reasoning: bool,
+    #[serde(default, skip_serializing)]
+    pub api_key: Option<String>,
 }
 
 impl Provider {
@@ -34,7 +37,32 @@ impl Provider {
             model: self.model.clone(),
             api_key_env: self.api_key_env.clone(),
             replay_reasoning: self.replay_reasoning,
+            api_key: self.api_key.clone(),
         }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let url = Url::parse(self.base_url.trim())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .filter(|url| url.host_str().is_some_and(|host| !host.trim().is_empty()))
+            .filter(|url| url.username().is_empty() && url.password().is_none())
+            .filter(|url| url.query().is_none() && url.fragment().is_none())
+            .ok_or_else(|| anyhow::anyhow!("base_url must be an HTTP(S) endpoint without embedded credentials"))?;
+        let authenticated = self.api_key.is_some() || self.api_key_env.is_some();
+        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if authenticated && url.scheme() == "http" && !loopback {
+            bail!("credentials require HTTPS outside loopback");
+        }
+        if self.model.trim().is_empty() {
+            bail!("model is required");
+        }
+        if let Some(name) = self.api_key_env.as_ref() {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                bail!("api_key_env must name an environment variable");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -146,6 +174,7 @@ impl Config {
                     api_key_env: Some("DEEPSEEK_API_KEY".into()),
                     images: false,
                     replay_reasoning: true,
+                    api_key: None,
                 },
             );
         }
@@ -225,5 +254,37 @@ mod bus_selection_tests {
             );
         }
         assert!(EventBusConfig::select(Some("typo"), None, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod provider_validation_tests {
+    use super::*;
+
+    fn provider(base_url: &str, api_key: Option<&str>) -> Provider {
+        Provider {
+            base_url: base_url.into(),
+            model: "fixture".into(),
+            api_key_env: None,
+            images: false,
+            replay_reasoning: false,
+            api_key: api_key.map(String::from),
+        }
+    }
+
+    #[test]
+    fn accepts_loopback_http_with_direct_credential() {
+        provider("http://127.0.0.1:3430/v1", Some("fixture-key")).validate().unwrap();
+    }
+
+    #[test]
+    fn refuses_public_http_with_direct_credential() {
+        assert!(provider("http://models.example.invalid/v1", Some("fixture-key")).validate().is_err());
+    }
+
+    #[test]
+    fn accepts_public_https_and_rejects_embedded_userinfo() {
+        provider("https://models.example.invalid/v1", None).validate().unwrap();
+        assert!(provider("https://user:fixture-key@models.example.invalid/v1", None).validate().is_err());
     }
 }

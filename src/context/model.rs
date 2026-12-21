@@ -15,6 +15,8 @@ pub struct ModelRoute {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub replay_reasoning: bool,
+    #[serde(skip)]
+    pub api_key: Option<String>,
 }
 
 impl ModelRoute {
@@ -206,7 +208,7 @@ pub async fn complete_streaming(
     on_text: impl FnMut(&str),
 ) -> Result<ModelReply, ModelError> {
     let inference = attempt.inference;
-    let url = endpoint(route, route.api_key_env.is_some())?;
+    let url = endpoint(route, route.api_key_env.is_some() || route.api_key.is_some())?;
     let mut payload = json!({"model": route.model, "messages": request_messages(route, messages, tools), "stream": true, "stream_options":{"include_usage":true}});
     if !tools.is_empty() {
         payload["tools"] = json!(tools);
@@ -227,19 +229,26 @@ pub async fn complete_streaming(
             "text/event-stream, application/json",
         )
         .json(&payload);
-    if let Some(name) = &route.api_key_env {
+    let credential_slot;
+    if let Some(key) = route.api_key.as_deref().filter(|v| !v.trim().is_empty()) {
+        credential_slot = "stored".to_owned();
+        request = request.bearer_auth(key);
+    } else if let Some(name) = &route.api_key_env {
         let key = std::env::var(name)
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| ModelError::invalid("model credential is not configured"))?;
+        credential_slot = name.clone();
         request = request.bearer_auth(key);
+    } else {
+        credential_slot = "none".to_owned();
     }
     let meter = meter::Meter::open(
         http,
         attempt.scope,
         &route.model,
         &url,
-        route.api_key_env.as_deref(),
+        Some(credential_slot.as_str()),
     )
     .await?;
     let mut released = false;
@@ -520,6 +529,7 @@ mod tests {
             base_url: String::new(),
             api_key_env: None,
             replay_reasoning: false,
+            api_key: None,
         };
         let messages = [
             json!({"role":"user","content":"question"}),
@@ -563,6 +573,7 @@ mod tests {
             base_url: String::new(),
             api_key_env: None,
             replay_reasoning: false,
+            api_key: None,
         };
         let messages = [
             json!({"role":"assistant","source":"host_context","tool_calls":[{"id":"host"}],"content":null}),
@@ -645,6 +656,7 @@ mod tests {
             model: "fixture".into(),
             api_key_env: None,
             replay_reasoning: false,
+            api_key: None,
         };
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a25kAAAAASUVORK5CYII=").unwrap();
         let part = image_part("image/png", &png).unwrap();

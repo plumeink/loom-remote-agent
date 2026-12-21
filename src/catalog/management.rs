@@ -321,23 +321,44 @@ pub(crate) fn receipt(a: &Value, patch: &Value) -> Value {
 }
 
 impl Catalog {
-    pub(crate) fn with_models(mut self, models: impl Iterator<Item = String>) -> Self {
-        self.models = Arc::new(models.collect());
+    pub(crate) fn with_models(self, models: impl Iterator<Item = String>) -> Self {
+        {
+            let mut values = match self.models.write() {
+                Ok(value) => value,
+                Err(value) => value.into_inner(),
+            };
+            *values = models.collect();
+        }
         self
+    }
+    pub(crate) fn set_models(&self, models: impl Iterator<Item = String>) -> Result<(), String> {
+        let mut values = self
+            .models
+            .write()
+            .map_err(|_| "catalog model lock poisoned".to_string())?;
+        *values = models.collect();
+        Ok(())
     }
     pub(crate) fn can_edit_self(&self, a: &Value, field: Option<&str>) -> bool {
         let fields = self_fields(a);
         !fields.is_empty() && field.is_none_or(|name| fields.contains(&name))
     }
     pub(super) fn allowed_models(&self, a: &Value) -> Vec<String> {
-        self.models
+        let models = match self.models.read() {
+            Ok(value) => value,
+            Err(value) => value.into_inner(),
+        };
+        models
             .iter()
             .filter(|id| !a["grants"]["models"].is_array() || includes(&a["grants"]["models"], id))
             .cloned()
             .collect()
     }
     pub(crate) fn matter_model_allowed(&self, a: &Value, route: &str) -> bool {
-        self.models.contains(route)
+        (match self.models.read() {
+            Ok(value) => value.contains(route),
+            Err(value) => value.into_inner().contains(route),
+        })
             && match a["grants"].get("models") {
                 Some(list) => includes(list, route),
                 None => {
@@ -348,7 +369,11 @@ impl Catalog {
             }
     }
     pub(crate) fn matter_routes(&self, a: &Value) -> Vec<String> {
-        self.models
+        let models = match self.models.read() {
+            Ok(value) => value,
+            Err(value) => value.into_inner(),
+        };
+        models
             .iter()
             .filter(|r| self.matter_model_allowed(a, r))
             .cloned()

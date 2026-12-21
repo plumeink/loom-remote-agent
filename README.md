@@ -108,7 +108,7 @@ curl.exe -N -H "Authorization: Bearer $env:LOOM_TEST_TOKEN" "$api/runs/$($delive
 
 客户端按 `model_call_id` 和 `attempt_id` 拼接 `text_delta.text`。同一模型调用出现新的 `attempt_started` 时替换旧尝试，收到 `attempt_discarded` 时清除该次草稿。断线后用 `Last-Event-ID` 请求头携带最后收到的 SSE ID 续读。收到 `run_end` 后可查询 Run 的最终结果。首段推理与首段正文的到达时间分别记在模型调用的 `timing.first_reasoning_us` 和 `timing.first_content_us`，与 `timing.request_started_us` 一样使用 UTC Unix 微秒。
 
-Run 会从受理推进到完成或失败，重复查询同一 ID 可取得最终状态。配置 `LOOM_MODEL_ROUTES` 可以使用其他与 Chat Completions 兼容的提供方。例如 `{"local":{"base_url":"http://127.0.0.1:9000","model":"test","images":true}}`。每条路由可用 `api_key_env` 指向该提供方的凭据环境变量，多个模型可用 `LOOM_DEFAULT_MODEL` 选定默认项。设置 `--home` 或 `LOOM_HOME` 选择持久目录，`--role api`、`--role worker` 可在同一主机、同一 HOME 中分别启动入口与执行进程。默认 `all` 同时启动二者。
+Run 会从受理推进到完成或失败，重复查询同一 ID 可取得最终状态。`LOOM_MODEL_ROUTES` 是首次启动的种子路由，例如 `{"local":{"base_url":"http://127.0.0.1:9000","model":"test","images":true}}`；每条路由可用 `api_key_env` 指向该提供方的凭据环境变量。此后路由持久保存在部署状态中，管理员可通过 `GET/POST/PATCH/DELETE /api/model-routes` 和 WebUI 的「模型路由」页运行时调整，不需要重启。接口与页面只回显凭据引用和是否已保存直连凭据。直连凭据用 32 字节 base64 编码的 `LOOM_MODEL_SECRET_KEY` 加密后落盘，密文绑定路由 ID；服务进程只在发起请求时解出原始值。未配置该主密钥时，保存直连凭据会明确失败，环境变量引用路由不受影响。多个模型可用 `LOOM_DEFAULT_MODEL` 选定启动默认项，该默认路由不可移除。设置 `--home` 或 `LOOM_HOME` 选择持久目录，`--role api`、`--role worker` 可在同一主机、同一 HOME 中分别启动入口与执行进程。默认 `all` 同时启动二者。
 
 网关使用模型别名且要求工具轮次回传推理时，在对应的路由中设置 `"replay_reasoning":true`。`GET /api/models` 返回实际启用值。DeepSeek 原名路由默认启用。仅在提供工具的请求发出前补齐缺失的 `reasoning_content`，保留提供方已有值，不改写历史。
 

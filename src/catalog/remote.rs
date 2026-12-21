@@ -224,14 +224,20 @@ impl Catalog {
             }
             "install_plugin" => self.remote_install(c, entry, args),
             "update_plugin" => self.remote_plugin(c, entry, args),
-            "list_models" => page(
-                self.models
+            "list_models" => {
+                let models = match self.models.read() {
+                    Ok(value) => value,
+                    Err(value) => value.into_inner(),
+                };
+                page(
+                models
                     .iter()
                     .filter(|m| includes(&entry["models"], m))
                     .map(|m| json!({"id":m}))
                     .collect(),
                 args,
-            ),
+                )
+            }
             "list_tools" | "list_toolsets" | "list_workspaces" | "list_services" => {
                 if let Some(key) = args["agent_id"].as_str() {
                     check_scope(entry, "agents", key)?;

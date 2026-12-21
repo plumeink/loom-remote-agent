@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 use store::{err, id, safe, sha};
 pub type R<T> = Result<T, String>;
@@ -51,7 +51,7 @@ pub use oi_workspace::validate_workspace_selector;
 #[derive(Clone)]
 pub struct Catalog {
     home: Arc<PathBuf>,
-    models: Arc<BTreeSet<String>>,
+    models: Arc<RwLock<BTreeSet<String>>>,
     host_tools: Arc<host_tools::HostTools>,
     builtin_limits: Arc<BTreeMap<String, BTreeSet<String>>>,
     http: reqwest::Client,

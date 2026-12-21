@@ -12,6 +12,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     agents: 'Agent',
     plugins: '插件',
     oi: 'OI 连接',
+    routes: '模型路由',
     workspaces: '工作区管理',
     tools: '工具目录',
     sets: '工具集',
@@ -27,7 +28,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     reply: '回复',
     agentTool: 'Agent 工具',
   };
-  const adminSections = new Set(['plugins', 'oi', 'workspaces', 'sets', 'connections']);
+  const adminSections = new Set(['plugins', 'oi', 'routes', 'workspaces', 'sets', 'connections']);
   const detailSections = new Set(['session', 'agentTool', 'modelcall', 'toolcall', 'eventDelivery', 'reply']);
   let identity = null;
   let paths = {};
@@ -202,7 +203,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     const groups = [
       ['', ['overview', 'chat']],
       ['运行观察', ['runs', 'events', 'dispatches']],
-      ['资源管理', ['agents', 'workspaces', 'tools', 'plugins', 'oi', 'host']],
+      ['资源管理', ['agents', 'workspaces', 'routes', 'tools', 'plugins', 'oi', 'host']],
     ];
     for (const [name, sections] of groups) {
       const group = node('div', 'console-nav-group');
@@ -1371,6 +1372,81 @@ window.createLoomDesk = function createLoomDesk(client) {
       },
     );
   }
+  function routeForm(route) {
+    edit(
+      route ? '编辑模型路由' : '创建模型路由',
+      [
+        ...(!route ? [field('id', '路由标识', '', 'text', {
+          required: true,
+          placeholder: 'chat 或 free',
+          hint: '仅小写字母、数字、短横线和下划线。',
+        })] : []),
+        field('base_url', 'Chat Completions 地址', route?.base_url || '', 'url', {
+          required: true,
+          placeholder: 'http://127.0.0.1:3430/v1',
+          hint: '可自动补全 /chat/completions；带凭据的非回环地址必须使用 HTTPS。',
+        }),
+        field('model', '提供方模型或别名', route?.model || '', 'text', { required: true }),
+        field('api_key_env', '凭据环境变量', route?.api_key_env || '', 'text', {
+          placeholder: 'MAGPIE_LANE_CHAT_KEY',
+          hint: '与直接保存凭据二选一。',
+        }),
+        field('api_key', '直接保存凭据', '', 'password', {
+          placeholder: route?.api_key_set ? '已保存（留空保持不变）' : '输入后只写不读',
+          hint: '不会被回显；输入空值则保持不变。',
+        }),
+        field('images', '支持图片输入', route?.images || false, 'checkbox'),
+        field('replay_reasoning', '工具轮次回传推理内容', route?.replay_reasoning || false, 'checkbox'),
+      ],
+      async (v) => {
+        if (!v.api_key) delete v.api_key;
+        const saved = await call(
+          route ? 'model-routes/' + eid(route.id) : 'model-routes',
+          route ? 'PATCH' : 'POST',
+          v,
+        );
+        await open('routes', saved.id, { replace: true });
+      },
+      '保存路由',
+      () => identity?.admin,
+    );
+  }
+  async function routesView(id) {
+    if (!identity.admin) throw Error('模型路由仅管理员可配置');
+    const rows = await activeRead('model-routes');
+    if (!id) {
+      return [
+        controls(button('创建模型路由', () => routeForm(null), 'desk-button primary')),
+        list(rows, (r) => [
+          r.id,
+          r.model,
+          r.api_key_env || (r.api_key_set ? '已保存凭据' : '无凭据'),
+          move('routes', r.id),
+        ], '还没有运行时模型路由'),
+      ];
+    }
+    const route = rows.find((r) => r.id === id);
+    if (!route) throw Error('找不到模型路由');
+    return [
+      controls(
+        button('编辑路由', () => routeForm(route), 'desk-button primary'),
+        button('移除路由', async () => {
+          if (!window.confirm('移除模型路由 ' + id + '？')) return;
+          await call('model-routes/' + eid(id), 'DELETE');
+          await open('routes', undefined, { replace: true });
+        }),
+      ),
+      facts([
+        ['标识', id],
+        ['地址', route.base_url],
+        ['模型', route.model],
+        ['图片', route.images ? '支持' : '不支持'],
+        ['推理回传', route.replay_reasoning ? '启用' : '关闭'],
+        ['凭据', route.api_key_env ? '环境变量引用' : route.api_key_set ? '已保存凭据' : '无'],
+      ]),
+      data('路由记录', route, true),
+    ];
+  }
   async function setsView(id) {
     const rows = await activeRead('catalog/toolsets');
     if (!id)
@@ -2178,6 +2254,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     workspaces: workspaceViews.manage,
     agents: agentView,
     plugins: pluginsView,
+    routes: routesView,
     tools: toolsView,
     sets: setsView,
     connections: connectionsView,

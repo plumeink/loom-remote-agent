@@ -13,6 +13,7 @@ mod delivery;
 mod dispatch;
 mod extensions;
 mod local_bus;
+mod models;
 pub(crate) mod matter;
 pub(crate) mod native;
 mod overview;
@@ -426,6 +427,11 @@ impl Store {
               id TEXT PRIMARY KEY, binding BLOB NOT NULL, expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS suggestion_usage(owner TEXT NOT NULL,subject TEXT NOT NULL,
               minute INTEGER NOT NULL,samples INTEGER NOT NULL,PRIMARY KEY(owner,subject));
+            CREATE TABLE IF NOT EXISTS model_routes(
+              id TEXT PRIMARY KEY,
+              doc TEXT NOT NULL,
+              secret BLOB
+            );
         ")?;
         migration.commit()?;
         Ok(Self {

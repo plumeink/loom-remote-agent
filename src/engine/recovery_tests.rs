@@ -1,7 +1,12 @@
 use super::*;
 use crate::config::{Config, EventBusConfig, Provider};
 use axum::{Json, Router, routing::post};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::Mutex};
 
 fn open_app(home: &Path, endpoint: &str) -> App {
@@ -12,6 +17,7 @@ fn open_app(home: &Path, endpoint: &str) -> App {
         api_key_env: None,
         replay_reasoning: false,
         images: false,
+        api_key: None,
     };
     let cfg = Config {
         home: home.to_owned(),
@@ -37,6 +43,17 @@ fn open_app(home: &Path, endpoint: &str) -> App {
         notes: Arc::new(crate::context::NoteStore::new(home)),
         ready: Default::default(),
         suggestion_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        models: Arc::new(RwLock::new(BTreeMap::from([(
+            "fixture".into(),
+            crate::config::Provider {
+                base_url: endpoint.to_owned(),
+                model: "fixture".into(),
+                api_key_env: None,
+                images: false,
+                replay_reasoning: false,
+                api_key: None,
+            },
+        )]))),
     }
 }
 
