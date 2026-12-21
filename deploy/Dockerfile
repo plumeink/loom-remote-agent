@@ -2,6 +2,8 @@ FROM golang:1.26-bookworm AS golang
 FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends python3
 COPY --from=golang /usr/local/go /usr/local/go
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 ENV PATH="/usr/local/go/bin:$PATH"
 WORKDIR /src
 COPY loom-core/ loom-core/
