@@ -1,6 +1,7 @@
 use super::*;
 
-pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str =
+    "Answer directly when you can. Use tools only for missing information or required actions.";
 
 // Both the catalog writer and Run admission use these tables on the same database.
 pub(crate) fn initialize_shared_schema(c: &Connection) -> Result<()> {

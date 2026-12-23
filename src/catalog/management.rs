@@ -19,17 +19,17 @@ pub(super) fn descriptor(name: &str) -> Value {
     let cursor = json!({"type":"string"});
     let (description, properties, required) = match name {
         "self.get" => (
-            "Inspect your own saved configuration, revision and writable fields. No target ID.",
+            "For configuration questions or changes, read your saved settings, revision and writable fields.",
             json!({"fields":{"type":"array","items":{"type":"string"}}}),
             json!([]),
         ),
         "self.capabilities" => (
-            "Find granted tools, toolsets, workspaces, services or models and check what is active.",
+            "Check grants and active selections for tools, toolsets, workspaces, services or models when diagnosing access or configuring the agent.",
             json!({"kind":{"enum":["tool","toolset","workspace","service","model"]},"query":{"type":"string"},"cursor":cursor}),
             json!([]),
         ),
         "self.history" => (
-            "Read your configuration change history and revision IDs.",
+            "Look up previous configuration changes and revision IDs for this agent.",
             json!({"cursor":cursor,"limit":{"type":"integer","minimum":1,"maximum":100}}),
             json!([]),
         ),
@@ -44,7 +44,7 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!(["revision", "expected_revision"]),
         ),
         "context.preview" => (
-            "Preview your context and tools with an optional self.update patch, without saving or invoking a model.",
+            "Inspect the assembled context and tools for debugging or preview a self.update patch. Changes nothing and calls no model.",
             json!({"patch":patch}),
             json!([]),
         ),

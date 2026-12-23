@@ -118,7 +118,52 @@ impl Catalog {
             .map_err(err)?;
         }
         crate::store::backfill_agent_prompts(&tx).map_err(err)?;
+        // Local HOME reloads its declarations on boot. Shared catalogs only
+        // seed once, so publish inherited changes through the normal revision
+        // path, under the catalog lock. Existing Runs keep their event IDs.
+        if crate::database::shared() {
+            Self::publish_default_prompt(&tx)?;
+        }
         tx.commit().map_err(err)
+    }
+
+    pub(super) fn publish_default_prompt(tx: &Connection) -> R<()> {
+        let step = format!(
+            "agent-default-{}",
+            sha(&json!(crate::store::DEFAULT_SYSTEM_PROMPT))
+        );
+        if tx
+            .execute(
+                "INSERT INTO deployment_init(step,done) VALUES(?,1) ON CONFLICT DO NOTHING",
+                [step],
+            )
+            .map_err(err)?
+            == 0
+        {
+            return Ok(());
+        }
+        let documents = tx.prepare("SELECT document FROM catalog_current JOIN catalog_versions USING(kind,id,rev) WHERE kind='agent'").map_err(err)?
+            .query_map([], |row| row.get::<_,String>(0)).map_err(err)?
+            .collect::<Result<Vec<_>,_>>().map_err(err)?;
+        for text in documents {
+            let agent: Value = serde_json::from_str(&text).map_err(err)?;
+            if agent["instructions"].get("owner") != Some(&Value::Null) {
+                continue;
+            }
+            let next = super::management::normalized(agent.clone())?;
+            if agent["system_prompt"] != next["system_prompt"] {
+                Self::apply_locked(
+                    tx,
+                    "agent",
+                    super::string(&agent, "id")?,
+                    Some(super::string(&agent, "revision")?),
+                    None,
+                    || Ok(next),
+                    json!({"source":"host_default"}),
+                )?;
+            }
+        }
+        Ok(())
     }
     pub(super) fn get(&self, kind: &str, key: &str) -> R<Value> {
         self.db()?.query_row("SELECT v.document FROM catalog_current c JOIN catalog_versions v USING(kind,id,rev) WHERE c.kind=?1 AND c.id=?2",params![kind,key],|r|r.get::<_,String>(0)).optional().map_err(err)?

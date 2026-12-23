@@ -103,8 +103,8 @@
 ## 当前环境中可核对的入口
 
 1. Run 沿用选定的 OI 工具目录，按工作区汇总 `host`、`workspace_ref` 和 `alias`。托管发布提供有效信息时再列 `binding_revision` 和共享范围 `scope`（`shared`、`session`、`agent` 或 `user`）。绑定修订只用于辨认入口，无法证明其中的文件没有更新。手工配置不得用连接修订冒充项目修订。
-2. 初始 `Current workspace` 提示的 `discover` 只列实际提供的 `directory_info`、`list_directory`、`find_files`、`list_skills` 对应的模型工具名和调用方式（`direct` 或 `code_exec`）。按底层 Action 识别，缺项省略。不自动执行，不注入文件清单、正文、主机路径、连接配置或用户标识。分支私下推演沿用自己的只读边界。
-3. `search_tools` 可按 Host、工作区引用或别名查询。结果中工作区成员附带 `workspace` 供复核，保留精确工具名优先，同等匹配时优先展示发现操作。只返回 Run 目录与当前选择、授权和绑定仍一致的成员。[刷新](#refresh-tools)用工具回执说明变化，初始提示保持不变。搜索命中、实际列目录、读取正文分别有不同的证据效力。
+2. 初始 `Current workspace` 只描述快照与隔离范围。完整摘要的 `discover` 只列实际提供的 `directory_info`、`list_directory`、`find_files`、`list_skills` 对应的模型工具名和调用方式（`direct` 或 `code_exec`）。按底层 Action 识别，缺项省略。超出[默认提示预算](agent-management.md#self)时，全部工作区一起精简到 Host、别名、引用。仍超限时只给总数。保留实际工具签名和授权，不截断 JSON，不自动探查，不注入文件清单、正文、主机路径、连接配置或用户标识。分支私下推演沿用自己的只读边界。
+3. 已知签名可直接使用。缺少任务所需的操作或签名时，`search_tools` 可按 Host、工作区引用、别名或关键词 `workspace` 查询。结果中工作区成员附带 `workspace` 供复核，保留精确工具名优先，同等匹配时优先展示发现操作。只返回 Run 目录与当前选择、授权和绑定仍一致的成员。[刷新](#refresh-tools)用工具回执说明变化，初始提示保持不变。搜索命中、实际列目录、读取正文分别有不同的证据效力。
 
 One 可以从经历、当前认知和 Matter 提出待确认的问题。RA 不给具体经历预设查询或动作。若有几个项目都可能相关，需要再核对当前证据。未选、操作受限或找不到材料时保留未知，回忆中的来源不能替代本次权限与读取。
 

@@ -30,9 +30,12 @@ class PromptEvents(unittest.TestCase):
                         token=token)
 
     def test_unchanged_system_message_reuses_its_event_across_tool_rounds(self):
-        self.api("POST", "agents", {"id": "reader", "tools": ["self.get"]})
+        agent = self.api("POST", "agents", {"id": "reader", "tools": ["self.get"]})
         base, = self.base_events("reader")
-        self.assertEqual(base["content"], "You are a helpful assistant.")
+        self.assertEqual(base["content"], agent["system_prompt"])
+        self.assertLessEqual(len(base["content"].encode()), 500)
+        self.assertIn("Answer directly", base["content"])
+        self.assertIn("Use tools only", base["content"])
         for fields in ({}, {"result_schema": {"type": "string"}}):
             with self.subTest(fields=fields):
                 responses = iter([
