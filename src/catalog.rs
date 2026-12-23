@@ -140,12 +140,12 @@ fn builtin(name: &str) -> Value {
         return management::descriptor(name);
     }
     if name == "ask_user" {
-        return json!({"id":name,"description":"Ask the current user for missing information and wait for their reply.","input_schema":{"type":"object","properties":{"question":{"type":"string","minLength":1}},"required":["question"],"additionalProperties":false},"direct":true,"source":"builtin","requires_approval":false,"revision":"1"});
+        return json!({"id":name,"description":"Pause the task for a reply only when required information is missing and only the user can supply it.","input_schema":{"type":"object","properties":{"question":{"type":"string","minLength":1}},"required":["question"],"additionalProperties":false},"direct":true,"source":"builtin","requires_approval":false,"revision":"1"});
     }
     if name == "read_note" {
         return json!({
             "id":name, "source":"builtin", "direct":false, "requires_approval":false, "revision":"2",
-            "description":"Read a page (100 lines, up to 8 KiB) or grep the Note body for case-sensitive literal text (10 matches). Continue with only note_ref and next_cursor as cursor. Use full=true for the entire Note or end_line for an exact inclusive range.",
+            "description":"Read a Note when its preview lacks needed details. Page (100 lines, 8 KiB), grep a literal (case-sensitive, 10 matches), or select lines through end_line inclusive. Continue with only note_ref and next_cursor as cursor. full=true requests the entire Note.",
             "input_schema":{"type":"object","required":["note_ref"],"additionalProperties":false,
                 "properties":{
                     "note_ref":{"type":"string"},
@@ -187,7 +187,14 @@ fn builtin(name: &str) -> Value {
         .iter()
         .map(|(k, t)| (k.to_string(), json!({"type":t})))
         .collect();
-    json!({"id":name,"description":name,"input_schema":{"type":"object","properties":props},"direct":false,"source":"builtin","requires_approval":false,"revision":"1"})
+    let description = match name {
+        "sessions.history" => "Recover earlier messages missing from the current session context.",
+        "events.search" => "List events delivered to this agent's inbox. Requires scope='current_agent_inbox'.",
+        "write_note" => "Save a session Note for later reference. Provide description and body.",
+        "search_notes" => "Find session Note references by description. keyword matches literal, case-sensitive text.",
+        _ => name,
+    };
+    json!({"id":name,"description":description,"input_schema":{"type":"object","properties":props},"direct":false,"source":"builtin","requires_approval":false,"revision":"1"})
 }
 impl Catalog {
     pub fn open(home: impl AsRef<Path>) -> R<Self> {

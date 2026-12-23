@@ -204,11 +204,11 @@ pub(super) fn host_schema(directory: &[Value]) -> Value {
     let mut f = schema();
     let provider = &mut f["function"];
     let mut description = format!(
-        "搜索尚未显示且确有需要的授权工具。必填 query，输入组名、关键词或操作名。可用 toolset 限定范围。结果只说明工具可用。下一轮从已显示的签名直接调用 name，勿把 id 当函数名或反复查询同一页。每批最多保留最近八项。可用组 {}",
+        "需要的操作尚未显示时，按组名、关键词或操作名搜索。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。结果只表示可用性，无需重复查同一页。可用组 {}",
         json!(groups)
     );
     if directory.iter().any(|t| t["source"] == "oi") {
-        description.push_str(" Use code_exec for non-direct OI operations.");
+        description.push_str(" 工作区可按 Host、别名或 workspace_ref 查找。非直连操作可通过已显示的 code_exec 调用。");
     }
     // A single required field is unambiguous to tool decoders which compile
     // anyOf branches as independent grammars and discard sibling properties.
@@ -265,6 +265,9 @@ fn discovery_action(tool: &Value) -> bool {
     )
 }
 
+// Budget the RA default plus its workspace section, never user or plugin text.
+const DEFAULT_SYSTEM_BYTES: usize = 500;
+
 pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
     let mut projects = std::collections::BTreeMap::new();
     for tool in directory {
@@ -286,16 +289,37 @@ pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
     if projects.is_empty() {
         return None;
     }
-    Some(format!(
-        "Current workspace: {}. Initial Run snapshot. Use search_tools with a Host, alias or workspace_ref to check current entries. Discovery locates candidates only. Each prefix selects its own relative root. Do not reuse handles or Skill references across projects.",
-        json!(projects.into_values().collect::<Vec<_>>())
-    ))
+    let mut entries: Vec<_> = projects.into_values().collect();
+    let hint = |data: &str| {
+        format!(
+            "Current workspace: {data}\nSnapshot. Each root has its own handles and Skill refs."
+        )
+    };
+    let budget = DEFAULT_SYSTEM_BYTES - crate::store::DEFAULT_SYSTEM_PROMPT.len() - "\n\n".len();
+    // Keep all selected roots on equal footing. Never cut off JSON or silently
+    // drop the last selection. search_tools still checks live bindings.
+    let full = hint(&serde_json::to_string(&entries).expect("workspace JSON"));
+    if full.len() <= budget {
+        return Some(full);
+    }
+    for entry in &mut entries {
+        entry
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| matches!(key.as_str(), "host" | "alias" | "workspace_ref"));
+    }
+    let compact = hint(&serde_json::to_string(&entries).expect("workspace JSON"));
+    Some(if compact.len() <= budget {
+        compact
+    } else {
+        hint(&format!("{} selected", entries.len()))
+    })
 }
 
 pub(super) fn refresh_schema() -> Value {
     function(
         "refresh_context",
-        "Refresh instructions, selected OI tools and Skill summaries for the next model turn. Omit scopes for all three. Does not grant or select access. Check the result, then use search_tools and code_exec for new operations.",
+        "Reload instructions, selected OI tools or Skill summaries after a relevant change or on request. Omit scopes for all. Applies next turn without changing grants or selections.",
         json!({
             "type":"object",
             "properties":{
@@ -312,7 +336,7 @@ pub(super) fn refresh_schema() -> Value {
 pub(super) fn schema() -> Value {
     function(
         "search_tools",
-        "Find authorized tools by name, description, or toolset. Supply query or an exact toolset ID. Call a result's name or ID with code_exec.",
+        "Look up a needed operation or signature missing from the visible tools. Query by name, keyword, workspace, host, alias or workspace_ref, or supply an exact toolset ID. Call visible functions by name. Other operations require code_exec when available.",
         json!({
             "type":"object",
             "properties":{
@@ -418,6 +442,9 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
         .to_lowercase();
         let workspace = workspace_entry(tool);
         if let Some(project) = &workspace {
+            if terms.contains(&"workspace") {
+                fields.push_str(" workspace");
+            }
             for key in ["host", "workspace_ref", "alias"] {
                 if let Some(value) = project[key].as_str() {
                     fields.push(' ');
@@ -667,6 +694,54 @@ mod tests {
                     .starts_with("stable instructions\n\nCurrent workspace:")
             );
         }
+    }
+
+    #[test]
+    fn default_workspace_prompt_is_bounded_and_all_roots_remain_searchable() {
+        let mut catalog = vec![];
+        let initial = |tools: &[Value]| {
+            let hint = workspace_hint(tools).unwrap();
+            let messages = context::build_messages(
+                crate::store::DEFAULT_SYSTEM_PROMPT,
+                &[hint],
+                &[],
+                None,
+                false,
+            );
+            let system = messages[0]["content"].as_str().unwrap();
+            assert!(system.len() <= DEFAULT_SYSTEM_BYTES, "{system}");
+            assert!(!system.contains("search_tools"));
+            system.to_owned()
+        };
+        for index in 0..10 {
+            let alias = format!("desk{index}");
+            for action in [
+                "directory_info",
+                "find_files",
+                "list_directory",
+                "list_skills",
+            ] {
+                let name = format!("{alias}_{action}");
+                let mut item = tool(&name, &name, action != "directory_info");
+                item["binding"] = json!({
+                    "workspace":{"host":"server","alias":alias,"workspace_ref":format!("ws_{index:032}"),
+                        "managed_revision":"b".repeat(64)},
+                    "source":{"action":action},"managed":{"directory_policy":{"mode":"shared"}}
+                });
+                catalog.push(item);
+            }
+            let message = initial(&catalog);
+            if index == 0 {
+                assert!(message.contains("desk0_list_directory"));
+            } else if index == 1 {
+                assert!(message.contains("desk0") && message.contains("desk1"));
+            }
+        }
+        assert!(initial(&catalog).contains("10 selected"));
+        let last = search(&catalog, &catalog, &json!({"query":"workspace desk9"})).unwrap();
+        let items = last["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().all(|t| t["workspace"]["alias"] == "desk9"));
     }
 
     #[test]

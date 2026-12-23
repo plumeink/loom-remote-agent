@@ -46,6 +46,10 @@
 
 在 WebUI 的 Agent 设置中打开「自我管理」并勾选字段。通过 API 配置时，同一策略写作 `{"self_management":{"enabled":true,"fields":["instructions.self"]}}`。`enabled` 默认为 `false`。开启后省略 `fields` 使用常规范围，显式传 `[]` 保持只读。`instructions.owner` 为 `null` 时继承宿主默认指令，空字符串表示明确留空。`system_prompt` 返回两段组合后的有效文本。
 
+默认指令要求在现有信息足够时直接回答，缺少必要信息或需要执行操作时才调用工具。工具由模型按任务选择，宿主不按问候语、语言或首轮位置拦截。查询自身配置、查看权限和预览上下文只服务于相关任务。[默认指令](../../../src/store/prompt.rs)与[工作区摘要](oi-http-workspaces.md#environment)合计最多 500 个 UTF-8 字节。自定义指令、Agent 自写指令、插件、目标约束和工具签名各自独立，宿主不按此限额裁剪它们。
+
+启动时本地 HOME 按声明重新装配。共享目录在默认指令更新时为明确继承且有效文本已变化的 Agent 发布新修订和提示词事件。保留自写指令、显式留空和所有自定义内容。已接收的 Run 仍使用自己的快照。
+
 模型直接调用时，目录返回 `self_dget`、`self_dcapabilities`、`self_dhistory`、`context_dpreview` 和 `refresh_context`。获准写入时增加 `self_dupdate`、`self_drestore`。`refresh_context` 由模型直接调用。其余操作也可在 Code Mode 中按目录提供的名称使用。普通 Service 另按 `search_tools` 结果调用。
 
 <a id="refresh-context"></a>
