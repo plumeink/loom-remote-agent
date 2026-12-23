@@ -145,5 +145,5 @@ window.LoomText = (() => {
     for(const b of previous.slice(next.length)) b.node.remove();
     cache.set(parent,next);
   }
-  return {render, copyButton};
+  return {render, copyButton, copyText};
 })();

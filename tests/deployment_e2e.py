@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 
 from acceptance_internal_tools import OiPeer
 from harness import free_port
+from compose_smoke import SERVER_ACTIONS
 from oi_workspace_e2e import eventually
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -373,7 +374,7 @@ def scenario(bundle, root):
     def choices(n):
         def ready():
             rows = api("agents/assistant/workspaces")
-            if len(rows) == n and all(len(p["actions"]) == 11 for p in rows):
+            if len(rows) == n and all(set(p["actions"]) == SERVER_ACTIONS for p in rows):
                 return {
                     p["alias"]: {k: p[k] for k in ("instance", "workspace_ref")}
                     for p in rows

@@ -182,8 +182,36 @@ pub(super) fn matches_ref(profile: &Value, reference: &Value) -> bool {
         && (profile["workspace_ref"] == *reference || profile["legacy_workspace_ref"] == *reference)
 }
 
+// OI's generic direct-caller convention; the RA-specific mapping stays here.
+pub(crate) fn workspace_subject(owner: &str, actor: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    format!(
+        "actor1.{}.{}",
+        URL_SAFE_NO_PAD.encode(owner),
+        URL_SAFE_NO_PAD.encode(actor)
+    )
+}
+
+// Only the trusted OIS enrollment path can attach this recipient to an
+// aggregate. Compare here, before listing, selecting or re-authorizing tools.
+pub(super) fn enrollment_subject(agent: &Value) -> String {
+    sha(&json!([
+        "workspace-device-v1",
+        workspace_subject(
+            agent["owner"].as_str().unwrap_or_default(),
+            agent["id"].as_str().unwrap_or_default()
+        )
+    ]))
+}
+
 pub(super) fn policy_allows(agent: &Value, tool: &Value) -> bool {
-    allowed(agent, &tool["instance"], &tool["binding"]["managed"])
+    let managed = &tool["binding"]["managed"];
+    if let Some(subject) = managed.get("enrollment_subject")
+        && subject != &enrollment_subject(agent)
+    {
+        return false;
+    }
+    allowed(agent, &tool["instance"], managed)
 }
 
 fn allowed(agent: &Value, instance: &Value, profile: &Value) -> bool {
@@ -425,12 +453,19 @@ pub(super) fn bind_managed(service: &Value, tools: &mut [Value]) -> R<()> {
             }
             b["managed"] = json!({"workspace_ref":reference,"host":host,"channel":channel,"revision":revision,
                 "name":info["name"],"alias":info["alias"],"manager_service":info["manager_service"],"dedicated":true,"action":name});
+            if let Some(subject) = service["metadata"].get("enrollment_subject") {
+                b["managed"]["enrollment_subject"] = subject.clone();
+            }
             if let Some(policy) = info.get("directory_policy") {
                 if policy["mode"] == "per_subject"
-                    && (!matches!(policy["subject_kind"].as_str(), Some("session" | "agent" | "user"))
-                        || service["subject_source"] != "core")
+                    && (!matches!(
+                        policy["subject_kind"].as_str(),
+                        Some("session" | "agent" | "user")
+                    ) || service["subject_source"] != "core")
                 {
-                    return Err("forbidden: this workspace requires an approved Core subject issuer".into());
+                    return Err(
+                        "forbidden: this workspace requires an approved Core subject issuer".into(),
+                    );
                 }
                 b["managed"]["directory_policy"] = policy.clone();
             }
@@ -1285,6 +1320,24 @@ mod tests {
             "revision":"v1", "members":members
         }]});
         (service, tools)
+    }
+
+    #[test]
+    fn invitation_scope_survives_broad_agent_policy_and_explicit_grants() {
+        let a = json!({"owner":"user","id":"a","workspace_policy":"all"});
+        let t = json!({"instance":"demo","binding":{"managed":{"workspace_ref":"w",
+            "enrollment_subject":enrollment_subject(&a)}}});
+        assert!(policy_allows(&a, &t));
+        assert!(!policy_allows(&json!({"owner":"another","id":"a"}), &t));
+        assert!(!policy_allows(
+            &json!({"owner":"user","id":"b","workspace_policy":"selected",
+            "allowed_workspaces":[{"instance":"demo","workspace_ref":"w"}]}),
+            &t
+        ));
+        assert!(!policy_allows(
+            &json!({"owner":"user","id":"a","workspace_policy":"none"}),
+            &t
+        ));
     }
 
     #[test]

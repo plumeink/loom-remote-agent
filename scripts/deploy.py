@@ -4,6 +4,7 @@ printed. Existing external services are not provisioned or stopped.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -287,6 +288,12 @@ def server_config(root, realm, url, tls, pg, exports):
         "state_dir": str(root / "state"),
         "server": server,
         "admin": {"token_env": "OI_ADMIN"},
+        "device_invites": {
+            "issuer_env": "OI_JOIN",
+            "consumer_env": "OI_ACCESS",
+            "managed_app": "workspace-manager",
+            "capability": "loom.workspace.v1",
+        },
         "core": {
             "realm": realm,
             "endpoint": "ois-main",
@@ -361,6 +368,7 @@ def initialize(
     channel = secret(ois, "channel-token")
     ois_env = {
         "OI_ADMIN": secret(ois, "admin-token"),
+        "OI_JOIN": secret(ois, "device-issuer-token"),
         "OI_ACCESS": consumer,
         "OI_CHANNEL": channel,
         "OI_REVERSE": secret(ois, "reverse-token"),
@@ -372,6 +380,7 @@ def initialize(
     ra_env.update(
         LOOM_OI_LOCAL_URL=url,
         LOOM_OI_LOCAL_WORKSPACE_TOKEN=consumer,
+        LOOM_OI_DEVICE_ISSUER=ois_env["OI_JOIN"],
         OI_LINK_KEY=key,
         OI_ACCESS=consumer,
     )
@@ -634,6 +643,8 @@ def host(stack, root, bundle, env):
             "root=" + str(workspace),
             "--set",
             "name=local",
+            "--set",
+            "apps=filesystem,shell,skills",
         )
         provision(root / "workspace.ready", "1")
     return proc
@@ -713,6 +724,17 @@ def client(stack, root, bundle, env, bind, reuse):
             "Check the code-mode package and its execute Service grant on OIC.",
             flush=True,
         )
+    archive = bundle / "oic-windows-amd64.zip"
+    if archive.is_file() and env.get("LOOM_OI_DEVICE_ISSUER"):
+        env["LOOM_OI_WINDOWS_ARCHIVE"] = str(archive.resolve())
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        env["LOOM_OI_WINDOWS_SHA256"] = digest.hexdigest()
+        if not reuse and not ca and bind.startswith("127.0.0.1:"):
+            env.setdefault("LOOM_RA_PUBLIC_URL", "http://" + bind)
+            env.setdefault("LOOM_OI_PUBLIC_URL", url)
     proc = start(stack, [bundle / ("loom-harness" + EXT)], env)
     base = "http://127.0.0.1:" + bind.rsplit(":", 1)[-1]
     wait(

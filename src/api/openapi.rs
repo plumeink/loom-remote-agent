@@ -60,6 +60,8 @@ const PUBLIC: &[(&str, &str)] = &[
 ];
 const ADMIN: &[(&str, &str)] = &[
     ("replies/{id}/retry", "post"),
+    ("agents/{id}/device-invitations", "post"),
+    ("agents/{id}/device-invitations/{host_id}", "get"),
     ("workspace-managers", "get"),
     ("workspace-managers/{instance}/{service}/{action}", "post"),
     ("oi/local", "get"),

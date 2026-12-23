@@ -9,10 +9,19 @@ window.LoomWorkspaces = (() => {
   };
   const projectKey = p => JSON.stringify([p.instance, p.workspace_ref]);
   const projectRef = ({instance, workspace_ref}) => ({instance, workspace_ref});
+  const deviceLabel = host => /^host-[a-f0-9]{32}$/i.test(host) ? '设备 · ' + host.slice(-4) : '';
   const projectLabel = p => {
     const label = p.name || p.workspace_ref;
+    const device = deviceLabel(p.host);
+    if (device) return label + '（' + device + '）';
     return !p.host || p.host === label ? label : p.host + ' / ' + label;
   };
+  const projectTitle = p => deviceLabel(p.host) ? p.name || p.workspace_ref : projectLabel(p);
+  const projectNote = p => [deviceLabel(p.host) || p.instance,
+    p.alias && !deviceLabel(p.alias) && p.alias + '_…'].filter(Boolean).join(' · ');
+  function describeDevice(element, project) {
+    if (deviceLabel(project.host)) element.title = [project.host, project.instance].filter(Boolean).join(' · ');
+  }
   const serviceLabel = s => s.name || s.service || s.id;
   // History carries a small scope snapshot. Live calls can still be waiting
   // for dispatch, in which case the binding lives in the frozen directory.
@@ -30,7 +39,6 @@ window.LoomWorkspaces = (() => {
     const matches = projects.filter(p => p.instance + '.' + p.service === set && p.actions?.includes(member));
     return matches.length === 1 && matches[0].alias ? matches[0].alias + ' · ' + member : member;
   }
-  const projectNote = p => [p.instance, p.alias && (p.alias + '_…')].filter(Boolean).join(' · ');
   const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
 
   // Only accept an unambiguous alias announced by the same OIS. In particular,
@@ -113,11 +121,12 @@ window.LoomWorkspaces = (() => {
     const devices = section('设备管理权限');
     devices.append(node('p', 'ws-explain', '允许本次会话使用已授权的设备管理操作，包括可能的应用安装。'));
     for (const [k, project] of selectedProjects) {
-      const row = option(projectLabel(project), projectNote(project), k, projects.has(k), yes => {
+      const row = option(projectTitle(project), projectNote(project), k, projects.has(k), yes => {
         if (yes) projects.set(k, projectRef(project));
         else projects.delete(k);
         update();
       });
+      describeDevice(row, project);
       if (defaults.has(k)) row.append(node('small', 'ws-default', '默认'));
       projectBox.append(row);
     }
@@ -214,7 +223,8 @@ window.LoomWorkspaces = (() => {
       return {allow:allow.input, preset:preset.input, sync, copy};
     }
     const projectRows = [...rows].map(([key, p]) => {
-      const entry = permission(workspaceBox, projectLabel(p), projectNote(p), true, initial.has(key), current.has(key));
+      const entry = permission(workspaceBox, projectTitle(p), projectNote(p), true, initial.has(key), current.has(key));
+      describeDevice(entry.copy, p);
       const apply = () => {
         entry.allow.checked = policy.value === 'all' || (policy.value === 'selected' && allowed.has(key));
         entry.allow.disabled = !admin || policy.value !== 'selected' || (!current.has(key) && !allowed.has(key));
@@ -388,7 +398,7 @@ window.LoomWorkspaces = (() => {
     }};
   }
 
-  function attachDesk({client, activeRead, open, button, edit, field, group, link, controls, data, getActor, requestFor, rev}) {
+  function attachDesk({client, activeRead, open, button, edit, field, link, controls, data, getActor, requestFor, rev}) {
     const eid = encodeURIComponent;
     async function access(agent, read) {
       const actor = getActor(), path = 'agents/' + eid(agent.id);
@@ -535,7 +545,7 @@ window.LoomWorkspaces = (() => {
     }
 
     const statusNames = {ready:'已就绪',partial:'部分可用',stopped:'已停止',failed:'启动失败',empty:'未选择 App',
-      starting:'启动中',stopping:'停止中',offline:'离线',pending:'准备中'};
+      starting:'启动中',stopping:'停止中',offline:'离线',pending:'准备中',unavailable:'执行入口不可用'};
     function projectCard(host, p) {
       const card = node('article', 'oi-service ws-card');
       card.dataset.workspace = p.workspace_id || p.workspace_ref;
@@ -543,7 +553,9 @@ window.LoomWorkspaces = (() => {
       const title = node('div');
       title.append(node('h4', '', p.name || p.workspace_ref || p.workspace_id),
         node('small', '', [p.alias && p.alias + '_…', p.environment, p.directory].filter(Boolean).join(' · ')));
-      const status = p.status || (p.ready ? 'ready' : 'offline');
+      // A host without a management Service can still execute a project. Only
+      // its execution entry tells us whether that workspace is available.
+      const status = p.status || (p.ready ? 'ready' : 'unavailable');
       top.append(title, node('span', 'oi-state ' + (p.ready ? 'ready' : ''), statusNames[status] || status));
       card.append(top);
       if (p.error) card.append(node('p', 'oi-notice', p.error));
@@ -595,8 +607,9 @@ window.LoomWorkspaces = (() => {
       const view = node('section', 'ws-host');
       const head = node('div', 'oi-connection');
       const title = node('div');
-      title.append(node('h3', '', host.host || host.instance),
+      title.append(node('h3', '', deviceLabel(host.host) || host.host || host.instance),
         node('p', '', [host.instance, host.service || '仅执行'].join(' · ')));
+      describeDevice(title, host);
       head.append(title);
       if (can(host, 'create_workspace') && can(host, 'list_available_apps'))
         head.append(button('新建工作区', () => workspaceForm(host), 'desk-button primary'));
@@ -633,12 +646,189 @@ window.LoomWorkspaces = (() => {
       return view;
     }
 
-    async function manage() {
-      const managers = await activeRead('workspace-managers');
-      const action = controls(link('OI 连接与授权', 'oi'));
-      if (!managers.length) return [action, group('暂无工作区',
-        node('p', 'ws-explain', '在 OI 连接中接入 OIS 并授予工作区权限。要新建或修改项目，还需授权主机的工作区管理 Service。'))];
-      return [action, ...await Promise.all(managers.map(hostView))];
+    function deviceInvitation(agentId, pageSignal, refreshHosts) {
+      const card = node('section', 'oi-service device-join');
+      const header = node('div', 'oi-connection');
+      const title = node('div');
+      title.append(node('h3', '', '接入 Windows 设备'),
+        node('p', '', '在设备上选择文件夹和权限，接入后可在新会话中选择工作区。'));
+      header.append(title);
+      card.append(header);
+      const target = node('select');
+      target.id = 'device-agent';
+      for (const agent of client.listAgents().filter(a => client.canChat(a.id)))
+        target.add(new Option(agent.name || agent.id, agent.id, false, agent.id === agentId));
+      if (!target.length) {
+        header.append(link('先创建可对话的 Agent', 'agents'));
+        return card;
+      }
+      const label = node('label', 'device-agent', 'Agent');
+      label.append(target);
+      const add = button('添加设备', invite, 'desk-button primary');
+      add.id = 'device-add';
+      const plus = node('span', 'icon icon-plus');
+      plus.setAttribute('aria-hidden', 'true');
+      add.prepend(plus);
+      const actions = controls(label, add);
+      header.append(actions);
+      const status = node('span', 'oi-state');
+      status.id = 'device-status';
+      status.setAttribute('role', 'status');
+      const body = node('div', 'device-instructions');
+      const footer = node('div', 'oi-connection');
+      card.append(body, footer);
+      target.onchange = () => {
+        footer.replaceChildren();
+        add.classList.add('primary');
+      };
+
+      function report(state, message, action) {
+        if (status.dataset.state === state && status.textContent === message) return;
+        status.dataset.state = state;
+        status.removeAttribute('title');
+        status.textContent = message;
+        status.classList.toggle('ready', state === 'ready');
+        add.classList.toggle('primary', state !== 'ready');
+        footer.replaceChildren(status);
+        if (action) footer.append(action);
+      }
+
+      async function invite() {
+        const id = target.value, path = 'agents/' + eid(id) + '/device-invitations';
+        const controller = new AbortController();
+        const signal = AbortSignal.any([pageSignal, controller.signal]);
+        const request = (url, options) => client.request(url, {...options,
+          signal:AbortSignal.any([signal, AbortSignal.timeout(20000)])});
+        const command = node('input');
+        command.id = 'device-command';
+        command.type = 'password';
+        command.autocomplete = 'off';
+        command.spellcheck = false;
+        command.readOnly = true;
+        command.setAttribute('aria-label', 'PowerShell 命令');
+        let poll, expiry;
+        // The command lives only in this panel. Leaving it also stops in-flight
+        // requests, so a late reply cannot update a different view or account.
+        signal.addEventListener('abort', () => {
+          clearTimeout(poll);
+          clearTimeout(expiry);
+          command.value = '';
+          body.replaceChildren();
+          footer.replaceChildren();
+          target.disabled = add.hidden = false;
+        }, {once:true});
+        window.addEventListener('pagehide', () => controller.abort(), {signal});
+        function finish(state, message, action) {
+          controller.abort();
+          report(state, message, action);
+        }
+        const expired = () => finish('expired', '命令已过期，请重新添加设备。');
+        const close = button('关闭', () => controller.abort(), 'desk-link');
+        const waiting = () => report('waiting', '等待设备连接，完成后会自动更新。', close);
+        target.disabled = add.hidden = true;
+        report('creating', '正在生成一次性命令…', close);
+        try {
+          const invitation = await request(path, {method:'POST', body:{}});
+          if (signal.aborted) return;
+          const deadline = Date.parse(invitation.expires_at);
+          if (!Number.isFinite(deadline) || !invitation.host_id || typeof invitation.command !== 'string' ||
+              !invitation.command.trim() || /[\r\n]/.test(invitation.command))
+            return finish('error', '未收到有效的设备邀请，请重试。');
+          if (deadline <= Date.now()) return expired();
+          expiry = setTimeout(expired, deadline - Date.now());
+          command.value = invitation.command;
+          const reveal = button('显示', () => {
+            const show = command.type === 'password';
+            command.type = show ? 'text' : 'password';
+            reveal.textContent = show ? '隐藏' : '显示';
+            if (show) command.select();
+          }, 'desk-link');
+          const until = new Date(deadline).toLocaleTimeString('zh-CN', {hour12:false});
+          const warning = '命令含一次性凭据，请勿分享。有效至本地时间 ' + until + '。';
+          const help = node('p', 'ws-explain', warning);
+          help.setAttribute('role', 'status');
+          const copy = button('复制命令', async () => {
+            if (deadline <= Date.now()) return expired();
+            try {
+              await window.LoomText.copyText(command.value, copy);
+              copy.textContent = '已复制';
+              help.textContent = warning;
+            } catch {
+              copy.textContent = '重新复制';
+              help.textContent = '复制失败，请显示命令后手动复制整行。' + warning;
+            }
+          }, 'desk-button primary');
+          copy.id = 'device-copy';
+          const row = controls(command, reveal, copy);
+          row.classList.add('device-command');
+          body.append(node('strong', '', '1. 在要接入的设备上打开 PowerShell，粘贴并运行这行命令。'),
+            row, help, node('strong', '', '2. 按设备上的提示选择项目文件夹，确认允许的操作。'));
+          waiting();
+          copy.focus({preventScroll:true});
+          check(path + '/' + eid(invitation.host_id));
+        } catch (e) {
+          if (!signal.aborted) finish('error', e.status ? '无法生成命令。' + e.message :
+            '暂时无法连接设备接入服务，请检查网络后重试。');
+        }
+
+        async function check(url) {
+          try {
+            const {state, workspace} = await request(url);
+            if (signal.aborted) return;
+            if (state === 'ready') {
+              const start = button('新建会话', () => client.newChat(id, {showPicker:true}), 'desk-button primary');
+              start.id = 'device-new-session';
+              const name = workspace ? projectLabel(workspace) : '设备';
+              finish('ready', name + ' 已就绪。新建会话时可勾选工作区。', start);
+              if (workspace) describeDevice(status, workspace);
+              refreshHosts(workspace);
+              client.reloadAgents().catch(() => {
+                if (start.isConnected) status.textContent = name + ' 已就绪。目录刷新失败，请在新建会话时重试。';
+              });
+              return;
+            }
+            if (state !== 'waiting') return finish('error', '无法确认设备状态，请检查设备上的提示。');
+            waiting();
+          } catch (e) {
+            if (signal.aborted) return;
+            if (e.status === 410) return expired();
+            if (e.status === 403 || e.status === 404) return finish('error', '设备邀请不可用，请检查权限后重试。');
+            report('retrying', '暂时无法读取设备状态，正在重试…', close);
+          }
+          poll = setTimeout(() => check(url), 2500);
+        }
+      }
+      return card;
+    }
+
+    async function manage(_, refreshing, {agentId = client.currentAgent(), signal}) {
+      const directory = node('div', 'oi-workspace');
+      const head = node('div', 'oi-connection');
+      head.append(node('h3', '', '工作区'), link('OI 连接与授权', 'oi'));
+      let revision = 0;
+      async function refresh(joined) {
+        const turn = ++revision;
+        try {
+          const managers = await activeRead('workspace-managers');
+          if (signal.aborted || turn !== revision) return;
+          if (joined) {
+            const index = managers.findIndex(m => m.instance === joined.instance && m.host === joined.host);
+            if (index > 0) managers.unshift(...managers.splice(index, 1));
+          }
+          const hosts = await Promise.all(managers.map(hostView));
+          if (signal.aborted || turn !== revision) return;
+          if (!hosts.length) hosts.push(node('p', 'desk-empty', '暂无工作区。可添加设备，或在「OI 连接与授权」中接入已有项目。'));
+          directory.replaceChildren(...hosts);
+        } catch (e) {
+          if (!signal.aborted && turn === revision)
+            directory.replaceChildren(controls(node('p', 'oi-notice', '工作区目录读取失败。' + e.message), button('重试', refresh)));
+        }
+      }
+      // A slow or offline manager must not block the first device invitation.
+      directory.append(node('p', 'desk-empty', '正在读取工作区…'));
+      const loading = refresh();
+      if (refreshing) await loading; // Preserve scroll position when refreshing an existing directory.
+      return [deviceInvitation(agentId, signal, refresh), head, directory];
     }
     return {manage, access};
   }

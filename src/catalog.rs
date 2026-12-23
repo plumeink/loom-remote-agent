@@ -13,6 +13,7 @@ mod oi;
 pub(crate) mod oi_http;
 mod oi_reply;
 mod oi_workspace;
+pub(crate) use oi_workspace::workspace_subject;
 mod remote;
 mod resources;
 mod retirement;

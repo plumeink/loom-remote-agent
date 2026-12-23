@@ -4,6 +4,8 @@
 
 ## 工作区和接入专项
 
+从 RA 网页添加设备，见 [Windows 设备邀请联验](device-join.md)。此项从全新 OIC 身份开始，验收到新会话实际读回指定目录的文件。
+
 首次接入 OI 可运行 `python tests/oi_onboarding_e2e.py --ois <OIS> --oic <OIC> --filesystem <filesystem 的 app.yaml> --browser`。在隔离 HOME 中，由浏览器点击本机发现的 OIS、连接公开服务、在 OIS 侧授权一个私有服务，再以同一 URL 重连。原公开服务仍可用，未选中的私有服务保持不可见。验收用真实文件工具和 RA 重启后的读取回执验证绑定。
 
 工作区的 macOS 双项目用例见 [MAC-WS-01](../spec/goals/oi-http-workspaces.md#mac-ws-01)。判据包括同机两个 Session 分别通过 Shell 写入、交错使用文件工具读回、重连后保持原工作区，以及同名项目 Skill 分别可读、获授权的用户 Skill 可共享。多选验收要求同一 Session 同时使用两个工作区和两个普通 Service，验证同源去重、异源隔离、权限变更与在途 Run。历史单选测试仅作回归基线。

@@ -22,11 +22,9 @@ use std::collections::BTreeMap;
 // The deploying RA is the issuer. Owner and Agent are independent identifiers:
 // use canonical, unpadded components rather than concatenating display names.
 fn workspace_invocation(deployment: String, run: &Value) -> Result<InvocationContext> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let owner = URL_SAFE_NO_PAD.encode(field(run, "owner")?);
-    let agent = URL_SAFE_NO_PAD.encode(field(run, "agent_id")?);
+    let subject = crate::catalog::workspace_subject(field(run, "owner")?, field(run, "agent_id")?);
     Ok(InvocationContext {
-        caller: ActorRef::new(deployment, format!("ra.{owner}.{agent}")).map_err(map_err)?,
+        caller: ActorRef::new(deployment, subject).map_err(map_err)?,
         on_behalf_of: None,
         initiator: None,
     })

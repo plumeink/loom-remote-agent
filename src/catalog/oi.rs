@@ -40,6 +40,27 @@ struct ServiceSnapshot {
 }
 
 impl Catalog {
+    /// Use the existing official transport and workspace plugins. There is no
+    /// second device catalog or host-specific discovery loop.
+    pub(crate) fn device_recipient(&self, owner: &str, agent_id: &str, key: &str) -> R<String> {
+        let agent = self.get_agent(owner, false, agent_id)?;
+        let plugin = self.oi_instance(key)?;
+        let settings = self.get("settings", key)?;
+        if !self.workspace_enabled()
+            || plugin["enabled"] != true
+            || settings["auto_sync_services"] == false
+            || !matches!(self.managed_access(&agent, key)?, ManagedAccess::Automatic)
+        {
+            return Err("forbidden: 请启用官方 OI 和工作区插件、自动同步和自动接入。".into());
+        }
+        if !matches!(agent["workspace_policy"].as_str(), None | Some("all")) {
+            return Err(
+                "forbidden: 此 Agent 禁用了工作区或仅允许指定项目，无法自动接入新工作区。".into(),
+            );
+        }
+        Ok(oi_workspace::enrollment_subject(&agent))
+    }
+
     fn oi_instance(&self, key: &str) -> R<Value> {
         let inst = self.get("plugin", id(key)?)?;
         if inst["package"] != PACKAGE || inst["version"] != "1.0.0" {

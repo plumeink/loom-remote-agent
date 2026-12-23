@@ -73,6 +73,8 @@ services:
       oic: {condition: service_started}
     ports: ["127.0.0.1:${LOOM_WEB_PORT:-7331}:7331"]
     environment:
+      - LOOM_RA_PUBLIC_URL
+      - LOOM_OI_PUBLIC_URL
       - LOOM_MODEL_ROUTES
       - LOOM_DEFAULT_MODEL
       - DEEPSEEK_API_KEY
