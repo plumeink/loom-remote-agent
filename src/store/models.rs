@@ -1,13 +1,18 @@
-use super::{Result, StoreError, Store};
+use super::{Connection, Result, Store, StoreError};
 use crate::config::Provider;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use loom_core::db::{params, OptionalExtension};
-use std::env;
+use loom_core::db::{OptionalExtension, params};
 use serde_json::Value;
+use std::{collections::BTreeMap, env};
+
+// API and worker processes share one HOME. Every route change commits with a
+// newer version in the same transaction, so each process can tell whether its
+// in-memory copy is behind the committed routes before it resolves one.
+const VERSION_KEY: &str = "model_routes_version";
 
 fn route_id(id: &str) -> Result<&str> {
     let id = id.trim();
@@ -82,8 +87,31 @@ fn unseal(id: &str, key: &[u8], sealed: &[u8]) -> Result<String> {
         .map_err(|_| StoreError::Invalid("model route credential is not UTF-8".into()))
 }
 
+fn version(c: &Connection) -> Result<u64> {
+    let committed: Option<String> = c
+        .query_row(
+            "SELECT value FROM instance_settings WHERE name=?1",
+            params![VERSION_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(committed.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+fn bump_version(c: &Connection) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO instance_settings(name,value) VALUES(?1,'0')",
+        params![VERSION_KEY],
+    )?;
+    c.execute(
+        "UPDATE instance_settings SET value=CAST(value AS INTEGER)+1 WHERE name=?1",
+        params![VERSION_KEY],
+    )?;
+    Ok(())
+}
+
 impl Store {
-    pub(crate) fn import_model_routes(&self, routes: &std::collections::BTreeMap<String, Provider>) -> Result<()> {
+    pub(crate) fn import_model_routes(&self, routes: &BTreeMap<String, Provider>) -> Result<()> {
         self.tx(|c| {
             let empty: bool = c
                 .query_row("SELECT NOT EXISTS(SELECT 1 FROM model_routes)", [], |r| r.get(0))
@@ -92,11 +120,15 @@ impl Store {
             if !empty {
                 return Ok(());
             }
+            let mut imported = 0;
             for (id, provider) in routes {
-                c.execute(
-                    "INSERT OR IGNORE INTO model_routes(id,doc,secret) VALUES(?,?,NULL)",
+                imported += c.execute(
+                    "INSERT OR IGNORE INTO model_routes(id,doc,secret) VALUES(?1,?2,NULL)",
                     params![id, serde_json::to_string(provider)?],
                 )?;
+            }
+            if imported > 0 {
+                bump_version(c)?;
             }
             Ok(())
         })
@@ -121,19 +153,36 @@ impl Store {
         })
     }
 
-    pub(crate) fn model_route_secret(&self, id: &str) -> Result<String> {
-        let id = route_id(id)?;
+    /// The version of the last committed route change.
+    pub(crate) fn model_routes_version(&self) -> Result<u64> {
+        self.read(version)
+    }
+
+    /// Routes and their version from one consistent read. Direct credentials
+    /// are unsealed here so callers never handle ciphertext.
+    pub(crate) fn load_model_routes(&self) -> Result<(u64, BTreeMap<String, Provider>)> {
         self.read(|c| {
-            let secret: Option<Vec<u8>> = c
-                .query_row("SELECT secret FROM model_routes WHERE id=?1", params![id], |r| r.get(0))
-                .optional()?
-                .flatten();
-            let key = encryption_key()?;
-            secret
-                .filter(|s| !s.is_empty())
-                .map(|s| unseal(id, &key, &s))
-                .transpose()?
-                .ok_or(StoreError::NotFound)
+            let snapshot = c.unchecked_transaction()?;
+            let version = version(&snapshot)?;
+            let rows = snapshot.prepare("SELECT id,doc,secret FROM model_routes ORDER BY id")?;
+            let mapped = rows.query_map([], |r| {
+                let id: String = r.get(0)?;
+                let doc: String = r.get(1)?;
+                let secret: Option<Vec<u8>> = r.get(2)?;
+                Ok((id, doc, secret))
+            })?;
+            let mut routes = BTreeMap::new();
+            for row in mapped {
+                let (id, doc, secret) = row?;
+                let mut provider = decode_doc(doc)?;
+                if let Some(sealed) = secret.filter(|s| !s.is_empty()) {
+                    provider.api_key = Some(unseal(&id, &encryption_key()?, &sealed)?);
+                }
+                routes.insert(id, provider);
+            }
+            drop(rows);
+            snapshot.commit()?;
+            Ok((version, routes))
         })
     }
 
@@ -158,6 +207,7 @@ impl Store {
             if changed == 0 {
                 return Err(StoreError::Storage("model route was not saved".into()));
             }
+            bump_version(c)?;
             Ok(stored)
         })
     }
@@ -169,6 +219,7 @@ impl Store {
             if changed == 0 {
                 return Err(StoreError::NotFound);
             }
+            bump_version(c)?;
             Ok(())
         })
     }
@@ -177,7 +228,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn provider() -> Provider {
         Provider {
@@ -210,7 +260,7 @@ mod tests {
         store.import_model_routes(&initial).unwrap();
 
         assert_eq!(store.list_model_routes().unwrap().len(), 1);
-        assert!(store.model_route_secret("chat").is_err());
+        assert!(store.load_model_routes().unwrap().1["chat"].api_key.is_none());
 
         unsafe {
             env::set_var("LOOM_MODEL_SECRET_KEY", STANDARD.encode([7u8; 32]));
@@ -220,7 +270,10 @@ mod tests {
         let (_, loaded, has_secret) = store.list_model_routes().unwrap().into_iter().find(|(id, _, _)| id == "free").unwrap();
         assert!(loaded.api_key.is_none());
         assert!(has_secret);
-        assert_eq!(store.model_route_secret("free").unwrap(), "fixture-key");
+        assert_eq!(
+            store.load_model_routes().unwrap().1["free"].api_key.as_deref(),
+            Some("fixture-key")
+        );
 
         let doc: String = store
             .read(|c| {
@@ -240,5 +293,37 @@ mod tests {
 
         store.delete_model_route("free").unwrap();
         assert!(store.delete_model_route("free").is_err());
+        assert!(!store.load_model_routes().unwrap().1.contains_key("free"));
+    }
+
+    #[test]
+    fn every_route_change_commits_with_a_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loom.db");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.model_routes_version().unwrap(), 0);
+        let mut seed = BTreeMap::new();
+        seed.insert("chat".into(), provider());
+        store.import_model_routes(&seed).unwrap();
+        assert_eq!(store.model_routes_version().unwrap(), 1);
+
+        // Another process sharing the HOME opens its own connection.
+        let peer = Store::open(&path).unwrap();
+        assert_eq!(peer.model_routes_version().unwrap(), 1);
+        peer.import_model_routes(&seed).unwrap();
+        assert_eq!(peer.model_routes_version().unwrap(), 1);
+
+        let mut replacement = provider();
+        replacement.base_url = "http://127.0.0.1:3431/v1".into();
+        peer.save_model_route("chat", &replacement, None).unwrap();
+        assert_eq!(store.model_routes_version().unwrap(), 2);
+        assert_eq!(
+            store.load_model_routes().unwrap(),
+            (2, BTreeMap::from([("chat".into(), replacement)]))
+        );
+
+        store.delete_model_route("chat").unwrap();
+        assert_eq!(peer.model_routes_version().unwrap(), 3);
+        assert_eq!(peer.load_model_routes().unwrap(), (3, BTreeMap::new()));
     }
 }

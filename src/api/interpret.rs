@@ -39,9 +39,7 @@ pub(super) async fn run(app: &App, who: &Identity, agent_id: &str, body: Value) 
         .or(app.cfg.default_model.as_deref())
         .ok_or_else(|| bad("agent has no model"))?;
     let provider = app
-        .cfg
-        .models
-        .get(name)
+        .model(name)?
         .ok_or_else(|| bad("unavailable agent model"))?;
     let _permit = app.suggestion_slots.try_acquire().map_err(|_| {
         ApiError(

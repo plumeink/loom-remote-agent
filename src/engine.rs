@@ -1061,6 +1061,8 @@ async fn step(app: &App, w: &Work) -> Result<()> {
         &app.notes,
         sid,
     )?;
+    // Workers share the HOME with the API process that administers routes.
+    app.refresh_model_routes()?;
     let names = routes(app, agent);
     if names.is_empty() {
         bail!("no available model configured for this agent")
@@ -1092,7 +1094,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
                 continue;
             }
         }
-        let Some(provider) = app.model(&name) else {
+        let Some(provider) = app.model(&name)? else {
             continue;
         };
         let request_messages = if provider.images {

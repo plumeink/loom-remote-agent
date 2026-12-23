@@ -11,9 +11,13 @@ mod host_projection;
 mod store;
 
 use anyhow::Result;
-use config::{Config, EventBusConfig};
-use config::Provider;
-use std::{collections::BTreeMap, sync::{Arc, RwLock}, time::Duration};
+use config::{Config, EventBusConfig, Provider};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use store::StoreError;
 
 // Compose uses SIGTERM. Keep the bus, lease renewals and meter client alive
 // until the current step has reached its durable boundary.
@@ -40,42 +44,70 @@ pub struct App {
     notes: Arc<context::NoteStore>,
     ready: Arc<tokio::sync::Notify>,
     suggestion_slots: Arc<tokio::sync::Semaphore>,
-    models: Arc<RwLock<BTreeMap<String, Provider>>>,
+    models: Arc<RwLock<ModelRoutes>>,
 }
 
-impl App {
-    pub(crate) fn model(&self, id: &str) -> Option<Provider> {
-        self.models.read().ok()?.get(id).cloned()
-    }
+/// The routes a process loaded last from the shared state. `version` is the
+/// committed change they belong to; API and worker processes compare it with
+/// the shared version before resolving a route or reading the model catalog.
+#[derive(Default)]
+pub(crate) struct ModelRoutes {
+    version: u64,
+    routes: BTreeMap<String, Provider>,
+}
 
-    pub(crate) fn model_ids(&self) -> Vec<String> {
+const LOCK_POISONED: &str = "model route lock poisoned";
+
+impl App {
+    fn loaded_version(&self) -> Result<u64, StoreError> {
         self.models
             .read()
-            .map(|routes| routes.keys().cloned().collect())
-            .unwrap_or_default()
+            .map(|loaded| loaded.version)
+            .map_err(|_| StoreError::Storage(LOCK_POISONED.into()))
     }
 
-    pub(crate) fn replace_models(
-        &self,
-        routes: BTreeMap<String, Provider>,
-    ) -> anyhow::Result<()> {
-        {
-            let mut current = self
+    /// Loads route changes committed by any process sharing the HOME and
+    /// reports whether the in-memory copy changed.
+    pub(crate) fn refresh_model_routes(&self) -> Result<bool, StoreError> {
+        let committed = self.db.model_routes_version()?;
+        if self.loaded_version()? == committed {
+            return Ok(false);
+        }
+        let (version, routes) = self.db.load_model_routes()?;
+        let ids = {
+            let mut loaded = self
                 .models
                 .write()
-                .map_err(|_| anyhow::anyhow!("model route lock poisoned"))?;
-            *current = routes;
-        }
+                .map_err(|_| StoreError::Storage(LOCK_POISONED.into()))?;
+            // A concurrent reload may already hold a newer commit.
+            if loaded.version >= version {
+                return Ok(false);
+            }
+            loaded.version = version;
+            loaded.routes = routes;
+            loaded.routes.keys().cloned().collect::<Vec<_>>()
+        };
         self.catalog
-            .set_models(self.model_ids().into_iter())
-            .map_err(anyhow::Error::msg)
+            .set_models(ids.into_iter())
+            .map(|_| true)
+            .map_err(StoreError::Storage)
     }
 
-    pub(crate) fn models(&self) -> BTreeMap<String, Provider> {
+    pub(crate) fn model(&self, id: &str) -> Result<Option<Provider>, StoreError> {
+        self.refresh_model_routes()?;
+        let loaded = self
+            .models
+            .read()
+            .map_err(|_| StoreError::Storage(LOCK_POISONED.into()))?;
+        Ok(loaded.routes.get(id).cloned())
+    }
+
+    pub(crate) fn model_ids(&self) -> Result<Vec<String>, StoreError> {
+        self.refresh_model_routes()?;
         self.models
             .read()
-            .map(|routes| routes.clone())
-            .unwrap_or_default()
+            .map(|loaded| loaded.routes.keys().cloned().collect())
+            .map_err(|_| StoreError::Storage(LOCK_POISONED.into()))
     }
 }
 
@@ -87,13 +119,7 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&state)?;
     let db = store::Store::open(state.join("loom.db"))?;
     db.import_model_routes(&cfg.models)?;
-    let mut routes = BTreeMap::new();
-    for (id, mut provider, has_secret) in db.list_model_routes()? {
-        if has_secret {
-            provider.api_key = Some(db.model_route_secret(&id)?);
-        }
-        routes.insert(id, provider);
-    }
+    let (version, routes) = db.load_model_routes()?;
     let catalog = catalog::Catalog::open(&cfg.home)
         .map_err(anyhow::Error::msg)?
         .with_models(routes.keys().cloned());
@@ -108,7 +134,7 @@ async fn main() -> Result<()> {
             .build()?,
         ready: Default::default(),
         suggestion_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-        models: Arc::new(RwLock::new(routes)),
+        models: Arc::new(RwLock::new(ModelRoutes { version, routes })),
     };
     let instance = uuid::Uuid::new_v4().simple().to_string();
     let bus: Arc<dyn bus::EventBus> = match &cfg.event_bus {

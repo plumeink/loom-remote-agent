@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{Config, EventBusConfig, Provider};
+use crate::ModelRoutes;
 use axum::{Json, Router, routing::post};
 use std::{
     collections::BTreeMap,
@@ -43,17 +44,20 @@ fn open_app(home: &Path, endpoint: &str) -> App {
         notes: Arc::new(crate::context::NoteStore::new(home)),
         ready: Default::default(),
         suggestion_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-        models: Arc::new(RwLock::new(BTreeMap::from([(
-            "fixture".into(),
-            crate::config::Provider {
-                base_url: endpoint.to_owned(),
-                model: "fixture".into(),
-                api_key_env: None,
-                images: false,
-                replay_reasoning: false,
-                api_key: None,
-            },
-        )]))),
+        models: Arc::new(RwLock::new(ModelRoutes {
+            version: 0,
+            routes: BTreeMap::from([(
+                "fixture".into(),
+                Provider {
+                    base_url: endpoint.to_owned(),
+                    model: "fixture".into(),
+                    api_key_env: None,
+                    images: false,
+                    replay_reasoning: false,
+                    api_key: None,
+                },
+            )]),
+        })),
     }
 }
 

@@ -17,7 +17,7 @@ pub struct Identity {
     pub approve: bool,
 }
 
-#[derive(Clone, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
 pub struct Provider {
     pub base_url: String,
     pub model: String,
