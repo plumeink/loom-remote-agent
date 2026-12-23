@@ -1,4 +1,5 @@
 //! Administrator-driven OIS onboarding. Only the browser receives a short approval code.
+pub(super) mod devices;
 mod state;
 
 use super::{ApiError, ApiResult, App, Identity, StatusCode, bad, catalog_err};

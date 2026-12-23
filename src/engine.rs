@@ -449,9 +449,9 @@ fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Valu
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
-        let mut description = "Run a Lua program. Use return tools.call('name', {key=value}). tools.parallel accepts ONE array of 1-16 entries, not varargs: local batch = { {id='a',args={}}, {id='b',args={}} }; return tools.parallel(batch). Use the tool ID or its function name with the same parameters. Exact IDs take precedence. Parallel results are ordered and may individually contain error. Check them before reporting success. Return values become the tool result.".to_owned();
+        let mut description = "Run Lua for computation, tool composition or operations without a direct function. Return the needed result. Example: return tools.call('name', {key='value'}). Use Lua key=value syntax and the same parameters as the tool. Exact IDs take precedence over function names. tools.parallel takes one array of 1-16 calls, e.g. return tools.parallel({{id='a',args={}}, {id='b',args={}}}). Results follow input order. Check each for error.".to_owned();
         if discoverable {
-            description.push_str(" Use search_tools to discover additional OI Service operations and their signatures.");
+            description.push_str(" search_tools can supply missing signatures.");
         }
         if !members.is_empty() {
             description.push_str(&format!(" Available operations: {}", json!(members)));
@@ -574,8 +574,8 @@ fn sections_for(
     );
     if let Some(section) = discovery::workspace_hint(directory) {
         sections.push(section);
-    } else if let Some(reference) = workspace["workspace_ref"].as_str() {
-        sections.push(format!("Selected workspace {} is unavailable for this Run. Conversation can continue; workspace operations cannot be executed.", json!(reference)));
+    } else if workspace["workspace_ref"].is_string() {
+        sections.push("The selected workspace is unavailable for this run. Only tasks requiring it are affected.".to_owned());
     }
     Ok(sections)
 }

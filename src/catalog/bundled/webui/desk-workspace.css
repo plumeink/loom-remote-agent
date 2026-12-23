@@ -73,6 +73,41 @@
   background: currentColor;
 }
 .oi-state.ready { color: var(--success); }
+.device-join > :empty { display: none; }
+.device-join .desk-controls { min-width: 0; max-width: 100%; }
+.device-agent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--secondary);
+  font-size: var(--text-sm);
+}
+#device-agent { width: 174px; color: var(--ink); text-overflow: ellipsis; }
+.device-instructions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-block: 16px;
+  border-block: 1px solid var(--line);
+  line-height: 1.65;
+}
+.device-instructions strong { font-weight: 500; }
+.device-instructions .ws-explain { margin: 0 0 6px; }
+.device-command { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; }
+#device-command { width: 100%; background: var(--soft); font: var(--text-sm)/1.5 var(--mono); }
+#device-status { overflow-wrap: anywhere; }
+#device-status + button { flex: none; }
+#device-status:is([data-state="error"], [data-state="expired"]) { color: var(--danger); }
+#device-status[data-state="retrying"] { color: var(--warning); }
+@media (max-width: 520px) {
+  .device-join .desk-controls { width: 100%; }
+  .device-join > .oi-connection:last-child { flex-wrap: nowrap; }
+  .device-agent { flex: 1 1 175px; }
+  #device-agent, #device-add { flex: auto; }
+  .device-command { grid-template-columns: minmax(0, 1fr) auto; }
+  #device-copy { grid-column: 1 / -1; }
+}
 .oi-notice {
   margin: 0;
   padding: 12px;

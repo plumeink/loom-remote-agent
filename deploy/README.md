@@ -32,7 +32,31 @@ Compose 初始化 PostgreSQL、Redis、OIS、OIC、RA 和 WebUI。数据库、Re
 docker compose exec ra cat /var/loom/ra/admin-token
 ```
 
-OIS 的独立管理员凭据位于 OIS 容器 `/var/loom/ois/admin-token`，本地信任根为 `/var/loom/ois/ca.pem`。OIS 默认服务地址面向 Compose 网络。外部设备接入时请使用设备可达的 HTTPS 地址与匹配的证书，并按 OIS 配对流程单独确认权限。
+OIS 的独立管理员凭据位于 OIS 容器 `/var/loom/ois/admin-token`，本地信任根为 `/var/loom/ois/ca.pem`。OIS 默认服务地址面向 Compose 网络。
+
+## 在网页添加 Windows 设备
+
+首次联合部署会准备受限的邀请签发权限和 Windows x64 接入包。接入包只包含 OIC 和 Workspace Bundle，不依赖 Registry、Git、Go 或 Python。Code Mode 继续使用联合部署的执行服务。
+
+**跨电脑访问**　为 RA 服务配置两个从目标设备可达的地址，使用受信任证书和独立域名，不带路径。例如在启动 Compose 的环境里设置以下变量。
+
+```dotenv
+LOOM_RA_PUBLIC_URL=https://ra.example.org
+LOOM_OI_PUBLIC_URL=https://oi.example.org
+```
+
+让反向代理将前一个域名转发到 RA，允许下载 `/api/oi/downloads/oic-windows-amd64.zip`。后一个域名转发到 OIS，保留配对接口与 WebSocket 升级。内网的服务名和容器回环地址无法用于第二台电脑。原生同机调试可使用自动配置的 HTTP 回环地址。
+
+1. 管理员打开「设备与工作区」，选择 Agent，点「添加设备」。该 Agent 需要启用官方 OI 集成、自动同步和自动接入工作区，工作区策略允许新目录。受限策略会保留原范围。
+2. 在目标电脑打开 Windows PowerShell 5.1，粘贴网页生成的命令。邀请十分钟内有效，仅可兑换一次。请勿转发或写入共享脚本。下载后会核对 SHA-256。
+3. 输入目录绝对路径，交互终端也可按回车打开目录选择器。确认名称、写入、Shell、Skills 与登录自启。默认仅允许读取。启用 Shell 需要 PowerShell 7，命令继承当前系统账户的权限，可能访问所选目录之外的文件。
+4. 等网页显示工作区就绪，点「新建会话」选择刚授权的目录。无需手工刷新、注册服务或修改已有 Session。其他设备各生成一张新邀请。
+
+设备配置在 `%LOCALAPPDATA%\Loom\devices\<host-id>\oic.yaml`，使用同一安装目录内的 `oic.exe --config <配置文件> autostart disable` 取消登录自启，使用 `oic.exe --config <配置文件> stop` 停止当前进程。
+
+**已有部署和外部 OIS**　复用既有配置时不会自动增加授权。`--reuse-oi` 保留外部 OIS 的独立运维权限。需要邀请时由 OIS 管理员按 [OI 受托设备邀请](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/packages.md#device-join) 配置，指定已绑定的消费凭据，并将专用签发凭据分别注入 OIS 的 `OI_JOIN` 和 RA 的 `LOOM_OI_DEVICE_ISSUER`。将对应版本的 `oic-windows-amd64.zip` 放在 RA 发布包根目录，启动脚本自动计算校验值。直接启动二进制时还需配置 `LOOM_OI_WINDOWS_ARCHIVE` 与 `LOOM_OI_WINDOWS_SHA256`。使用 `per_subject` 的既有部署请先查看[主体契约与同步升级](../docs/spec/reference/oi-http-workspaces.md)。
+
+**复测**　Windows 开发机准备 Node.js、playwright-core、Chromium 和独立 Redis，设置 `LOOM_REDIS_URL`，可用 `LOOM_PLAYWRIGHT_MODULE` 和 `LOOM_BROWSER_EXECUTABLE` 指定模块与浏览器路径，在 RA 仓库执行 `python tests/device_join_windows.py --bundle <Windows联合发布包目录> --artifacts <截图目录>`。测试使用实际浏览器、Windows PowerShell 和全新 OIC 身份，模型由确定性测试服务代替。跨机验收另用未安装过 OIC 的 Windows 电脑，经上面的两个 HTTPS 地址和目录选择器复测。
 
 `docker compose stop` 可停止整套服务。再次启动保留卷、授权、工作区和先前的停用选择。不要在需要保留数据时删除卷。当前组合以单份 RA 服务启动。多 Pod 需部署一致的数据库、命名空间、Redis、可信身份与模型配置，不能在每个 Pod 重复执行独立部署初始化。
 

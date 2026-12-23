@@ -65,6 +65,14 @@ def build(out, oi, ra_bin=None, mode_bin=None):
             check=True,
             env=dict(os.environ, GOWORK=str(work)),
         )
+        # A Linux server may enroll clean Windows devices. Serve only the OI
+        # client distribution, never the server bundle or its configuration.
+        subprocess.run(
+            [sys.executable, str(oi / "scripts/build-workspace.py"),
+             "--os", "windows", "--arch", "amd64", "--device-archive",
+             "--out", str(out / "oic-windows-amd64.zip")],
+            cwd=oi, check=True, env=dict(os.environ, GOWORK=str(work)),
+        )
     code = oi / "apps/code-mode"
     if not mode_bin:
         subprocess.run(

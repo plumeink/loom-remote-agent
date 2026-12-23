@@ -21,6 +21,55 @@ fn call(c: &Catalog, agent: &Value, tool: &str, args: Value, key: &str) -> R<Val
 }
 
 #[test]
+fn publishing_the_host_default_versions_only_inherited_instructions_once() {
+    let (_home, c) = fixture();
+    let mut previous = Vec::new();
+    for (id, owner) in [
+        ("inherit", Value::Null),
+        ("custom", json!("old")),
+        ("empty", json!("")),
+    ] {
+        let mut doc = normalized(json!({"owner":"u","id":id,
+            "instructions":{"owner":owner,"self":"own rules"}}))
+        .unwrap();
+        if id == "inherit" {
+            doc["system_prompt"] = json!("old\n\nown rules");
+        }
+        previous.push(c.save("agent", id, doc, Some(""), None).unwrap());
+    }
+    let db = c.db().unwrap();
+    db.execute_batch("CREATE TABLE deployment_init(step TEXT PRIMARY KEY, done INTEGER NOT NULL)")
+        .unwrap();
+    let publish = || {
+        let tx = db.unchecked_transaction().unwrap();
+        Catalog::publish_default_prompt(&tx).unwrap();
+        tx.commit().unwrap();
+    };
+    publish();
+    let after = c.get("agent", "inherit").unwrap();
+    assert_eq!(
+        after["system_prompt"],
+        format!("{}\n\nown rules", crate::store::DEFAULT_SYSTEM_PROMPT)
+    );
+    assert_ne!(after["revision"], previous[0]["revision"]);
+    assert_eq!(
+        c.version(
+            "agent",
+            "inherit",
+            previous[0]["revision"].as_str().unwrap()
+        )
+        .unwrap(),
+        previous[0]
+    );
+    let effective: String = db.query_row("SELECT json_extract(o.doc,'$.content') FROM agent_prompt_heads h JOIN objects o ON h.event_id=o.id AND o.kind='event' WHERE h.agent_id='inherit'", [], |r| r.get(0)).unwrap();
+    assert_eq!(after["system_prompt"], effective);
+    publish();
+    assert_eq!(c.get("agent", "inherit").unwrap(), after);
+    assert_eq!(c.get("agent", "custom").unwrap(), previous[1]);
+    assert_eq!(c.get("agent", "empty").unwrap(), previous[2]);
+}
+
+#[test]
 fn wakeup_requires_explicit_authorization_before_self_binding() {
     let (_home, c) = fixture();
     for (id, allowed) in [("daily", false), ("granted", true)] {

@@ -13,7 +13,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     plugins: '插件',
     oi: 'OI 连接',
     routes: '模型路由',
-    workspaces: '工作区管理',
+    workspaces: '设备与工作区',
     tools: '工具目录',
     sets: '工具集',
     connections: '连接',
@@ -460,7 +460,7 @@ window.createLoomDesk = function createLoomDesk(client) {
       if (turn === revision) notice('正在读取…');
     }, 200);
     try {
-      const parts = await views[section](id, refreshing);
+      const parts = await views[section](id, refreshing, {agentId:options.agentId, signal:reader.signal});
       if (turn !== revision) return;
       byId('desk-content').replaceChildren(...parts.filter(Boolean));
       content.inert = false;
@@ -2244,7 +2244,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     ];
   }
   const workspaceViews = window.LoomWorkspaces.attachDesk({
-    client, activeRead, open, button, edit, field, group, link, controls, data,
+    client, activeRead, open, button, edit, field, link, controls, data,
     getActor: () => identity, requestFor, rev,
   });
   const views = {

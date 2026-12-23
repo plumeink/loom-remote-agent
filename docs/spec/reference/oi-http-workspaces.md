@@ -1,8 +1,18 @@
 # 接入 OIS、管理工作区与装配会话工具
 
-对 `per_subject` 目录，RA 从已绑定的 Run 取得用户、Agent 和会话，生成 Core 的 `invocation.caller` 与并列的 `session_id`。会话作用域与 Agent 身份分开。模型输入、Code Mode 子调用均不能指定调用者。提交重试仍逐项比较原始命令。跨版本要排空受影响的请求、同时更新 RA 和 OIS，再恢复工作区流量。签发域和编码见 [OI 目录身份契约](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/workspace-directories.md)。该约定适用于工作区，管理 SDK 和其他应用的调用身份需分开核验。
+对 `per_subject` 目录，Workspace 插件将用户和 Agent 映射到通用的 `actor1.<owner>.<actor>`，双方使用同一版本的身份契约。RA 从已绑定的 Run 取得用户、Agent 和会话，生成 Core 的 `invocation.caller` 与并列的 `session_id`。会话作用域与 Agent 身份分开。模型输入、Code Mode 子调用均不能指定调用者。提交重试仍逐项比较原始命令。跨版本要排空受影响的请求、同时更新 RA 和 OIS，再恢复工作区流量。签发域和编码见 [OI 目录身份契约](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/workspace-directories.md)。该约定适用于工作区，管理 SDK 和其他应用的调用身份需分开核验。
 
 新连接通过 HTTP 发现、配对并同步授权目录。原生绑定完成后，管理和执行请求通过[内嵌 OIC SDK 与 Core](#oi-events)送往 OIS。`transport: oi-http` 是目录适配器配置，不能据此推断实际调用走 HTTP。[工作区与 Service 多选](#selection) · [远程装包](#package-manager) · [显式刷新](#refresh-tools) · [升级核对](#legacy-selection) · [目标与验收](../goals/oi-http-workspaces.md)
+
+<a id="device-join"></a>
+## 管理员添加设备
+
+1. 官方插件启用且连接已绑定时，管理员对 `POST /api/agents/{id}/device-invitations` 提交空对象。目标 Agent 必须归当前所有者且允许自动接入。仅使用部署方指定的 OIS 和下载地址，不信任浏览器传入的目标地址。
+2. 返回 `host_id`、`instance_id`、`expires_at` 和一条 Windows PowerShell 命令。邀请仅用于此次设备接入，禁止记录到聊天、日志和长期配置。安装包按签发时指定的 SHA-256 校验。设备通过 HTTPS/WSS 对接 OIS，回环开发允许 HTTP。
+3. 设备在本地确认范围后，OIS 发布获授的执行服务，后台发现任务更新已有授权目录。按所有者和 Agent 的稳定标识核对受托对象，再取工作区策略与当前 Session 的交集。没有管理授权时仍能选用执行服务。
+4. `GET /api/agents/{id}/device-invitations/{host_id}` 读取该 Agent 的工作区目录。仅当匹配绑定的 OIS 和 Host 且可装配时才返回 `ready` 与 `workspace`。等待和错误状态不能作为授权成功。签发与查询均不创建会话或调用模型。
+
+[部署条件和手工验收](../../../deploy/README.md) · [Windows 隔离验收](../../../tests/device_join_windows.py) · [网页操作断言](../../../tests/device_join_windows.cjs)
 
 <a id="connection"></a>
 
@@ -37,7 +47,7 @@
 
 ## 工作区管理
 
-「工作区管理」与「Agent」「OI 连接」同级。连接页负责连接和授权，工作区页按 OIS 和 Host 汇总获准查看的项目。页面显示名称、稳定别名、环境、所选 App、实例状态、可用成员、执行 Service 和故障原因，并以 RA 持有的选择列出当前账号有权查看的关联 Session。管理数据来自 OI，RA 只保存连接配置、选择、别名和可刷新的视图。
+「设备与工作区」与「Agent」「OI 连接」同级。连接页负责连接和授权，工作区页按 OIS 和 Host 汇总获准查看的项目。页面显示名称、稳定别名、环境、所选 App、实例状态、可用成员、执行 Service 和故障原因，并以 RA 持有的选择列出当前账号有权查看的关联 Session。管理数据来自 OI，RA 只保存连接配置、选择、别名和可刷新的视图。
 
 | 管理意图 | 通过管理 Service 调用的 Action | RA 处理 |
 | --- | --- | --- |
@@ -93,8 +103,8 @@
 ## 当前环境中可核对的入口
 
 1. Run 沿用选定的 OI 工具目录，按工作区汇总 `host`、`workspace_ref` 和 `alias`。托管发布提供有效信息时再列 `binding_revision` 和共享范围 `scope`（`shared`、`session`、`agent` 或 `user`）。绑定修订只用于辨认入口，无法证明其中的文件没有更新。手工配置不得用连接修订冒充项目修订。
-2. 初始 `Current workspace` 提示的 `discover` 只列实际提供的 `directory_info`、`list_directory`、`find_files`、`list_skills` 对应的模型工具名和调用方式（`direct` 或 `code_exec`）。按底层 Action 识别，缺项省略。不自动执行，不注入文件清单、正文、主机路径、连接配置或用户标识。分支私下推演沿用自己的只读边界。
-3. `search_tools` 可按 Host、工作区引用或别名查询。结果中工作区成员附带 `workspace` 供复核，保留精确工具名优先，同等匹配时优先展示发现操作。只返回 Run 目录与当前选择、授权和绑定仍一致的成员。[刷新](#refresh-tools)用工具回执说明变化，初始提示保持不变。搜索命中、实际列目录、读取正文分别有不同的证据效力。
+2. 初始 `Current workspace` 只描述快照与隔离范围。完整摘要的 `discover` 只列实际提供的 `directory_info`、`list_directory`、`find_files`、`list_skills` 对应的模型工具名和调用方式（`direct` 或 `code_exec`）。按底层 Action 识别，缺项省略。超出[默认提示预算](agent-management.md#self)时，全部工作区一起精简到 Host、别名、引用。仍超限时只给总数。保留实际工具签名和授权，不截断 JSON，不自动探查，不注入文件清单、正文、主机路径、连接配置或用户标识。分支私下推演沿用自己的只读边界。
+3. 已知签名可直接使用。缺少任务所需的操作或签名时，`search_tools` 可按 Host、工作区引用、别名或关键词 `workspace` 查询。结果中工作区成员附带 `workspace` 供复核，保留精确工具名优先，同等匹配时优先展示发现操作。只返回 Run 目录与当前选择、授权和绑定仍一致的成员。[刷新](#refresh-tools)用工具回执说明变化，初始提示保持不变。搜索命中、实际列目录、读取正文分别有不同的证据效力。
 
 One 可以从经历、当前认知和 Matter 提出待确认的问题。RA 不给具体经历预设查询或动作。若有几个项目都可能相关，需要再核对当前证据。未选、操作受限或找不到材料时保留未知，回忆中的来源不能替代本次权限与读取。
 

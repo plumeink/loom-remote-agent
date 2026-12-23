@@ -218,6 +218,9 @@ async function test(p) {
   const createWithDefaults = async () => {
     const created = p.waitForResponse(r => r.url().endsWith('/api/sessions') && r.request().method() === 'POST');
     await p.locator('.agent-new-session').click();
+    await choices.getByRole('heading',{name:'新建会话'}).waitFor();
+    assert.equal(await choices.locator('input:checked').count(),4);
+    await button('创建', choices).click();
     const response = await created;
     assert.ok(response.ok());
     const body = response.request().postDataJSON();
@@ -407,7 +410,113 @@ async function test(p) {
   await button('删除工作区',dialog).click();
   await card.waitFor({state:'detached'});
   assert.deepEqual(projects,[initial]);
+  await testDeviceInvitation(p, capture);
   assert.deepEqual(errors,[]);
+}
+
+async function testDeviceInvitation(p, capture) {
+  const original = structuredClone(session), previous = structuredClone(agent);
+  const target = {id:'assistant', owner:'qa', name:'随行助手', workspace_policy:'all',
+    default_workspaces:[], default_services:[]};
+  const host = 'host-0123456789abcdef0123456789ab6965';
+  const remote = {...ref('project-win'), host, name:'云端开发', alias:'deskone', ready:true};
+  const command = 'Write-Output "test only"';
+  const path = '**/api/agents/assistant/device-invitations';
+  let mode = 'offline', ready = false, polls = 0;
+  await p.route('**/api/agents', r => r.fulfill({json:[agent, target]}));
+  await p.route('**/api/agents/assistant', r => r.fulfill({json:target}));
+  await p.route('**/api/agents/assistant/workspaces', r => r.fulfill({json:ready ? [remote] : []}));
+  await p.route('**/api/workspace-managers', r => {
+    const managers = [{...manager, projects:catalog()}];
+    if (ready) managers.push({instance:'office',host,ready:false,service:null,actions:[],projects:[remote]});
+    return r.fulfill({json:managers});
+  });
+  await p.route(path, r => {
+    assert.equal(r.request().method(),'POST');
+    assert.deepEqual(r.request().postDataJSON(),{});
+    if (mode === 'offline') return r.fulfill({status:503, json:{error:'未配置设备接入服务'}});
+    const expires_at = new Date(Date.now() + (mode === 'expired' ? -1000 : 60000)).toISOString();
+    return r.fulfill({json:{command,host_id:host,instance_id:'office',expires_at}});
+  });
+  await p.route(path + '/' + host, r => {
+    assert.equal(r.request().method(),'GET');
+    if (++polls === 1) return r.fulfill({status:503, json:{}});
+    return r.fulfill({json:ready ? {state:'ready',workspace:remote} : {state:'waiting'}});
+  });
+  await p.reload();
+  await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', {value:{
+    writeText(value) { window.copied = value; },
+  }}));
+  await p.goto(base + '/webui/#agent=desktop&session=' + original.id);
+  await p.locator('#prompt:enabled').waitFor();
+  await p.goto(base + '/webui/#view=workspaces');
+  const add = p.locator('#device-add'), targetSelect = p.locator('#device-agent');
+  await targetSelect.selectOption(target.id);
+  await add.click();
+  await p.locator('#device-status[data-state=error]').filter({hasText:'未配置设备接入服务'}).waitFor();
+  mode = 'expired';
+  await add.click();
+  await p.locator('#device-status[data-state=expired]').waitFor();
+  assert.equal(await p.locator('#device-command').count(), 0);
+  mode = 'active';
+  await add.click();
+  await p.locator('#device-status[data-state=retrying]').waitFor();
+  await p.locator('#device-status[data-state=waiting]').waitFor();
+  assert.ok(await targetSelect.isDisabled());
+  await p.locator('.device-join').getByRole('button',{name:'关闭'}).click();
+  assert.equal(await p.locator('#device-command').count(), 0);
+  assert.ok(await targetSelect.isEnabled());
+  await add.click();
+  await p.locator('#device-status[data-state=waiting]').waitFor();
+  assert.equal(await p.locator('#device-command').getAttribute('type'), 'password');
+  await p.locator('#device-copy').click();
+  await p.locator('#device-copy').filter({hasText:'已复制'}).waitFor();
+  assert.equal(await p.evaluate(() => window.copied), command);
+  assert.ok(!await p.evaluate(value =>
+    [location.href,document.body.innerText,JSON.stringify(localStorage),JSON.stringify(sessionStorage)]
+      .some(text => text.includes(value)), command));
+  await capture('device-waiting');
+  await p.setViewportSize({width:320,height:800});
+  await assertFitsHorizontally(p, '#desk-panel', '#desk-content', '.device-join', '.device-command');
+  await capture('device-waiting-mobile');
+  await p.setViewportSize({width:1280,height:800});
+  ready = true;
+  const status = p.locator('#device-status[data-state=ready]');
+  await status.filter({hasText:'云端开发（设备 · 6965）'}).waitFor();
+  assert.ok((await status.getAttribute('title')).includes(host));
+  const device = p.locator('.ws-host').filter({hasText:'设备 · 6965'});
+  await device.locator('.oi-state.ready').filter({hasText:'已就绪'}).waitFor();
+  assert.doesNotMatch(await device.innerText(), /离线|host-[\da-f]{32}/);
+  assert.match(await device.innerText(), /仅执行/);
+  assert.equal(await device.getByRole('button',{name:'新建工作区'}).count(),0);
+  assert.equal(await p.locator('#device-command').count(), 0);
+  assert.deepEqual(session, original);
+  assert.deepEqual(agent, previous);
+  await capture('device-ready');
+  await p.locator('#device-new-session').click();
+  const dialog = p.locator('#new-session-dialog'), project = dialog.getByLabel(/云端开发/);
+  await project.waitFor();
+  const option = dialog.locator('.ws-choice').filter({hasText:'设备 · 6965'});
+  assert.equal(await option.locator('strong').innerText(),remote.name);
+  assert.ok((await option.getAttribute('title')).includes(host));
+  assert.ok(!(await dialog.innerText()).includes(host));
+  await capture('device-session');
+  assert.ok(!await project.isChecked());
+  await p.locator('#new-session-cancel').click();
+  await p.locator('#desk-chat').click();
+  await p.waitForURL(url => url.hash.includes(original.id));
+  await p.locator('.agent-new-session[data-agent-id=assistant]').click();
+  await project.waitFor();
+  assert.ok(!await project.isChecked());
+  await project.check();
+  const created = p.waitForResponse(r => r.url().endsWith('/api/sessions') && r.request().method() === 'POST');
+  await p.locator('#new-session-create').click();
+  const body = (await created).request().postDataJSON();
+  assert.equal(body.agent_id,target.id);
+  assert.deepEqual(body.workspaces,[ref('project-win')]);
+  assert.deepEqual(body.services,[]);
+  await p.waitForURL(url => url.hash.includes(body.id));
+  console.log('PASS device invitation errors, expiry, command, automatic discovery and explicit workspace choice');
 }
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.LOOM_BROWSER_EXECUTABLE || undefined});

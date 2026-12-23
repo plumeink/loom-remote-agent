@@ -8,8 +8,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-pub(crate) mod oi_connect;
 mod interpret;
+pub(crate) mod oi_connect;
 mod openapi;
 mod stream;
 mod webui;
@@ -185,6 +185,9 @@ async fn handle(
             Json(json!({"status":"ok","event_bus":app.cfg.event_bus.name()})).into_response(),
         );
     }
+    if path == oi_connect::devices::DOWNLOAD && method == Method::GET {
+        return oi_connect::devices::download().await;
+    }
     if path == "/api/webui/session" {
         return webui_session::handle(&app, &headers, method);
     }
@@ -242,7 +245,12 @@ async fn handle(
         } else {
             StatusCode::OK
         };
-    Ok((status, Json(response)).into_response())
+    let mut out = (status, Json(response)).into_response();
+    if let ["agents", _, "device-invitations", ..] = parts.as_slice() {
+        out.headers_mut()
+            .insert("cache-control", "no-store".parse().unwrap());
+    }
+    Ok(out)
 }
 async fn route(
     app: &App,
@@ -255,6 +263,12 @@ async fn route(
 ) -> ApiResult {
     let o = who.owner.as_str();
     let db = &app.db;
+    if let ["agents", agent, "device-invitations", rest @ ..] = p {
+        if !who.admin {
+            return Err(deny());
+        }
+        return oi_connect::devices::handle(app, who, method, agent, rest, &body).await;
+    }
     if let ["oi", rest @ ..] = p {
         if !who.admin {
             return Err(deny());

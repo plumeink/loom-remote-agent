@@ -91,7 +91,7 @@ fn workspace_subject_comes_from_the_run_and_stays_outside_tool_arguments() {
     assert_eq!(payload["arguments"], args);
     assert_eq!(payload["idempotency_key"], id);
     assert_eq!(payload["invocation"], json!({
-        "caller":{"issuer":store.instance_id().unwrap(),"subject":"ra.dQ.cmVhZGVy"}
+        "caller":{"issuer":store.instance_id().unwrap(),"subject":"actor1.dQ.cmVhZGVy"}
     }));
     assert_eq!(payload["session_id"], work.run["session_id"]);
     assert!(payload.get("subject").is_none());

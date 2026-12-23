@@ -59,6 +59,7 @@
     recordChat: rememberChatLocation,
     recordView: rememberDeskLocation,
     showChat,
+    newChat,
     request: (path, options) => request(account, path, options),
     signIn: showCredentials,
     closeDrawer: () => drawer(false),
@@ -569,7 +570,7 @@
   projectPicker.addEventListener('click', async () => {
     const w = workspace, t = thread;
     if (!w || projectPicker.disabled || sessionDialog.open) return;
-    const {selection} = await chooseProject(w.agent, false, true) || {};
+    const {selection} = await chooseProject(w.agent, {editing:true}) || {};
     if (!selection || workspace !== w || thread !== t) return;
     if (!t) {
       w.draftResources = selection;
@@ -959,7 +960,7 @@
 
   // A new conversation only inherits the destination Agent's current defaults,
   // or its own unsent draft. Editing an existing one starts from its saved sets.
-  async function chooseProject(agent, sendFirstMessage, editing = false) {
+  async function chooseProject(agent, {sendFirstMessage, editing, showPicker}) {
     const identity = account, source = workspace, originalThread = thread, navigation = navigationVersion;
     const draft = !thread && source?.agent.id === agent.id ? source.draftResources : undefined;
     const hint = el('new-session-hint'), create = el('new-session-create');
@@ -1013,7 +1014,9 @@
         preferred = resources.defaults(fresh, catalog.services, catalog.projects);
         previous = editing && originalThread ? resources.selected(originalThread.session, catalog.services, catalog.projects) : undefined;
         selected = keep || previous || draft || preferred;
-        if (automatic) {
+        // Explicit creation offers the available workspaces before binding a
+        // Session. Sending an existing draft never needs a second confirmation.
+        if (automatic && !showPicker && (sendFirstMessage || !catalog.projects.length)) {
           const missing = resources.indexCatalog(catalog).missing(selected);
           if (!missing.workspaces.length && !missing.services.length) {
             return {selection:selected, inherit:!draft};
@@ -1069,7 +1072,6 @@
           if (workspace === source) updateControls();
         }
         if (!current()) return;
-        // Only interrupt creation when the selection is stale or discovery failed.
         if (choice) return choice;
       }
       el('new-session-title').textContent = editing ?
@@ -1085,8 +1087,10 @@
       poll = setTimeout(refreshChoices, 5000);
       await closed;
       if (!current()) return;
-      if (sessionDialog.returnValue === 'manage' && !manage.hidden) desk.open('workspaces', undefined, {root:true});
-      if (sessionDialog.returnValue === 'create' && !create.disabled) return {selection:selected};
+      if (sessionDialog.returnValue === 'manage' && !manage.hidden)
+        desk.open('workspaces', undefined, {root:true, agentId:agent.id});
+      if (sessionDialog.returnValue === 'create' && !create.disabled)
+        return {selection:selected, inherit:!editing && !draft && resources.equal(selected, preferred)};
     } finally {
       // Refresh the visible names and availability even if the user cancelled.
       // Never apply unsaved checkbox changes to the conversation.
@@ -1100,14 +1104,14 @@
     }
   }
 
-  async function newChat(agentId = currentAgent(), sendFirstMessage = false) {
+  async function newChat(agentId = currentAgent(), {sendFirstMessage = false, showPicker = false} = {}) {
     drawer(false);
     if (!account) return showChat();
     if (!agentId) return showAgentForm();
     const agent = account.chatAgents.find(a => a.id === agentId);
     if (!agent || sessionDialog.open || workspace?.preparing || workspace?.creating) return;
     const before = navigationVersion;
-    const choice = await chooseProject(agent, sendFirstMessage);
+    const choice = await chooseProject(agent, {sendFirstMessage, showPicker});
     if (!choice || before !== navigationVersion) return;
     const version = ++navigationVersion;
     const fromDesk = !el('desk-panel').hidden && location.hash;
@@ -1639,7 +1643,7 @@
 
   async function send() {
     if (el('send').disabled) return;
-    if (!thread) { await newChat(workspace.agent.id, true); return; }
+    if (!thread) { await newChat(workspace.agent.id, {sendFirstMessage:true}); return; }
     const identity = account;
     const t = thread;
     const sid = t.session.id;

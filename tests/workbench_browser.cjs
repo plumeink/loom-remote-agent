@@ -36,9 +36,10 @@ function assertInheritsResources(request, id) {
   assert.ok(!('workspaces' in body));
   assert.ok(!('services' in body));
 }
-async function newChat(p, id) {
+async function newChat(p, id, {chooseWorkspace = false} = {}) {
   const created = p.waitForResponse(isSessionCreation);
   await clickNewChat(p, id);
+  if (chooseWorkspace) await p.locator('#new-session-create').click();
   const response = await created;
   assert.ok(response.ok());
   assertInheritsResources(response.request(), id);
@@ -1148,9 +1149,9 @@ async function sidebarCreation(p) {
     assert.equal(await prompt.inputValue(), draft);
     assert.equal((await read('sessions?agent_id=monitor')).length, priorCount);
 
-    // With a valid default and multiple available projects, + goes straight to the Session.
+    // Confirming the offered projects without changes still inherits the defaults.
     available = projects;
-    await newChat(p, 'monitor');
+    await newChat(p, 'monitor', {chooseWorkspace:true});
   } finally {
     await p.unroute(optionsURL);
     await p.unroute(targetURL);

@@ -14,6 +14,14 @@ from time import monotonic, sleep
 from urllib.request import Request, urlopen
 
 
+# The default server permits a terminal. Its filesystem instance is explicitly
+# read-only, and directory_info belongs to the workspace manager.
+SERVER_ACTIONS = {
+    "list_directory", "find_files", "search_content", "read_file", "view_image",
+    "exec_command", "write_stdin", "list_skills", "read_skill", "directory_info",
+}
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -180,7 +188,7 @@ if __name__ == "__main__":
         local = next(
             p for p in api("agents/assistant/workspaces") if p["alias"] == "local"
         )
-        assert len(local["actions"]) == 11
+        assert set(local["actions"]) == SERVER_ACTIONS, local["actions"]
         sid = api(
             "sessions",
             {
