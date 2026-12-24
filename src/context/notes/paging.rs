@@ -157,7 +157,7 @@ impl NoteStore {
                 || (opts.full && (opts.start_line.is_some() || opts.end_line.is_some())))
         {
             return Err(invalid(
-                "full and exact line ranges are separate from paged reads",
+                "Use note_ref with one mode: full=true alone, end_line with optional start_line, or a page with optional grep/limit and no full or end_line",
             ));
         }
         // Exact reads either deliver the entire requested range or return a cursor
@@ -210,6 +210,14 @@ impl NoteStore {
         if exact {
             result["truncated"] = json!(true);
             result["next_cursor"] = json!(state.encode());
+            // Never return a partial body as an exact read. Keep the recovery
+            // instruction optional so it cannot crowd out the usable cursor.
+            result["hint"] = json!(
+                "No body: use only note_ref and cursor=next_cursor for the first page, or note_ref and grep for matches[].snippet."
+            );
+            if !fits(&result) {
+                result.as_object_mut().unwrap().remove("hint");
+            }
             return fits(&result).then_some(result).ok_or_else(too_small);
         }
         loop {
@@ -350,6 +358,14 @@ mod tests {
         let over = read(json!({"start_line":100,"end_line":101}), 4).unwrap();
         assert_eq!(over["over_budget"], true);
         assert!(over["body"].is_null());
+        assert!(
+            over["hint"]
+                .as_str()
+                .unwrap()
+                .contains("cursor=next_cursor")
+        );
+        let mixed = read(json!({"full":true,"limit":5}), 65536).unwrap_err();
+        assert!(mixed.to_string().contains("full=true alone"));
         let a = read(json!({"cursor":over["next_cursor"]}), 4).unwrap();
         let b = read(json!({"cursor":a["next_cursor"]}), 4).unwrap();
         assert_eq!(a["body"], "100\n");

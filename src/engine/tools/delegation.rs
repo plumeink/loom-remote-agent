@@ -10,6 +10,9 @@ fn publish_member(
     tools: &mut Vec<Value>,
     local: &mut Value,
 ) -> Result<()> {
+    if crate::catalog::Catalog::direct_only(tool) {
+        return Ok(());
+    }
     let id = s(tool, "id")?;
     let alias = model_name(tool, id);
     let advertised_alias = (tool["source"] == "oi" || tool["direct"] == true) && alias != id;
@@ -84,8 +87,63 @@ async fn child(app: &App, w: &Work, call: &Value, e: &Envelope) -> Result<Value>
             return Ok(result);
         }
     }
+    if result["has_structured_content"] == true
+        && directory
+            .iter()
+            .any(|t| t["id"] == id && t["source"] == "oi")
+        && app
+            .catalog
+            .authorize(owner, false, agent, "read_note", &call["directory"])
+            .is_ok()
+    {
+        // Keep the persisted child small. Only the authorized program gets
+        // this extra projection; its return still goes through store_parts.
+        project_structured(app.notes.clone(), &entry, &mut result, app.cfg.note_budget).await;
+    }
     check()?;
     Ok(result)
+}
+
+// A delegated operation may need to filter a result too large for a model
+// message. Never follow arbitrary Note references from apps or other calls.
+async fn project_structured(
+    notes: std::sync::Arc<context::NoteStore>,
+    entry: &Value,
+    result: &mut Value,
+    max_bytes: usize,
+) {
+    let max_bytes = max_bytes.min(64 * 1024);
+    let (Some(session), Some(id), Some(size)) = (
+        entry["session_id"].as_str(),
+        entry["id"].as_str(),
+        result["size_bytes"].as_u64(),
+    ) else {
+        return;
+    };
+    if size > max_bytes as u64 || result.get("structuredContent").is_some() {
+        return;
+    }
+    let reference = format!("note:{session}:{}", context::tool_note_id(id, 0));
+    if result["note_ref"] != reference {
+        return;
+    }
+    let session = session.to_owned();
+    // A failed optional projection must not re-run the original operation.
+    let read = tokio::task::spawn_blocking(move || {
+        let text = notes
+            .read(&session, &reference, None, None, max_bytes)
+            .ok()?
+            .body?;
+        let mut value = serde_json::from_str::<Value>(&text).ok()?;
+        value
+            .get_mut("structuredContent")
+            .filter(|v| v.is_object())
+            .map(Value::take)
+    })
+    .await;
+    if let Ok(Some(data)) = read {
+        result["structuredContent"] = data;
+    }
 }
 
 pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> {
@@ -221,6 +279,41 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn delegated_program_can_filter_its_own_large_structured_receipt_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::engine::recovery_tests::open_app(temp.path(), "http://localhost");
+        let call =
+            json!({"session_id":"s","id":"child","tool_id":"catalog.list","entry":"program"});
+        let data = json!({"rows":[{"name":"example","value":"abc".repeat(4200)}]});
+        let raw =
+            json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data});
+        let saved = store_parts(&app, &call, raw.clone()).unwrap();
+        assert!(saved["note_ref"].is_string());
+        assert_eq!(saved["has_structured_content"], true);
+        assert_eq!(saved["size_bytes"], raw.to_string().len());
+        let mut projected = saved.clone();
+        for (entry, cap) in [
+            (json!({"session_id":"s","id":"other"}), 65536),
+            (json!({"session_id":"other","id":"child"}), 65536),
+            (call.clone(), 1024),
+        ] {
+            project_structured(app.notes.clone(), &entry, &mut projected, cap).await;
+            assert_eq!(projected, saved);
+        }
+        project_structured(app.notes.clone(), &call, &mut projected, 65536).await;
+        assert_eq!(projected["structuredContent"], data);
+        assert_eq!(projected["note_ref"], saved["note_ref"]);
+        assert!(projected.get("content").is_none());
+        assert_eq!(store_parts(&app, &call, raw).unwrap(), saved);
+        let bad = format!("{}a", saved["note_ref"].as_str().unwrap());
+        let err = referenced_note(&app, "owner", "s", &bad, Default::default(), 8192)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exact note_ref"));
+        assert!(!err.to_string().contains(&bad));
+    }
+
     #[test]
     fn only_checked_members_reach_oi_under_both_discovery_spellings() {
         let status = json!({
@@ -255,6 +348,20 @@ mod tests {
         }
         assert_eq!(program_tool_id(&dir, "ra-oi.loom-devops.deploy"), None);
         assert_eq!(native_tool_id(&dir, "loom-devops_status"), None);
+    }
+
+    #[test]
+    fn device_administration_is_top_level_only_under_both_names() {
+        let device = json!({"id":"device_apps","source":"builtin","direct":true});
+        let mut descriptors = vec![];
+        let mut local = json!({});
+        publish_member(&device, None, &mut descriptors, &mut local).unwrap();
+        assert!(descriptors.is_empty());
+        let dir = [device];
+        for name in ["device_apps", "device_uapps"] {
+            assert_eq!(program_tool_id(&dir, name), None);
+        }
+        assert_eq!(native_tool_id(&dir, "device_uapps"), Some("device_apps"));
     }
 
     #[test]

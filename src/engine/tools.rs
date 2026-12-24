@@ -61,10 +61,14 @@ impl<'a> Offer<'a> {
 }
 
 fn program_tool_id<'a>(dir: &'a [Value], name: &str) -> Option<&'a str> {
-    dir.iter()
+    let members = dir
+        .iter()
+        .filter(|t| !crate::catalog::Catalog::direct_only(t));
+    members
+        .clone()
         .find_map(|tool| tool["id"].as_str().filter(|id| *id == name))
         .or_else(|| {
-            dir.iter()
+            members
                 .filter(|tool| tool["direct"] == true || tool["source"] == "oi")
                 .find_map(|tool| {
                     let id = tool["id"].as_str()?;
@@ -158,7 +162,13 @@ async fn referenced_note(
     let budget = app.cfg.note_budget;
     // A literal search can scan the whole file even when it returns a single short snippet.
     Ok(tokio::task::spawn_blocking(move || {
-        notes.read_tool_bounded(&source, &reference, &options, budget, wire_budget)
+        let result = notes.read_tool_bounded(&source, &reference, &options, budget, wire_budget);
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+                e.kind(), "Note not found. Copy the exact note_ref from the tool result or use search_notes to retrieve it.",
+            )),
+            result => result,
+        }
     })
     .await??)
 }
@@ -252,6 +262,12 @@ fn retain_session_choices(tools: &mut Vec<Value>, session: &Value) {
     });
 }
 
+fn result_budget(w: &Work, call: &Value) -> usize {
+    let batch = call["batch_size"].as_u64().unwrap_or(1).max(1) as usize;
+    let allowance = context::context_limit(&w.run["agent_snapshot"]) as usize / 8 / batch;
+    allowance.saturating_sub("Stored tool result: ".len())
+}
+
 fn search(app: &App, w: &Work, directory: &[Value], call: &Value) -> Result<Value> {
     let current = app
         .db
@@ -281,7 +297,13 @@ fn search(app: &App, w: &Work, directory: &[Value], call: &Value) -> Result<Valu
                 });
             }
             retain_session_choices(tools, &current);
-            discovery::search(directory, tools, &call["arguments"])
+            discovery::search_page(
+                directory,
+                tools,
+                &call["arguments"],
+                app.cfg.note_threshold,
+                result_budget(w, call),
+            )
         });
     settle(app, w, call, value)
 }
@@ -525,9 +547,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                 let options: NoteReadOptions = serde_json::from_value(args.clone())?;
                 // Code Mode members share the originating provider batch.
                 let parent = call["parent_id"].as_str().map(|p| app.db.get(owner, "tool_call",p)).transpose()?;
-                let batch = parent.as_ref().unwrap_or(call)["batch_size"].as_u64().unwrap_or(1) as usize;
-                let allowance = context::context_limit(&w.run["agent_snapshot"]) as usize / 8 / batch;
-                let budget = allowance.saturating_sub("Stored tool result: ".len());
+                let budget = result_budget(w, parent.as_ref().unwrap_or(call));
                 referenced_note(app,owner,sid,s(args,"note_ref")?,options,budget).await
             }
             _=>{

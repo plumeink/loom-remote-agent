@@ -148,7 +148,7 @@ fn builtin(name: &str) -> Value {
     if name == "read_note" {
         return json!({
             "id":name, "source":"builtin", "direct":false, "requires_approval":false, "revision":"2",
-            "description":"Read a Note when its preview lacks needed details. Page (100 lines, 8 KiB), grep a literal (case-sensitive, 10 matches), or select lines through end_line inclusive. Continue with only note_ref and next_cursor as cursor. full=true requests the entire Note.",
+            "description":"Copy note_ref exactly. Default: body string (100 lines, 8 KiB). For large JSON prefer grep: literal matches[].snippet, not body. Continue with only note_ref and cursor=next_cursor. Use full=true alone or end_line with optional start_line. If over_budget, body is null: page or grep.",
             "input_schema":{"type":"object","required":["note_ref"],"additionalProperties":false,
                 "properties":{
                     "note_ref":{"type":"string"},
@@ -157,7 +157,7 @@ fn builtin(name: &str) -> Value {
                     "limit":{"type":"integer","minimum":1,"description":"Maximum lines or grep matches in a page."},
                     "grep":{"type":"string","minLength":1},
                     "cursor":{"type":"string","minLength":1},
-                    "full":{"type":"boolean"}
+                    "full":{"type":"boolean","description":"Use alone with note_ref. Omit for limit, grep, ranges or cursor."}
                 }}
         });
     }

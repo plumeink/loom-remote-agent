@@ -40,7 +40,7 @@ pub(super) fn descriptor(grants: &Value) -> Option<Value> {
     Some(json!({
         "id":NAME,"source":"builtin","direct":true,"requires_approval":false,
         "revision":sha(&json!([1,rules])),
-        "description":"Find or install a Registry app on an authorized device. search lists the available devices and matching packages. install by exact app name automatically starts it, publishes its approved actions and refreshes this Session in the same Run. Call install alone, only when requested. Continue with the returned tools after success. No shell, credentials or manual installation needed.",
+        "description":"Call directly outside Lua to find or install a Registry app on an authorized device. search lists devices and matching packages. install by exact app name starts it, publishes approved actions and refreshes this Session in the same Run. Call install alone, only when requested. Continue with the returned tools after success.",
         "input_schema":{"type":"object","additionalProperties":false,"required":["action"],
           "properties":{
             "action":{"type":"string","enum":["search","install"]},
@@ -52,6 +52,12 @@ pub(super) fn descriptor(grants: &Value) -> Option<Value> {
 }
 
 impl Catalog {
+    /// Device administration changes the calling Run's directory. It must
+    /// execute as a top-level Session call, never as an executor child.
+    pub(crate) fn direct_only(tool: &Value) -> bool {
+        tool["source"] == "builtin" && tool["id"] == NAME
+    }
+
     /// Resolve the official paired instance on use, never during prompt assembly.
     pub(crate) fn device_install_scope(&self, run: &Value) -> R<(String, Value)> {
         let owner = string(run, "owner")?;

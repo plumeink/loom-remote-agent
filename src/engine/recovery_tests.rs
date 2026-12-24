@@ -4,7 +4,7 @@ use axum::{Json, Router, routing::post};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Mutex};
 
-fn open_app(home: &Path, endpoint: &str) -> App {
+pub(super) fn open_app(home: &Path, endpoint: &str) -> App {
     let catalog = crate::catalog::Catalog::open(home).unwrap();
     let provider = Provider {
         base_url: endpoint.to_owned(),

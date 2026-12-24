@@ -319,7 +319,7 @@ fn validated_selection(
     );
     let receipt = json!({"installed":true,"host":review["host"],"app":artifact["name"],"version":artifact["version"],
         "service_id":review["service_id"],"service_revision":revision,"refresh":refresh,"tools":names,
-        "next":"Already selected and refreshed in this Run. Continue the user's task. Use search_tools for parameter schemas, then code_exec with tools.call using the returned names."});
+        "next":"Ready in this Run. Continue the user's task using the returned names. Inspect parameters with top-level search_tools if offered or tools.describe(name) inside code_exec. Use tools.call(name, args) in Lua."});
     Ok((selection, receipt))
 }
 

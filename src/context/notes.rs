@@ -1,4 +1,5 @@
 use chrono::{SecondsFormat, Utc};
+use loom_core::db::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,6 +46,10 @@ struct Header {
     description: String,
     created_at: String,
     line_count: usize,
+}
+
+pub(crate) fn tool_note_id(call: &str, part: usize) -> String {
+    format!("tool-{:x}-{part}", Sha256::digest(call.as_bytes()))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -151,10 +156,7 @@ impl NoteStore {
         if tool_call_id.trim().is_empty() {
             return Err(invalid("tool call ID is required"));
         }
-        let id = format!(
-            "tool-{:x}-{block_index}",
-            Sha256::digest(tool_call_id.as_bytes())
-        );
+        let id = tool_note_id(tool_call_id, block_index);
         self.write_once(session, &id, description, body)
     }
 
@@ -368,8 +370,22 @@ impl NoteStore {
             )
         })?;
         if crate::database::shared() {
-            let (meta,body)=crate::database::cluster()?.query_row("SELECT description,created_at,line_count,body FROM shared_notes WHERE session_id=? AND id=?",[session,component(id)?],
-                |row|Ok((Header{description:row.get(0)?,created_at:row.get(1)?,line_count:row.get(2)?},row.get::<_,String>(3)?))).map_err(io::Error::other)?;
+            let (meta, body) = crate::database::cluster()?
+                .query_row(
+                    "SELECT description,created_at,line_count,body FROM shared_notes WHERE session_id=? AND id=?",
+                    [session, component(id)?],
+                    |row| {
+                        let header = Header {
+                            description: row.get(0)?,
+                            created_at: row.get(1)?,
+                            line_count: row.get(2)?,
+                        };
+                        Ok((header, row.get::<_, String>(3)?))
+                    },
+                )
+                .optional()
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             let mut file = tempfile::tempfile()?;
             file.write_all(body.as_bytes())?;
             file.rewind()?;

@@ -45,6 +45,8 @@
 
 对低频工具可在定义中加 `"deferred":true,"toolset":"notes","toolset_description":"阅读与整理笔记"`。同一 Agent 获准的这类工具至多三项时直接展示全部签名。超过三项时，首轮默认展示常用工具和 `search_tools` 中的分组说明。分组模式下 `query` 必填。用 `{"query":"notes"}` 精确选择该组，或用 `{"query":"笔记"}` 跨组查找关键词，可用 `toolset` 限定搜索范围。默认及上限均为每页八项，使用 `offset` 翻页。普通 OI 未开启分组时默认每页五项。返回的宿主成员标明 `direct:true, available:"next_request"`，下一次模型请求即可按返回的 `name` 调用原函数。一个 Run 最多保留最近查出的八个延迟签名，下一 Run 重新开始。
 
+模型在顶层调用 `search_tools`，一次查询一个操作，多个词须同时命中。每页还受存储阈值和本批工具结果的传输预算限制。按返回的 `next_offset` 翻页，可避免跳过未交付的签名。单个签名已超限时仍完整保存为 Note。Lua 里用 `tools.search('关键词')`、`tools.describe('名称')` 查看获准的委派目录。目录不包含顶层搜索、刷新和设备安装入口。
+
 当用户明确写出一个工具 ID 时，宿主核对发言人、原话和工具用途后，可在事件的 `host_context.discovery_hint` 中填入该 ID。例如 One 只为本人点名的只读工具提名，用户写“用 obsidian.search_notes 查一次”，首轮即可带上该工具的签名。RA 只接受 Run 首轮单条 `source=user` 输入，要求 `content` 为不超过 16 KiB 的文本，若有对象型 `payload` 则其 `text` 须与原话相同。原话中须唯一完整命中本轮目录里的该 ID，且工具来自宿主、可直接调用、已设为延迟展示并通过当前授权复核。显式提到 `search_tools`、分支、转交、合流、进度或收尾请求均不走此路径。历史消息、工具回执与宿主补充材料不参与匹配。
 
 提名字段不进入模型的宿主快照正文。签名只随首个推理请求展示，不写入 Run 的搜索结果或后续 Session。模型自行决定是否调用。执行和恢复时按实际获采纳的模型请求核对延迟工具的原生函数名，派发前仍复核授权和修订。若后面还需要同一工具，照常调用 `search_tools`。
@@ -237,6 +239,10 @@ Code Mode 的 Lua 执行环境由 OI 提供。压缩设计可对照[归档中的
 | 正文检索 | `grep` 指定区分大小写的单行字面文本，关键词最多 512 个 UTF-8 字节且须能放入本页。宿主从 `start_line` 起扫描正文，按出现顺序返回 `matches`。此时 `limit` 表示最大命中数，默认 10，每页最多 100 个命中。每个非重叠命中返回所在正文行 `line`、行内 UTF-8 字节列 `column_bytes`（均从 1 起）及命中附近的 `snippet`。单行内可以有多个命中，超长行也只返回附近文本。一页片段共用同一字节预算。没有命中时返回空列表。 |
 | 续页 | 阅读和检索均返回 `truncated` 与 `next_cursor`。有下一页时仅传原 `note_ref` 和不透明的 `cursor`，沿用原模式、关键词及页大小。结束时 `truncated` 为 `false`，`next_cursor` 为 `null`。共享同一 HOME 的新 worker 可以继续读取；每次调用仍检查调用方对该 Note 的访问权。 |
 | 精确读取 | `full: true` 读取全文；`end_line` 配合可选的 `start_line` 读取首尾均包含的完整行区间，省略起始行时从第 1 行起。这两种请求各自独立，均受宿主 `LOOM_NOTE_READ_BUDGET` 约束（默认 64 KiB）。超限时返回 `over_budget: true`、`body: null`、`size_bytes`、正文 `line_count` 及 `next_cursor`，调用方可用该游标改为分页读取。 |
+
+在 Lua 里，`read_note` 的 `full=true` 只能和 `note_ref` 一起使用。收到 `over_budget=true` 时用游标分页，或传入原始引用和 `grep`，从 `matches[i].snippet` 读取命中。先用 `type` 检查返回值，JSON 的空值在 Lua 中可能是真值。引用必须精确匹配，拼错时可用 `search_notes` 找回。
+
+当 OI 子调用经 RA 返回且原始 JSON 已保存为 Note 时，RA 只向有结果共享权限和 `read_note` 权限的委派程序提供本次调用自身的 `structuredContent` 对象，原始大小上限为 64 KiB 与宿主读取预算中的较小值。按 Session、子调用和内容块核对来源。Lua 可以直接筛选字段再返回。超出上限或无法取回时保留原引用，不重跑子调用。原回执及模型上下文的预算保持不变。
 
 自动保存按工具结果的内容块处理。宿主接纳超出存储阈值的文本结果时，流式保存完整正文，取工具名、作业号和状态等已知信息生成可检索的描述。分块返回的结果保持原有顺序和类型，图片、二进制附件沿用已有产物读取入口。若上游只交付了部分日志，描述及预览应标明已留存的范围。正文可读后，宿主在提交原 ToolCall 结果时一并固定内容块与 `note_ref` 的关联，并登记待发布的结果 Event。相同回执重投或换 worker 恢复时复用该引用。自动保存属于接收结果的步骤，无需模型另调 `write_note`。
 
