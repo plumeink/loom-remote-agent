@@ -84,8 +84,7 @@ impl Catalog {
                     "description",
                     "instructions.self",
                     "tools",
-                    "default_workspaces",
-                    "default_services",
+                    "default_selection",
                     "extensions",
                 ]
             });

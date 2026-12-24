@@ -296,7 +296,7 @@ fn environment<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
             .or_else(|| tool["binding"]["host"].as_str());
         let entry = targets.entry(target).or_insert_with(|| {
             let mut row =
-                json!({"target":target,"kind":if is_workspace {"workspace"} else {"service"}});
+                json!({"target":target,"kind":if is_workspace {"workspace"} else {"app"}});
             if let Some(h) = host {
                 row["host"] = json!(h);
             }

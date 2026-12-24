@@ -50,15 +50,8 @@ fn route(method: &str, rest: &[&str], body: &Value) -> Result<(String, bool), Ap
             {
                 return Err(bad("不能改写当前设备、连接或授权对象。"));
             }
-            if let Some(publish) = body.get("publish")
-                && (*action != "plan_install"
-                    || publish != true
-                    || !body["instance"].is_object()
-                    || !body["source"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("app/")))
-            {
-                return Err(bad("请在安装预览中选择要启动并授权的应用实例。"));
+            if body.get("publish").is_some() {
+                return Err(bad("应用实例启动后自动发布，请单独选择授权范围。"));
             }
             // A modification must refer to a release the operator actually saw.
             // OIS validates the argument schema and OIC binds an install to its plan.
@@ -220,31 +213,37 @@ fn project_result(value: &Value) -> ApiResult {
 
 // A process being registered says nothing about whether this Agent can call
 // it. Match the local projection against the selected Agent's *live* grants.
-fn visible_to_agent(services: &Value, connection: &str, channel: &str, instance: &Value) -> bool {
-    let Some(name) = instance["service"]["name"].as_str() else {
+fn visible_to_agent(
+    capabilities: &Value,
+    connection: &str,
+    channel: &str,
+    instance: &Value,
+) -> bool {
+    let Some(name) = instance["exports"]["instance_ref"].as_str() else {
         return false;
     };
     let Some(id) = instance["instance_id"].as_str() else {
         return false;
     };
     instance["ready"] == true
-        && services.as_array().is_some_and(|rows| {
+        && capabilities.as_array().is_some_and(|rows| {
             rows.iter().any(|s| {
-                s["kind"] == "device-app"
+                s["kind"] == "app"
                     && s["instance"] == connection
-                    && s["host"] == channel
-                    && s["service"] == name
-                    && s["device_instance"] == id
-                    && s["members"].as_array().is_some_and(|m| !m.is_empty())
+                    && s["channel"] == channel
+                    && s["instance_ref"] == name
+                    && s["name"] == id
+                    && s["ready"] == true
+                    && s["actions"].as_array().is_some_and(|m| !m.is_empty())
             })
         })
 }
 
 fn project_instance(row: &Value, item: &mut Value) {
-    if row["service"]["name"].is_string() {
-        item["service"] = projection(&row["service"], &["name", "actions"]);
-        if row["device_service"] == true {
-            item["device_service"] = json!(true);
+    if row["exports"]["instance_ref"].is_string() {
+        item["exports"] = projection(&row["exports"], &["instance_ref", "actions"]);
+        if row["device_app"] == true {
+            item["device_app"] = json!(true);
         }
     }
 }
@@ -288,16 +287,16 @@ async fn reconcile_device(
                 continue;
             }
         }
-        let Ok(services) = app.catalog.services_for(owner, false, agent) else {
+        let Ok(capabilities) = app.catalog.capabilities_for(owner, false, agent, false) else {
             if changed { continue } else { return }
         };
         let mut published = false;
         let mut pending = false;
         let mut check = |row: &mut Value| {
-            if row["device_service"] != true {
+            if row["device_app"] != true {
                 return;
             }
-            let granted = visible_to_agent(&services, connection, channel, row);
+            let granted = visible_to_agent(&capabilities, connection, channel, row);
             row["agent_available"] = json!(granted);
             if row["ready"] == true && row["bundle"].as_str().is_none_or(str::is_empty) {
                 published |= granted;
@@ -316,12 +315,12 @@ async fn reconcile_device(
             return;
         }
         if matches!(*action, "stop_instance" | "remove_instance") {
-            pending = services.as_array().is_some_and(|rows| {
+            pending = capabilities.as_array().is_some_and(|rows| {
                 rows.iter().any(|s| {
-                    s["kind"] == "device-app"
+                    s["kind"] == "app"
                         && s["instance"] == connection
-                        && s["host"] == *channel
-                        && s["device_instance"] == body["instance_id"]
+                        && s["channel"] == *channel
+                        && s["name"] == body["instance_id"]
                 })
             });
         }

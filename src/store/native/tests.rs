@@ -23,7 +23,6 @@ fn app(home: &Path) -> App {
         note_threshold: 4096,
         note_budget: 8192,
         notification_targets: vec![],
-        workspace_service: None,
     };
     App {
         db: Store::open(":memory:").unwrap(),
@@ -43,7 +42,7 @@ fn endpoint(id: &str) -> Endpoint {
 }
 
 fn body() -> Value {
-    json!({"service":"project","action":"write_file","expected_source":{
+    json!({"instance_ref":"project","action":"write_file","expected_source":{
         "channel":"server","app":"files","action":"write_file"
     },"arguments":{"path":"shared.md","text":"sample"}})
 }
@@ -85,7 +84,7 @@ fn workspace_subject_comes_from_the_run_and_stays_outside_tool_arguments() {
     let mut request = body();
     request["arguments"] = args.clone();
     let tool = json!({"binding":{"managed":{"directory_policy":{"mode":"per_subject","subject_kind":"session"}},
-        "service":"project","member":"write_file","source":request["expected_source"],"expected_revision":"rev"}});
+        "instance_ref":"project","member":"write_file","source":request["expected_source"],"expected_revision":"rev"}});
     let tracking = json!({"binding":tool["binding"],"idempotency_key":id});
     let request = Catalog::invocation(&tool, &args, &tracking);
     store
@@ -430,7 +429,7 @@ async fn same_name_local_receipts_are_audited_under_the_selected_targets_once() 
     let alias = "devops_status";
     let tool = |host: &str, id: &str| {
         json!({"id":id,"source":"oi","target":format!("{host}/devops"),"model_name":alias,"revision":"r1",
-        "binding":{"service":"loom-devops","member":"status","source":{"app":"devops","action":"status","channel":host}}})
+        "binding":{"instance_ref":"loom-devops","member":"status","source":{"app":"devops","action":"status","channel":host}}})
     };
     let a = tool("a", id);
     let b = tool("b", "west.loom-devops.status");
@@ -438,7 +437,7 @@ async fn same_name_local_receipts_are_audited_under_the_selected_targets_once() 
         "call_key":"parallel","tool_id":"code_exec","arguments":{"code":"return 1"},"directory":[a,b]
     })).unwrap();
     let pid = call["id"].as_str().unwrap();
-    let target = |tool: &Value| json!({"service":"loom-devops","action":"status","expected_source":tool["binding"]["source"]});
+    let target = |tool: &Value| json!({"instance_ref":"loom-devops","action":"status","expected_source":tool["binding"]["source"]});
     let mut command = body();
     command["local_bindings"] = json!({(alias):{"selector":"target","required":true,"choices":{"a/devops":target(&a),"b/devops":target(&b)}}});
     store
@@ -530,12 +529,12 @@ fn dynamic_executor_requires_current_pairing_owner_and_agent_until_dispatch() {
     let settings = json!({"transport":"oi-http","ois_instance_id":"office-id","workspace_owner":"u","revision":"s1"});
     let source = json!({"channel":"server","app":"code-mode","action":"execute"});
     let raw = json!({"realm":"r","endpoint":"ois","peer":"ra","key":"test-only","redis_url":"redis://127.0.0.1/",
-        "executor":{"service":"runner","action":"run","expected_source":source,"agents":["other"]}});
+        "executor":{"instance_ref":"runner","action":"run","expected_source":source,"agents":["other"]}});
     let service = json!({"id":"runner","ready":true,"actions":[{"name":"run","source":source}]});
     let safe = prepare_binding(raw.clone(), &[service]).unwrap();
     assert!(safe["executor"].get("agents").is_none());
     assert!(prepare_binding(raw, &[]).unwrap().get("executor").is_none());
-    let ready = json!({"service":"runner","ready":true});
+    let ready = json!({"instance_ref":"runner","ready":true});
     let permitted = |owner: &str, agent: &str| matches!(store.executor(owner, agent), Ok(Some(_)));
     let publish = |binding: Option<Value>, service: Value| {
         store
@@ -636,7 +635,7 @@ fn dynamic_executor_requires_current_pairing_owner_and_agent_until_dispatch() {
     assert!(!permitted("u", "reader"));
     publish(
         Some(safe.clone()),
-        json!({"service":"runner","ready":false}),
+        json!({"instance_ref":"runner","ready":false}),
     );
     assert!(!permitted("u", "reader"));
     publish(Some(safe), ready);

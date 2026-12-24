@@ -27,7 +27,6 @@ pub(super) fn open_app(home: &Path, endpoint: &str) -> App {
         note_threshold: 16384,
         note_budget: 65536,
         notification_targets: Vec::new(),
-        workspace_service: None,
     };
     App {
         cfg: Arc::new(cfg),

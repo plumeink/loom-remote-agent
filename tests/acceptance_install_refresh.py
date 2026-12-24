@@ -14,28 +14,27 @@ HOST = "canfuu-windows"
 CHANNEL = "windows"
 MANAGER = "oic-" + HOST
 ACTION_NAMES = ["create_session", "open_tab"]
-SERVICE = {"name": "browser", "actions": ACTION_NAMES}
+EXPORTS = {"instance_ref": "browser", "actions": ACTION_NAMES}
 GITHUB = "https://github.com/"
 PLAN = {
     "plan_id": "p1",
     "host": HOST,
     "channel": CHANNEL,
     "packages": [{"name": "browser", "version": "1.0.0", "sha256": "a" * 64}],
-    "instances": [{"name": "browser", "package": "browser", "service": SERVICE}],
+    "instances": [{"name": "browser", "package": "browser", "exports": EXPORTS}],
 }
 PLAN_REQUEST = """return tools.call('oic_plan_install',{
   source='https://example.test/browser.zip',sha256='%s',
-  instance={name='browser'}, service={name='browser',actions={'create_session','open_tab'}}
+  instance={name='browser'}
 })""" % ("a" * 64)
 INSTALL = "return tools.call('oic_install_app',{plan_id='p1'})"
 BROWSE = """local cs=tools.call('browser_create_session',{})
 return tools.call('browser_open_tab',{session_id=cs.structuredContent.session_id,url='https://github.com/'})"""
 
 
-def service(name, app, actions):
+def app_instance(name, app, actions):
     return {
-        "id": name,
-        "host_id": HOST,
+        "id": name, "app": app, "host": HOST, "ready": True,
         "channel": CHANNEL,
         "actions": [
             {
@@ -53,6 +52,13 @@ def script(code):
 
 
 class InstallPeer(ManagedPeer):
+    def do_GET(self):
+        if self.path == "/api/v1/consumer/instances" and getattr(self.server, "hold", False):
+            self.server.hold = False
+            self.server.started.set()
+            self.server.release.wait(10)
+        super().do_GET()
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/chat/completions"):
@@ -88,8 +94,9 @@ class InstallPeer(ManagedPeer):
                     dict(i, ready=True, registered=True) for i in PLAN["instances"]
                 ],
             }
+            self.server.catalog = [row for row in self.server.catalog if row["id"] != "browser"]
             self.server.catalog.append(
-                service(
+                app_instance(
                     "browser",
                     self.server.browser_source,
                     ACTION_NAMES + ["delete_profile"],
@@ -99,7 +106,7 @@ class InstallPeer(ManagedPeer):
             result = {"session_id": "temporary-browser-session"}
         elif body["action"] == "open_tab":
             result = {"url": GITHUB, "tab_id": "tab-1"}
-        elif body["action"] in ("read_file_home", "read_file_other"):
+        elif body["action"] == "read_file":
             result = {"text": body["action"]}
         else:
             return self.reply({}, 422)
@@ -119,7 +126,7 @@ class InstallRefresh(unittest.TestCase):
             ("search_tools", {"query": "browser"}),
             script(BROWSE),
         ]
-        manager = service(MANAGER, "oic", ["plan_install", "install_app"])
+        manager = app_instance(MANAGER, "oic", ["plan_install", "install_app"])
         manager["metadata"] = {"capabilities": ["loom.oic.v1"]}
         peer.catalog = [managed("local", "r1", "home"), manager]
         threading.Thread(target=peer.serve_forever, daemon=True).start()
@@ -144,22 +151,31 @@ class InstallRefresh(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "missing local OIS")
             time.sleep(0.1)
         self.instance = projects[0]["instance"]
-        self.manager = f"{self.instance}.{MANAGER}"
-        self.browser = f"{self.instance}.browser"
-        app.api(
-            "PATCH",
-            "agents/primary",
-            {
-                "grants": {"toolsets": [self.manager]},
-                "tools": [{"toolset": self.manager}],
-                "default_services": [],
-            },
-            "admin-token",
-        )
+        self.admit()
         self.other = app.api("POST", "sessions", {"agent_id": "primary"})["id"]
-        self.sid = app.api(
-            "POST", "sessions", {"agent_id": "primary", "services": [self.manager]}
-        )["id"]
+        self.sid = app.api("POST", "sessions", {
+            "agent_id": "primary", "selection": [self.manager]
+        })["id"]
+
+    def choices(self):
+        rows = self.app.api("GET", "agents/primary/capabilities?all=true", token="admin-token")
+        return {row["instance_ref"]: {"ref": row["ref"]} for row in rows}
+
+    def admit(self):
+        choices = self.choices()
+        self.manager = choices[MANAGER]
+        self.home = choices["project-local-home"]
+        if "browser" in choices:
+            choices["browser"]["actions"] = ACTION_NAMES
+        return self.app.api("PATCH", "agents/primary", {
+            "allowed_selection": list(choices.values()), "default_selection": []
+        }, "admin-token")["allowed_selection"]
+
+    def select(self, sid, choices):
+        path = "sessions/" + sid
+        revision = self.app.api("GET", path)["revision"]
+        self.app.api("PATCH", path, {"selection": choices, "expected_revision": revision})
+        return "refresh_context", {"scopes": ["tools"]}
 
     def review(self, allow=True, change=None):
         app = self.app
@@ -225,25 +241,45 @@ class InstallRefresh(unittest.TestCase):
             "browser_open_tab", self.peer.models[-2]["messages"][-1]["content"]
         )
         a = self.app.api("GET", "agents/primary")
-        self.assertEqual(
-            set(a["grants"]["tools"]), {self.browser + "." + k for k in ACTION_NAMES}
-        )
-        self.assertEqual(a["default_services"], [])
-        self.assertEqual(self.app.api("GET", "sessions/" + self.other)["services"], [])
-        self.assertIn(
-            self.browser, self.app.api("GET", "sessions/" + self.sid)["services"]
-        )
+        browser = dict(self.choices()["browser"], actions=ACTION_NAMES)
+        self.assertIn(browser, a["allowed_selection"])
+        self.assertEqual(a["default_selection"], [])
+        self.assertEqual(self.app.api("GET", "sessions/" + self.other)["selection"], [])
+        self.assertIn(browser, self.app.api("GET", "sessions/" + self.sid)["selection"])
+
+    def test_run_refresh_joins_newer_catalog_publication(self):
+        self.app.api("PATCH", "settings/" + self.instance, {"auto_sync_instances": False}, "admin-token")
+        refresh = "plugins/" + self.instance + "/refresh"
+        self.app.api("POST", refresh, {}, "admin-token")
+        self.peer.started = threading.Event()
+        self.peer.release = threading.Event()
+
+        def refresh_run():
+            self.peer.hold = True
+            return "refresh_context", {"scopes": ["tools"]}
+
+        self.peer.steps = [refresh_run, ("search_tools", {"query": "plan_install"})]
+        rid = self.app.send(self.sid, "refresh while polling")["run_id"]
+        try:
+            self.assertTrue(self.peer.started.wait(10))
+            state = self.app.api("POST", refresh, {}, "admin-token")
+            self.assertTrue(state["healthy"])
+        finally:
+            self.peer.release.set()
+        self.assertEqual(self.app.wait(rid, timeout=15)["status"], "completed")
+        refreshed, searched = self.app.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual(refreshed["status"], "completed", refreshed.get("error"))
+        self.assertEqual(searched["result"]["items"][0]["name"], "oic_plan_install")
 
     def test_first_and_last_oi_selection_keep_native_schemas_and_search(self):
-        def select(services):
-            self.app.api("PATCH", "sessions/" + self.other, {"services": services})
-            return "refresh_context", {"scopes": ["tools"]}
+        def select(choices):
+            return self.select(self.other, choices)
 
         find = ("search_tools", {"query": "plan_install"})
         self.peer.steps = [
             find, lambda: select([self.manager]), find, lambda: select([]), find
         ]
-        rid = self.app.send(self.other, "refresh the first selected service")["run_id"]
+        rid = self.app.send(self.other, "refresh the first selected App")["run_id"]
         run = self.app.wait(rid, timeout=15)
         self.assertEqual(run["status"], "completed", run.get("error"))
         before, refresh, after, remove, empty = self.app.api("GET", f"runs/{rid}/tool-calls")
@@ -272,15 +308,14 @@ class InstallRefresh(unittest.TestCase):
                     self.assertEqual(current, original)
 
     def test_reselect_workspace_preserves_only_still_authorized_direct_tools(self):
-        home = {"instance": self.instance, "workspace_ref": "home"}
+        home = self.home
         sid = self.app.api(
-            "POST", "sessions", {"agent_id": "primary", "workspace": home}
+            "POST", "sessions", {"agent_id": "primary", "selection": [home]}
         )["id"]
         read = ("read_file", {"path": "file.txt"})
 
         def select(workspaces):
-            self.app.api("PATCH", "sessions/" + sid, {"workspaces": workspaces})
-            return "refresh_context", {"scopes": ["tools"]}
+            return self.select(sid, workspaces)
 
         def restrict():
             self.app.api(
@@ -307,7 +342,7 @@ class InstallRefresh(unittest.TestCase):
             ],
             [(c["tool_id"], c.get("error")) for c in calls],
         )
-        self.assertEqual([c["action"] for c in self.peer.calls], ["read_file_home"])
+        self.assertEqual([c["instance_ref"] for c in self.peer.calls], ["project-local-home"])
         self.assertFalse(calls[-1]["result"]["items"][0]["direct"])
         initial = self.peer.models[0]["tools"]
         self.assertIn("read_file", {t["function"]["name"] for t in initial})
@@ -319,13 +354,13 @@ class InstallRefresh(unittest.TestCase):
     def test_refresh_adds_a_direct_target_and_prevents_implicit_retargeting(self):
         self.peer.catalog.append(managed("desk", "r1", "other"))
         self.app.api("POST", f"plugins/{self.instance}/refresh", {}, "admin-token")
-        home = {"instance": self.instance, "workspace_ref": "home"}
-        other = {"instance": self.instance, "workspace_ref": "other"}
-        sid = self.app.api("POST", "sessions", {"agent_id": "primary", "workspace": home})["id"]
+        home = self.home
+        self.admit()
+        other = self.choices()["project-desk-other"]
+        sid = self.app.api("POST", "sessions", {"agent_id": "primary", "selection": [home]})["id"]
 
         def select(choices):
-            self.app.api("PATCH", "sessions/" + sid, {"workspaces": choices})
-            return "refresh_context", {"scopes": ["tools"]}
+            return self.select(sid, choices)
 
         self.peer.steps = [
             ("read_file", {"path": "x"}),
@@ -345,8 +380,8 @@ class InstallRefresh(unittest.TestCase):
             "completed", "completed", "failed", "completed",
             "completed", "failed", "failed", "completed",
         ])
-        self.assertEqual([c["action"] for c in self.peer.calls],
-                         ["read_file_home", "read_file_other", "read_file_other"])
+        self.assertEqual([c["instance_ref"] for c in self.peer.calls],
+                         ["project-local-home", "project-desk-other", "project-desk-other"])
         self.assertTrue(all(c["arguments"] == {"path": "x"} for c in self.peer.calls))
         for round_index, targets in [(2, ["desk/other", "local/home"]), (5, ["desk/other"])]:
             schemas = [f["function"]["parameters"] for f in self.peer.models[round_index]["tools"]
@@ -357,11 +392,9 @@ class InstallRefresh(unittest.TestCase):
 
     def test_pre_authorized_install_does_not_expand_user_access(self):
         self.peer.steps[2] = ("refresh_context", {"scopes": ["tools"]})
-        grants = {
-            "toolsets": [self.manager],
-            "tools": [self.browser + "." + k for k in ACTION_NAMES],
-        }
-        self.app.api("PATCH", "agents/primary", {"grants": grants}, "admin-token")
+        self.peer.catalog.append(app_instance("browser", "browser", ACTION_NAMES + ["delete_profile"]))
+        self.app.api("POST", f"plugins/{self.instance}/refresh", {}, "admin-token")
+        granted = self.admit()
         rid = self.app.send(self.sid, "install Browser")["run_id"]
         run = self.app.wait(rid, ("waiting", "failed", "completed"), timeout=15)
         self.assertEqual(run["status"], "completed", run.get("error"))
@@ -372,8 +405,8 @@ class InstallRefresh(unittest.TestCase):
             [r["action"] for r in self.peer.calls],
             ["plan_install", "install_app", "create_session", "open_tab"],
         )
-        self.assertEqual(self.app.api("GET", "sessions/" + self.other)["services"], [])
-        self.assertEqual(self.app.api("GET", "agents/primary")["grants"], grants)
+        self.assertEqual(self.app.api("GET", "sessions/" + self.other)["selection"], [])
+        self.assertEqual(self.app.api("GET", "agents/primary")["allowed_selection"], granted)
 
     def test_changed_agent_invalidates_old_approval(self):
         self.review(
@@ -382,18 +415,14 @@ class InstallRefresh(unittest.TestCase):
             )
         )
         self.assertEqual([r["action"] for r in self.peer.calls], ["plan_install"])
-        self.assertNotIn(
-            self.browser, self.app.api("GET", "sessions/" + self.sid)["services"]
-        )
+        self.assertEqual(self.app.api("GET", "sessions/" + self.sid)["selection"], [self.manager])
 
     def test_substituted_instance_never_activated(self):
         self.peer.browser_source = "other-instance"
         _, calls = self.review()
         install = next(c for c in calls if c["tool_id"].endswith(".install_app"))
         self.assertEqual(install["install_access"]["state"], "not_selected")
-        self.assertNotIn(
-            self.browser, self.app.api("GET", "sessions/" + self.sid)["services"]
-        )
+        self.assertEqual(self.app.api("GET", "sessions/" + self.sid)["selection"], [self.manager])
         self.assertEqual(
             [req["action"] for req in self.peer.calls], ["plan_install", "install_app"]
         )
@@ -401,9 +430,7 @@ class InstallRefresh(unittest.TestCase):
     def test_deny_never_installs(self):
         self.review(allow=False)
         self.assertEqual([req["action"] for req in self.peer.calls], ["plan_install"])
-        self.assertNotIn(
-            self.browser, self.app.api("GET", "sessions/" + self.sid)["services"]
-        )
+        self.assertEqual(self.app.api("GET", "sessions/" + self.sid)["selection"], [self.manager])
 
 
 if __name__ == "__main__":

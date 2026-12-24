@@ -63,6 +63,10 @@ async fn child(app: &App, w: &Work, call: &Value, e: &Envelope) -> Result<Value>
             .authorize(owner, false, agent, id, &call["directory"])
             .map_err(anyhow::Error::msg)?;
         if tool["source"] == "oi" {
+            let current = app.db.get(owner, "session", s(&w.run, "session_id")?)?;
+            if !super::selected_in_session(&tool, &current) {
+                bail!("forbidden: capability no longer selected in this session")
+            }
             if tool["binding"]["source"]["app"] == "code-mode"
                 && tool["binding"]["source"]["action"] == "execute"
             {
@@ -188,10 +192,12 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                 // leaves RA. Never pass the Run directory or execution bindings.
                 let agent = s(&w.run, "agent_id")?;
                 let mut local_by_id = std::collections::BTreeMap::new();
-                let live = app
+                let mut live = app
                     .catalog
                     .delegation_directory(owner, agent, &call["directory"])
                     .map_err(anyhow::Error::msg)?;
+                let current = app.db.get(owner, "session", s(&w.run, "session_id")?)?;
+                super::retain_session_choices(&mut live, &current);
                 let mut routes = std::collections::BTreeMap::new();
                 let mut available = Vec::new();
                 for t in &live {
@@ -206,8 +212,8 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                             s(t, "instance")?,
                             s(t, "settings_revision")?,
                             binding["transport"].as_str(),
-                            binding["service_peer"].as_str(),
-                            binding["service"].as_str(),
+                            binding["instance_peer"].as_str(),
+                            binding["instance_ref"].as_str(),
                         );
                         let Some((from, dest)) = routes
                             .entry(scope)
@@ -220,7 +226,7 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                         }
                         if *from == instance && config.local_dispatch(t) {
                             let mut local_action = json!({
-                                "service":binding["service"], "action":binding["member"],
+                                "instance_ref":binding["instance_ref"], "action":binding["member"],
                                 "expected_source":binding["source"]
                             });
                             if let Some(rev) =
@@ -338,14 +344,14 @@ mod tests {
                 "target":format!("{host}/browser"),"binding":{"secret":"private"},
                 "input_schema":{"type":"object","properties":{}}}),
             );
-            local_by_id.insert(id, json!({"service":host}));
+            local_by_id.insert(id, json!({"instance_ref":host}));
             let (descriptors, local) = publish(&available, &local_by_id);
             assert_eq!(descriptors.len(), 1);
             assert_eq!(descriptors[0]["name"], "browser_navigate");
             assert!(!json!(descriptors).to_string().contains("private"));
             assert_eq!(local["browser_navigate"]["required"], host == "lab");
             assert_eq!(
-                local["browser_navigate"]["choices"][format!("{host}/browser")]["service"],
+                local["browser_navigate"]["choices"][format!("{host}/browser")]["instance_ref"],
                 host
             );
         }
@@ -354,7 +360,7 @@ mod tests {
         assert_eq!(local["browser_navigate"]["forward"], json!(["pc/browser"]));
         assert_eq!(
             local["browser_navigate"]["choices"],
-            json!({"lab/browser":{"service":"lab"}})
+            json!({"lab/browser":{"instance_ref":"lab"}})
         );
         local_by_id.clear();
         assert_eq!(publish(&available, &local_by_id).1, json!({}));

@@ -69,30 +69,6 @@ fn pending(id: &str) -> Value {
     json!({"waiting_for":[id]})
 }
 
-fn inject_workspace_session(
-    service: Option<&str>,
-    tool: &Value,
-    session_id: &str,
-    args: &mut Value,
-) -> Result<()> {
-    let Some(service) = service else {
-        return Ok(());
-    };
-    if tool["source"] != "oi"
-        || tool["binding"]["service"].as_str() != Some(service)
-        || tool
-            .pointer("/input_schema/properties/session_id")
-            .is_none()
-    {
-        return Ok(());
-    }
-    let arguments = args
-        .as_object_mut()
-        .context("workspace tool arguments must be an object")?;
-    arguments.insert("session_id".into(), json!(session_id));
-    Ok(())
-}
-
 async fn referenced_note(
     app: &App,
     owner: &str,
@@ -215,31 +191,32 @@ pub(super) async fn top(
     Ok((cid, output))
 }
 fn matches_workspace(tool: &Value, project: &Value) -> bool {
-    let binding = &tool["binding"];
-    let workspace = &binding["workspace"];
+    let workspace = &tool["binding"]["workspace"];
     tool["source"] == "oi"
-        && workspace.is_object()
-        && project["workspace_ref"].is_string()
-        && project["instance"].is_string()
+        && workspace["workspace_ref"].is_string()
+        && tool["capability_ref"].is_string()
+        && tool["capability_ref"] == project["capability_ref"]
         && workspace["instance"] == project["instance"]
-        && (workspace["workspace_ref"] == project["workspace_ref"]
-            || binding["managed"]["legacy_workspace_ref"] == project["workspace_ref"])
+        && workspace["workspace_ref"] == project["workspace_ref"]
+}
+
+fn selected_in_session(tool: &Value, session: &Value) -> bool {
+    tool["source"] != "oi"
+        || session["selection"].as_array().is_some_and(|choices| {
+            choices.iter().any(|item| {
+                item["ref"].is_string()
+                    && item["ref"] == tool["capability_ref"]
+                    && item.get("actions").is_none_or(|actions| {
+                        actions
+                            .as_array()
+                            .is_some_and(|ops| ops.contains(&tool["binding"]["member"]))
+                    })
+            })
+        })
 }
 
 fn retain_session_choices(tools: &mut Vec<Value>, session: &Value) {
-    let projects = crate::catalog::selectors(session);
-    let services = session["services"].as_array();
-    tools.retain(|tool| {
-        if tool["source"] != "oi" {
-            return true;
-        }
-        if tool["binding"]["workspace"].is_object() {
-            return projects
-                .iter()
-                .any(|project| matches_workspace(tool, project));
-        }
-        services.is_none_or(|selected| selected.contains(&tool["toolset"]))
-    });
+    tools.retain(|tool| selected_in_session(tool, session));
 }
 
 fn result_budget(w: &Work, call: &Value) -> usize {
@@ -359,15 +336,7 @@ async fn recover_member(app: &App, w: &Work, call: &Value) -> Result<Value> {
         if !app.db.renew(w, app.cfg.lease_seconds)? {
             return Err(crate::store::StoreError::StaleLease.into());
         }
-        let mut args = call["arguments"].clone();
-        if let Some(tool) = dir.iter().find(|tool| tool["id"] == call["tool_id"]) {
-            inject_workspace_session(
-                app.cfg.workspace_service.as_deref(),
-                tool,
-                s(&w.run, "session_id")?,
-                &mut args,
-            )?;
-        }
+        let args = call["arguments"].clone();
         let mut tracking = call["external_dispatch"].clone();
         if let Some(job) = call.get("job_id") {
             tracking["job_id"] = job.clone();
@@ -481,9 +450,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
         if call["entry"]=="direct" && tool["source"]=="oi" && tool["binding"]["workspace"].is_object() && tool["direct"]!=true {
             bail!("direct access to this workspace tool is disabled")
         }
-        let mut effective_args=call["arguments"].clone();
-        inject_workspace_session(app.cfg.workspace_service.as_deref(),&tool,sid,&mut effective_args)?;
-        let args=&effective_args;
+        let args=&call["arguments"];
         if let Some(schema)=tool.get("input_schema").filter(|s|s.is_object()){
             let validator=jsonschema::validator_for(schema).map_err(|e|anyhow!("invalid tool schema: {e}"))?;
             if let Err(error) = validator.validate(args) {
@@ -539,11 +506,11 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
                 }
                 let cid=s(call,"id")?;
                 let tracked=tool["effectful"]==true || tool["source"]=="mcp" || matches!(id,"plugins.install"|"plugins.set_enabled"|"settings.update");
-                let mut tracking=json!({"tool_call_id":cid,"idempotency_key":cid,"dispatched_at_ms":chrono::Utc::now().timestamp_millis(),"service":tool["connection_key"],"arguments":args,"recovery":tool["recovery"]});
+                let mut tracking=json!({"tool_call_id":cid,"idempotency_key":cid,"dispatched_at_ms":chrono::Utc::now().timestamp_millis(),"instance_ref":tool["connection_key"],"arguments":args,"recovery":tool["recovery"]});
                 if tool["source"] == "oi" {
                     tracking["binding"] = tool["binding"].clone();
                     tracking["binding_revision"] = tool["revision"].clone();
-                    tracking["service"] = tool["binding"]["service"].clone();
+                    tracking["instance_ref"] = tool["binding"]["instance_ref"].clone();
                 }
                 if tool["source"]=="oi" && let Some(config)=app.catalog.native_config(&tool).map_err(anyhow::Error::msg)?{
                     let body=crate::catalog::Catalog::invocation(&tool,args,&tracking);
@@ -580,7 +547,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             }
         }
     }.await;
-    // A verified installation atomically selects and refreshes the Service.
+    // A verified installation selects the exact instance and advances this Run.
     if id == "device_apps"
         && outcome
             .as_ref()
@@ -611,56 +578,21 @@ mod alias_tests {
     use super::*;
 
     #[test]
-    fn discovery_excludes_removed_workspace_even_when_service_is_selected() {
-        let workspace = json!({"source":"oi","toolset":"t","binding":{
-            "workspace":{"instance":"local","workspace_ref":"project"},
-            "managed":{"legacy_workspace_ref":"old-project"}
-        }});
-        let service = json!({"source":"oi","toolset":"t"});
-        let mut tools = vec![workspace.clone(), service.clone()];
+    fn discovery_drops_revoked_project_and_action_refs() {
+        let tools = vec![
+            json!({"source":"oi","capability_ref":"x","binding":{"member":"read"}}),
+            json!({"source":"oi","capability_ref":"x","binding":{"member":"write"}}),
+            json!({"source":"oi","capability_ref":"y","binding":{"member":"read"}}),
+            json!({"source":"builtin"}),
+        ];
+        let mut current = tools.clone();
         retain_session_choices(
-            &mut tools,
-            &json!({"workspaces":[
-            {"instance":"remote","workspace_ref":"project"}
-        ],"services":["t"]}),
+            &mut current,
+            &json!({"selection":[{"ref":"x","actions":["read"]}]}),
         );
-        assert_eq!(tools, vec![service]);
-        let mut tools = vec![workspace.clone()];
-        retain_session_choices(
-            &mut tools,
-            &json!({"workspaces":[
-            {"instance":"local","workspace_ref":"old-project"}
-        ],"services":[]}),
-        );
-        assert_eq!(tools, vec![workspace]);
-        retain_session_choices(&mut tools, &json!({"workspaces":[]}));
-        assert!(tools.is_empty());
-    }
-
-    #[test]
-    fn legacy_workspace_session_is_trusted_only_for_the_declared_oi_contract() {
-        let mut tool = json!({"source":"oi","binding":{"service":"workspace","workspace":{"workspace_ref":"project-a"}},
-            "input_schema":{"properties":{"session_id":{"type":"string"}}}});
-        let mut args = json!({"path":"README.md"});
-        inject_workspace_session(Some("workspace"), &tool, "current", &mut args).unwrap();
-        assert_eq!(args, json!({"session_id":"current","path":"README.md"}));
-        for (service, source, declared, expected) in [
-            (Some("workspace"), "oi", true, "current"),
-            (Some("workspace"), "oi", false, "caller"),
-            (Some("another"), "oi", true, "caller"),
-            (None, "oi", true, "caller"),
-            (Some("workspace"), "mcp", true, "caller"),
-        ] {
-            tool["source"] = json!(source);
-            tool["input_schema"]["properties"] = if declared {
-                json!({"session_id":{"type":"string"}})
-            } else {
-                json!({})
-            };
-            let mut args = json!({"session_id":"caller"});
-            inject_workspace_session(service, &tool, "current", &mut args).unwrap();
-            assert_eq!(args["session_id"], expected);
-        }
+        assert_eq!(current, vec![tools[0].clone(), tools[3].clone()]);
+        retain_session_choices(&mut current, &json!({"selection":[]}));
+        assert_eq!(current, vec![tools[3].clone()]);
     }
 
     #[test]

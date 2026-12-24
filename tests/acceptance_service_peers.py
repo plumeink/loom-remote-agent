@@ -28,7 +28,7 @@ class Peer(BaseHTTPRequestHandler):
             self.server.received.append(
                 (self.path, auth, self.headers.get("Loom-Expected-Instance"))
             )
-            if self.path != "/api/v1/consumer/services":
+            if self.path != "/api/v1/consumer/instances":
                 return self.send_error(404)
             who = auth.removeprefix("Bearer ")
             # Each principal sees all public names. The response must not be
@@ -40,9 +40,16 @@ class Peer(BaseHTTPRequestHandler):
             )
             result = {
                 "instance_id": "ois-main",
-                "services": [
+                "instances": [
                     {
                         "id": name,
+                        "host": "host",
+                        "channel": "host",
+                        "app": who + "-" + name,
+                        **({"revision":"v1", "metadata": {
+                            "workspace_id":"dev", "manager_ref":"manager",
+                            "capabilities":["loom.workspace.v1"], "alias":"dev",
+                        }} if name == "docker" else {}),
                         "ready": True,
                         "actions": [
                             {
@@ -68,7 +75,7 @@ class Peer(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-class ServicePeers(unittest.TestCase):
+class InstancePeers(unittest.TestCase):
     def setUp(self):
         self.s = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
         self.s.received = []
@@ -108,7 +115,7 @@ class ServicePeers(unittest.TestCase):
                 "consumer_token_env": "AUTH_" + alias,
             }
         peers["ois-main"]["executor"] = {
-            "service": "executor",
+            "instance_ref": "executor",
             "action": "execute",
             "expected_source": {
                 "channel": "host",
@@ -118,7 +125,7 @@ class ServicePeers(unittest.TestCase):
         }
         peers["ois-main"]["share_with_executor"] = ["work", "reader"]
         env["LOOM_OI_PEERS"] = json.dumps(peers)
-        env["LOOM_OI_SERVICE_PEERS"] = json.dumps({"ois-main": {"ra-oi": aliases}})
+        env["LOOM_OI_INSTANCE_PEERS"] = json.dumps({"ois-main": {"ra-oi": aliases}})
         self.ra = Instance(env)
         self.addCleanup(self.ra.__exit__, None, None, None)
         for name in ["ra-oi", "workspace-connection"]:
@@ -128,7 +135,7 @@ class ServicePeers(unittest.TestCase):
                 {
                     "id": name,
                     "package": "internal-tools",
-                    "version": "1.0.0",
+                    "version": "2.0.0",
                     "enabled": False,
                 },
             )
@@ -136,18 +143,8 @@ class ServicePeers(unittest.TestCase):
                 "base_url": self.url,
                 "transport": "oi-http",
                 "ois_instance_id": "ois-main",
-                "auto_sync_services": False,
+                "auto_sync_instances": False,
             }
-            if name == "ra-oi":
-                settings["workspaces"] = [
-                    {
-                        "workspace_ref": "dev",
-                        "service": "docker",
-                        "channel": "host",
-                        "host": "dev",
-                        "members": {"read_file": "read_file"},
-                    }
-                ]
             self.admin("PATCH", "settings/" + name, settings)
             self.admin("PATCH", "plugins/" + name, {"enabled": True})
             self.assertTrue(
@@ -178,25 +175,25 @@ class ServicePeers(unittest.TestCase):
             ("notes", "reader"),
         ]:
             binding = tools[f"ra-oi.{name}.read_file"]
-            self.assertEqual(binding["service_peer"], alias)
+            self.assertEqual(binding["instance_peer"], alias)
             self.assertEqual(binding["source"]["app"], f"{alias}-{name}")
         self.assertNotIn(
-            "service_peer", tools["workspace-connection.workspace.read_file"]
+            "instance_peer", tools["workspace-connection.workspace.read_file"]
         )
         self.assertCountEqual(
             self.s.received,
             [
-                ("/api/v1/consumer/services", "Bearer " + who, "ois-main")
+                ("/api/v1/consumer/instances", "Bearer " + who, "ois-main")
                 for who in ("base", "work", "manager", "reader")
             ],
         )
         self.s.denied.add(("manager", "manage"))
-        sets = self.admin("POST", "plugins/ra-oi/refresh", {})["services"]
+        sets = self.admin("POST", "plugins/ra-oi/refresh", {})["instances"]
         self.assertEqual(
-            {s["service"]: s["ready"] for s in sets},
+            {s["instance_ref"]: s["ready"] for s in sets},
             {"docker": True, "manage": False, "notes": True},
         )
-        for missing in ("AUTH_manager", "LOOM_OI_SERVICE_PEERS"):
+        for missing in ("AUTH_manager", "LOOM_OI_INSTANCE_PEERS"):
             self.ra.stop()
             self.ra.env.pop(missing)
             self.s.received.clear()
@@ -205,16 +202,11 @@ class ServicePeers(unittest.TestCase):
             self.assertNotIn("Bearer base", [row[1] for row in self.s.received])
 
     def test_scoped_native_route_and_code_mode_sharing(self):
-        sets = ["ra-oi.docker", "ra-oi.manage", "ra-oi.notes"]
-        self.admin(
-            "POST",
-            "agents",
-            {
-                "id": "reader",
-                "tools": [{"toolset": s} for s in sets],
-                "grants": {"toolsets": sets},
-            },
-        )
+        self.admin("POST", "agents", {"id":"reader"})
+        instances = self.admin("GET", "agents/reader/capabilities?all=true")
+        selected = [{"ref": row["ref"]} for row in instances if row["instance"] == "ra-oi"]
+        self.assertEqual(len(selected), 3)
+        self.admin("PATCH", "agents/reader", {"allowed_selection": selected})
 
         def dispatch(name, args):
             sid = self.ra.api(
@@ -222,8 +214,7 @@ class ServicePeers(unittest.TestCase):
                 "sessions",
                 {
                     "agent_id": "reader",
-                    "services": sets,
-                    "workspaces": [{"instance": "ra-oi", "workspace_ref": "dev"}],
+                    "selection": selected,
                 },
             )["id"]
             self.model.respond = lambda request: tool(name, args)
@@ -243,7 +234,7 @@ class ServicePeers(unittest.TestCase):
         dispatch("code_exec", {"code": "return true"})
         with closing(sqlite3.connect(self.ra.home / "state" / "loom.db")) as db:
             commands = {
-                json.loads(raw)["payload"]["service"]: route
+                json.loads(raw)["payload"]["instance_ref"]: route
                 for route, raw in db.execute("SELECT route,body FROM core_pending")
             }
             self.assertEqual(commands["docker"], "loom:qa:ra-work:ois:v1")
@@ -251,7 +242,7 @@ class ServicePeers(unittest.TestCase):
             program = next(
                 json.loads(raw)
                 for (raw,) in db.execute("SELECT body FROM core_pending")
-                if json.loads(raw)["payload"]["service"] == "executor"
+                if json.loads(raw)["payload"]["instance_ref"] == "executor"
             )
         names = {m["name"] for m in program["payload"]["tools"]}
         self.assertIn("read_file", names)

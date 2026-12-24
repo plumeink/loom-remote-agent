@@ -1,4 +1,3 @@
-/* Workspace and Service selections are separate, unordered sets of stable identifiers. */
 window.LoomWorkspaces = (() => {
   'use strict';
   const node = (tag, cls, text) => {
@@ -7,86 +6,30 @@ window.LoomWorkspaces = (() => {
     if (text) n.textContent = text;
     return n;
   };
-  const projectKey = p => JSON.stringify([p.instance, p.workspace_ref]);
-  const projectRef = ({instance, workspace_ref}) => ({instance, workspace_ref});
   const deviceLabel = host => /^host-[a-f0-9]{32}$/i.test(host) ? '设备 · ' + host.slice(-4) : '';
+  function describeDevice(element, project) {
+    if (deviceLabel(project.host)) element.title = [project.host, project.instance].filter(Boolean).join(' · ');
+  }
   const projectLabel = p => {
     const label = p.name || p.workspace_ref;
     const device = deviceLabel(p.host);
     if (device) return label + '（' + device + '）';
     return !p.host || p.host === label ? label : p.host + ' / ' + label;
   };
-  const projectTitle = p => deviceLabel(p.host) ? p.name || p.workspace_ref : projectLabel(p);
-  const projectNote = p => [p.host_name || deviceLabel(p.host) || p.instance, p.host_os,
-    p.target || (p.alias && !deviceLabel(p.alias) && p.alias)].filter(Boolean).join(' · ');
-  function describeDevice(element, project) {
-    if (deviceLabel(project.host)) element.title = [project.host, project.instance].filter(Boolean).join(' · ');
-  }
-  const serviceLabel = s => s.name || s.service || s.id;
   // History carries a small scope snapshot. Live calls can still be waiting
   // for dispatch, in which case the binding lives in the frozen directory.
-  function toolLabel(call, projects = []) {
+  function toolLabel(call) {
     const id = call.tool_id;
     if (!id) return call.tool_call_id ? '工具调用 ' + call.tool_call_id.slice(-6) : '工具';
     const row = call.directory?.find(t => t.id === id);
     const binding = call.binding || row?.binding;
-    const scope = row?.target || call.tool_scope || binding?.workspace?.alias || binding?.service;
+    const scope = row?.target || call.tool_scope || binding?.workspace?.alias || binding?.instance_ref;
     const dot = id.lastIndexOf('.');
     const member = id.slice(dot + 1);
     if (scope) return scope + ' · ' + (row?.model_name || member);
     if (dot === id.indexOf('.')) return id;
-    const set = id.slice(0, dot);
-    // A Service can be shared. Never guess the workspace from the active selection.
-    const matches = projects.filter(p => p.instance + '.' + p.service === set && p.actions?.includes(member));
-    const target = matches.length === 1 && (matches[0].target || matches[0].alias);
-    return target ? target + ' · ' + member : member;
+    return member;
   }
-  const defaultServices = services => services.filter(s => s.kind === 'ordinary' || s.kind === 'device-app').map(s => s.id);
-  const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.kind === 'device-app' && '设备应用', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
-
-  // Only accept an unambiguous alias announced by the same OIS. In particular,
-  // a display name, directory, Host or new project using an old name isn't an alias.
-  function resolved(refs, projects = []) {
-    if (!refs.length) return [];
-    const current = new Set(projects.map(projectKey));
-    const aliases = new Map();
-    for (const p of projects) if (p.legacy_workspace_ref) {
-      const key = projectKey({instance:p.instance, workspace_ref:p.legacy_workspace_ref});
-      aliases.set(key, aliases.has(key) ? null : p);
-    }
-    return refs.map(p => projectRef(current.has(projectKey(p)) ? p : aliases.get(projectKey(p)) || p));
-  }
-  function defaults(agent, services, projects) {
-    return {
-      workspaces: resolved(agent.default_workspaces ?? (agent.default_workspace ? [agent.default_workspace] : []), projects),
-      services: agent.default_services ?? defaultServices(services),
-    };
-  }
-  function selected(session, services, projects) {
-    return {
-      workspaces: resolved(session.workspaces ?? (session.workspace ? [session.workspace] : []), projects),
-      services: session.services ?? defaultServices(services),
-    };
-  }
-  function changes(a, b) {
-    const same = (x, y) => JSON.stringify([...x].sort()) === JSON.stringify([...y].sort());
-    const patch = {};
-    if (!same(a.workspaces.map(projectKey), b.workspaces.map(projectKey))) patch.workspaces = b.workspaces;
-    if (!same(a.services, b.services)) patch.services = b.services;
-    return patch;
-  }
-  const equal = (a, b) => !Object.keys(changes(a, b)).length;
-
-  function indexCatalog(catalog) {
-    const projects = new Map(catalog.projects.map(p => [projectKey(p), p]));
-    const services = new Map(catalog.services.map(s => [s.id, s]));
-    const missing = selection => ({
-      workspaces: selection.workspaces.filter(p => !projects.has(projectKey(p))),
-      services: selection.services.filter(id => !services.has(id)),
-    });
-    return {projects, services, missing};
-  }
-
   function option(label, note, value, checked, update) {
     const row = node('label', 'ws-choice');
     const input = node('input');
@@ -100,334 +43,290 @@ window.LoomWorkspaces = (() => {
     row.append(input, copy);
     return row;
   }
-  function section(title) {
-    const box = node('fieldset', 'ws-section');
-    box.append(node('legend', '', title));
-    return box;
+  const selected = session => ({selection:session.selection || []});
+  const defaults = agent => ({selection:agent.default_selection || []});
+  const key = value => JSON.stringify(value.selection.map(({ref, actions}) =>
+    JSON.stringify([ref, actions ? [...actions].sort() : null])).sort());
+  const equal = (a, b) => key(a) === key(b);
+  const changes = (a, b) => equal(a, b) ? {} : b;
+  const byRef = items => new Map(items.map(item => [item.ref, item]));
+  const appName = row => row.kind === 'workspace' ? 'Workspace' : row.app || '应用';
+  const hostName = row => row.host_name || deviceLabel(row.host) || row.host;
+  const displayName = row => row.name || row.target || appName(row);
+  const label = row => [hostName(row), displayName(row)].filter(Boolean).join(' / ');
+  const includes = (item, id) => !!item && (!item.actions || item.actions.includes(id));
+  const subset = (a, b) => !!b && (!b.actions || !!a.actions && a.actions.every(id => b.actions.includes(id)));
+
+  // Refresh and filtering can remove individual operations from view. Keep
+  // their saved references until the user removes them or updates the grant.
+  function missing(catalog, value) {
+    const rows = byRef(catalog.capabilities);
+    return value.selection.filter(item => {
+      const row = rows.get(item.ref);
+      return !row?.ready || (item.actions ?
+        item.actions.some(id => !row.actions.some(action => action.id === id)) : !row.whole);
+    });
   }
 
-  // Selection is keyed by identity, never by row index. A refresh may insert or
-  // remove rows while this dialog is open.
-  function choices(container, catalog, initial, preferred, change) {
-    const projects = new Map(initial.workspaces.map(p => [projectKey(p), projectRef(p)]));
-    const services = new Set(initial.services);
-    const defaults = new Set(preferred.workspaces.map(projectKey));
-    const {projects:selectedProjects, services:selectedServices, missing} = indexCatalog(catalog);
-    const update = () => {
-      const next = {workspaces:[...projects.values()], services:[...services]};
-      change(next, missing(next));
+  function capabilityPicker({catalog, initial, preferred, allowed, admin, onChange, viewState = {}}) {
+    const agent = allowed !== undefined;
+    const columns = agent ? [['allow', '允许'], ['default', '默认']] : [['select', '选用']];
+    const primary = byRef(initial.selection);
+    const limits = byRef(allowed || []);
+    const presets = byRef(preferred.selection);
+    const element = node('div', 'cap-picker');
+    element.dataset.mode = agent ? 'agent' : 'session';
+    const button = (text, run, cls = 'desk-link') => {
+      const item = node('button', cls, text);
+      item.type = 'button';
+      item.addEventListener('click', run);
+      return item;
     };
-    const projectBox = section('工作区');
-    const serviceBox = section('其他服务');
-    const managers = section('工作区管理权限');
-    managers.append(node('p', 'ws-explain', '仅在需要用 Agent 创建、修改或停用工作区时勾选。'));
-    const devices = section('设备管理权限');
-    devices.append(node('p', 'ws-explain', '允许本次会话使用已授权的设备管理操作，包括可能的应用安装。'));
-    for (const [k, project] of selectedProjects) {
-      const row = option(projectTitle(project), projectNote(project), k, projects.has(k), yes => {
-        if (yes) projects.set(k, projectRef(project));
-        else projects.delete(k);
-        update();
-      });
-      describeDevice(row, project);
-      if (defaults.has(k)) row.append(node('small', 'ws-default', '默认'));
-      projectBox.append(row);
+    const explain = node('p', 'cap-guide', agent ?
+      '允许决定可选范围，默认只影响新会话。展开可限定具体操作。' :
+      '勾选整项会跟随以后获准的操作。展开可只选指定操作。');
+    const toolbar = node('div', 'cap-toolbar');
+    const views = node('div', 'cap-views');
+    views.setAttribute('role', 'group');
+    views.setAttribute('aria-label', '能力分组');
+    viewState.view ||= 'app';
+    for (const [id, name] of [['app', '按应用'], ['host', '按设备']]) {
+      const tab = button(name, () => { viewState.view = id; render(); }, 'cap-view');
+      tab.dataset.view = id;
+      views.append(tab);
     }
-    for (const [id, s] of selectedServices) {
-      const row = option(serviceLabel(s), serviceNote(s), id, services.has(id), yes => {
-        if (yes) services.add(id);
-        else services.delete(id);
-        update();
-      });
-      if (preferred.services.includes(id)) row.append(node('small', 'ws-default', '默认'));
-      (s.kind === 'host-manager' ? devices : s.kind === 'manager' ? managers : serviceBox).append(row);
-    }
-    function unavailable(target, title, id, selection) {
-      const row = option(title, '已不可用，取消勾选可移除', id, true, () => {
-        selection.delete(id);
-        row.remove();
-        update();
-      });
-      row.classList.add('ws-unavailable');
-      target.append(row);
-    }
-    for (const [k,p] of projects) if (!selectedProjects.has(k))
-      unavailable(projectBox, p.instance + ' / ' + p.workspace_ref, k, projects);
-    for (const id of services) if (!selectedServices.has(id)) unavailable(serviceBox, id, id, services);
-    container.replaceChildren();
-    for (const box of [projectBox, serviceBox, managers, devices])
-      if (box.querySelector('input')) container.append(box);
-    if (container.childElementCount) {
-      const actions = node('div', 'ws-actions');
-      const reset = (text, value) => {
-        const b = node('button', 'desk-link', text);
-        b.type = 'button';
-        b.onclick = () => choices(container, catalog, value, preferred, change);
-        actions.append(b);
-      };
-      reset('恢复 Agent 默认', preferred);
-      reset('全部清空', {workspaces:[], services:[]});
-      container.append(actions);
-    }
-    update();
-  }
-
-  // Keep the ordinary tool binder intact. This editor only grants or revokes
-  // whole OI Services except for device management, which is action-specific.
-  function accessControl(agent, projects, catalog, granted, admin) {
-    const root = node('div', 'ws-access');
-    root.append(node('p', 'ws-access-guide', admin ?
-      '「允许」决定这个 Agent 的会话可以使用哪些工作区和服务。「默认」决定新会话自动使用哪些，已有会话不变。' :
-      '可用范围由管理员设置。新会话自动使用你勾选的默认项，已有会话不变。'));
-    const policy = node('select');
-    policy.name = 'workspace_policy';
-    policy.setAttribute('aria-label', '允许使用的工作区');
-    for (const [id,label] of [['all','全部已接入的工作区（含新增）'],['selected','仅指定工作区'],['none','不使用工作区']])
-      policy.add(new Option(label, id));
-    policy.value = agent.workspace_policy || 'all';
-    policy.disabled = !admin;
-    const workspaceBox = section('工作区');
-    const preferred = defaults(agent, granted, projects);
-    const initial = new Set(preferred.workspaces.map(projectKey));
-    const permitted = resolved(agent.allowed_workspaces || [], projects);
-    const allowed = policy.value === 'all' ? new Set(initial) : new Set(permitted.map(projectKey));
-    const current = new Map(projects.map(p => [projectKey(p), p]));
-    const rows = new Map(current);
-    for (const p of [...permitted, ...preferred.workspaces])
-      if (!rows.has(projectKey(p))) rows.set(projectKey(p), p);
-    workspaceBox.append(policy);
-    if (!rows.size) workspaceBox.append(node('p', 'ws-explain', '暂无可用工作区。'));
-    root.append(workspaceBox);
-    function checkbox(text, checked) {
-      const wrap = node('label');
-      const input = node('input');
-      input.type = 'checkbox';
-      input.checked = checked;
-      wrap.append(input, text);
-      return {wrap, input};
-    }
-    function permission(box, label, note, enabled, preferred, available, mayDefault = true) {
-      const row = node('div', 'ws-permission');
-      row.setAttribute('role', 'group');
-      row.setAttribute('aria-label', label);
-      const copy = node('div');
-      copy.append(node('strong', '', label), node('small', '', available ? note : note + ' · 未列出'));
-      const allow = checkbox('允许', enabled), preset = checkbox('默认', preferred);
-      allow.input.disabled = !admin || (!available && !enabled);
-      const sync = () => {
-        if (!allow.input.checked) preset.input.checked = false;
-        preset.input.disabled = !allow.input.checked || (!available && !preset.input.checked);
-      };
-      allow.input.addEventListener('change', sync);
-      sync();
-      row.append(copy, allow.wrap);
-      if (mayDefault) row.append(preset.wrap);
-      box.append(row);
-      return {allow:allow.input, preset:preset.input, sync, copy};
-    }
-    const projectRows = [...rows].map(([key, p]) => {
-      const entry = permission(workspaceBox, projectTitle(p), projectNote(p), true, initial.has(key), current.has(key));
-      describeDevice(entry.copy, p);
-      const apply = () => {
-        entry.allow.checked = policy.value === 'all' || (policy.value === 'selected' && allowed.has(key));
-        entry.allow.disabled = !admin || policy.value !== 'selected' || (!current.has(key) && !allowed.has(key));
-        entry.sync();
-      };
-      entry.allow.addEventListener('change', () => {
-        if (entry.allow.checked) allowed.add(key);
-        else allowed.delete(key);
-      });
-      apply();
-      policy.addEventListener('change', apply);
-      return {p, ...entry};
-    });
-    const standard = checkbox('工作区工具仅通过 Code Mode 调用', agent.workspace_code_mode_only === true);
-    standard.input.name = 'workspace_code_mode_only';
-    standard.wrap.className = 'ws-mode';
-    workspaceBox.append(standard.wrap);
-    const byId = new Map(granted.map(s => [s.id,s]));
-    const ordinary = section('普通服务');
-    const managers = section('工作区管理权限');
-    managers.append(node('p', 'ws-explain', '单独授权后，仍需在具体会话中勾选。'));
-    const hostGrants = {...agent.grants?.service_hosts};
-    let hostsChanged = false;
-    function hostFilter(service, row) {
-      const key = service.id;
-      const available = new Set(service.hosts || []);
-      const scoped = Array.isArray(hostGrants[key]);
-      if (!available.size && !scoped) return;
-      // An explicit list stays explicit even if it happens to include every
-      // currently listed Host. Future Hosts are included only in "all" mode.
-      const selected = new Set(scoped ? hostGrants[key] : available);
-      const box = node('details', 'ws-host-filter');
-      box.dataset.service = key;
-      const summary = node('summary');
-      const all = checkbox('所有主机（含以后新增的主机）', !scoped);
-      all.input.disabled = !admin;
-      const hosts = node('div', 'ws-host-options');
-      box.append(summary, all.wrap, hosts);
-      ordinary.append(box);
-      function sync() {
-        box.hidden = !row.allow.checked && !scoped;
-        hosts.hidden = all.input.checked;
-        const none = !all.input.checked && !selected.size;
-        const label = all.input.checked ? '全部主机' : none ? '未允许任何主机' : [...selected].join('、');
-        summary.textContent = '主机范围 · ' + label;
-        if (none) {
-          row.preset.checked = false;
-          row.preset.disabled = true;
-        } else row.sync();
+    const input = node('input', 'cap-search');
+    input.type = 'search';
+    input.placeholder = '搜索应用、设备、项目或操作';
+    input.setAttribute('aria-label', input.placeholder);
+    input.value = viewState.query || '';
+    input.addEventListener('input', () => { viewState.query = input.value; render(); });
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+    toolbar.append(views, input);
+    const bar = node('div', 'cap-bar');
+    const summary = button('', () => { viewState.review = !viewState.review; render(); });
+    summary.classList.add('cap-review');
+    summary.title = '查看完整已选范围';
+    bar.append(summary);
+    if (!agent) {
+      for (const [title, items] of [['恢复默认', presets], ['清空', new Map()]]) {
+        bar.append(button(title, () => {
+          viewState.touched = true;
+          primary.clear();
+          items.forEach((item, ref) => primary.set(ref, item));
+          render();
+        }));
       }
-      function change() {
-        hostsChanged = true;
-        if (all.input.checked) delete hostGrants[key];
-        else hostGrants[key] = [...selected];
-        sync();
-      }
-      for (const id of new Set([...available, ...selected])) {
-        const host = checkbox(id + (available.has(id) ? '' : '（未列出）'), selected.has(id));
-        host.input.disabled = !admin;
-        host.input.addEventListener('change', () => {
-          if (host.input.checked) selected.add(id);
-          else selected.delete(id);
-          change();
-        });
-        hosts.append(host.wrap);
-      }
-      hosts.append(node('small', '', '只允许勾选的主机。全部取消后，此服务没有可用工具。'));
-      all.input.addEventListener('change', change);
-      row.allow.addEventListener('change', sync);
-      sync();
     }
-    const services = new Map(catalog.filter(s => s.source === 'oi' &&
-      ['ordinary','manager','host-manager'].includes(s.kind)).map(s => [s.id, s]));
-    for (const s of granted) if (!services.has(s.id)) services.set(s.id, s);
-    for (const id of preferred.services) if (!services.has(id)) services.set(id, {id, ready:false});
-    const devices = section('设备管理权限');
-    devices.append(node('p', 'ws-explain', '逐项授权。安装应用通常需要 plan_install 和 install_app。授权后仍需在发起会话中勾选设备管理服务。'));
-    const deviceRows = [];
-    for (const service of services.values()) {
-      if (service.kind !== 'host-manager') continue;
-      const box = node('div', 'ws-host-options');
-      devices.append(node('strong', '', serviceLabel(service)), box);
-      if (!admin) {
-        box.append(node('small', '', '可用操作由管理员指定'));
-        continue;
+    const list = node('div', 'cap-list');
+    const legend = node('p', 'cap-guide', agent ?
+      '整项会跟随以后获准的新操作。逐一勾选的操作保持固定。' :
+      '每个项目只开放已授权的操作。');
+    element.append(explain, toolbar, bar, list, legend);
+    const expanded = viewState.expanded ||= new Set();
+    const value = () => ({selection:[...primary.values()]});
+    const update = (column, row, action, checked, mixed) => {
+      viewState.touched = true;
+      const set = column === 'allow' ? limits : primary;
+      const item = set.get(row.ref);
+      const scope = agent && column !== 'allow' ? limits.get(row.ref) : null;
+      const whole = row.whole && !scope?.actions;
+      const valid = row.actions.filter(a => !scope || includes(scope, a.id)).map(a => a.id);
+      if (!action) {
+        // A second click on a custom selection clears it. A mixed state
+        // must never silently expand a restricted selection to the full row.
+        if (!checked || mixed) set.delete(row.ref);
+        else if (whole) set.set(row.ref, {ref:row.ref});
+        else if (valid.length) set.set(row.ref, {ref:row.ref, actions:valid});
+      } else {
+        const ids = new Set(item?.actions || (item ? valid : []));
+        if (checked) ids.add(action.id);
+        else ids.delete(action.id);
+        if (ids.size) set.set(row.ref, {ref:row.ref, actions:[...ids]});
+        else set.delete(row.ref);
       }
-      const whole = agent.grants?.toolsets?.includes(service.id);
-      const wholeBinding = agent.tools?.some(b => b.toolset === service.id);
-      const members = (service.members || []).map(key => {
-        const initial = !!((whole || agent.grants?.tools?.includes(key)) &&
-          (wholeBinding || agent.tools?.some(b => (b.tool || b) === key)));
-        const row = checkbox(key.slice(service.id.length + 1), initial);
-        row.input.disabled = service.ready === false && !initial;
-        box.append(row.wrap);
-        return {initial, key, input:row.input};
-      });
-      if (whole) box.append(node('small', '', '已授权整个管理服务。修改后只保留勾选的操作。'));
-      deviceRows.push({service, members});
-    }
-    const serviceRows = [...services.values()].filter(s => s.kind !== 'host-manager').map(s => {
-      const manager = s.kind === 'manager';
-      const bound = (agent.tools || []).some(b => b?.toolset === s.id) && agent.grants?.toolsets?.includes(s.id);
-      const wasAllowed = byId.has(s.id) || !!bound;
-      const partial = !bound && byId.has(s.id);
-      const individual = (agent.tools || []).some(b => s.members?.includes(b?.tool || b));
-      const note = s.kind === 'device-app' ? '已通过「我的设备」授权，可在此调整新会话的默认选择' :
-        partial ? '部分工具已单独授权，请在「工具管理」中调整' :
-        individual ? '另有单独绑定的工具，取消整组授权后可能仍可用' : '';
-      const row = permission(manager ? managers : ordinary, serviceLabel(s), [serviceNote(s), note].filter(Boolean).join(' · '), wasAllowed,
-        !manager && preferred.services.includes(s.id), s.ready !== false, !manager);
-      if (s.members?.length || s.hosts?.length) {
-        const details = node('details', 'ws-service-members');
-        const counts = [s.members?.length && (s.members.length + ' 个工具'), s.hosts?.length && (s.hosts.length + ' 台主机')];
-        details.append(node('summary', '', counts.filter(Boolean).join(' · ')));
-        if (s.hosts?.length) details.append(node('small', '', s.hosts.join('、')));
-        if (s.members?.length) details.append(node('small', '', s.members.map(key =>
-          key.startsWith(s.id + '.') ? key.slice(s.id.length + 1) : key).join('、')));
-        row.copy.append(details);
-      }
-      // Whole-service access must not be inferred from a single-member grant.
-      if (partial || s.kind === 'device-app') row.allow.disabled = true;
-      if (!manager && s.kind !== 'device-app') hostFilter(s, row);
-      return {id:s.id, wasAllowed, manager, ...row};
-    });
-    if (!ordinary.querySelector('input')) ordinary.append(node('p', 'ws-explain', '暂无可用的普通服务。'));
-    root.append(ordinary);
-    if (managers.querySelector('input')) root.append(managers);
-    if (devices.querySelector('strong')) root.append(devices);
-    root.append(node('p', 'ws-explain', '已有会话保留各自的选择。撤销授权后，后续调用会立即受限。'));
-    return {element:root, read() {
-      const patch = {
-        default_workspaces:projectRows.filter(r => r.preset.checked).map(r => projectRef(r.p)),
-        default_services:serviceRows.filter(r => !r.manager && r.preset.checked).map(r => r.id),
-        workspace_code_mode_only:standard.input.checked,
-      };
-      if (admin) {
-        patch.workspace_policy = policy.value;
-        patch.allowed_workspaces = policy.value === 'selected' ?
-          projectRows.filter(r => r.allow.checked).map(r => projectRef(r.p)) : [];
-        const changes = serviceRows.filter(r => r.wasAllowed !== r.allow.checked);
-        if (changes.length) {
-          const added = changes.filter(r => r.allow.checked).map(r => r.id);
-          const removed = new Set(changes.filter(r => !r.allow.checked).map(r => r.id));
-          patch.tools = (agent.tools || []).flatMap(binding => {
-            if (!removed.has(binding.toolset)) return [binding];
-            if (!binding.tool) return [];
-            const remaining = {...binding};
-            delete remaining.toolset;
-            return [remaining];
-          });
-          for (const id of added)
-            if (!patch.tools.some(b => b.toolset === id)) patch.tools.push({toolset:id});
-          const ids = new Set([...(agent.grants?.toolsets || []).filter(id => !removed.has(id)), ...added]);
-          patch.grants = {...agent.grants, toolsets:[...ids]};
-        }
-        if (hostsChanged) patch.grants = {...(patch.grants || agent.grants), service_hosts:hostGrants};
-        for (const {service, members} of deviceRows) {
-          if (!members.some(m => m.initial !== m.input.checked)) continue;
-          const changed = new Set(members.map(m => m.key));
-          const enabled = members.filter(m => m.input.checked).map(m => m.key);
-          const grants = patch.grants || agent.grants || {};
-          patch.grants = {...grants,
-            toolsets:(grants.toolsets || []).filter(key => key !== service.id),
-            tools:[...(grants.tools || []).filter(key => !changed.has(key)), ...enabled],
-          };
-          patch.tools = (patch.tools || agent.tools || []).filter(b =>
-            b.toolset !== service.id && !changed.has(b.tool || b));
-          patch.tools.push(...enabled.map(tool => ({tool})));
+      if (column === 'allow') {
+        const grant = limits.get(row.ref), def = primary.get(row.ref);
+        if (!grant) primary.delete(row.ref);
+        else if (def && grant.actions) {
+          const actions = grant.actions.filter(id => includes(def, id));
+          if (actions.length) primary.set(row.ref, {ref:row.ref, actions});
+          else primary.delete(row.ref);
         }
       }
-      return patch;
+      render();
+    };
+    function toggle(row, column, caption, action) {
+      const item = (column === 'allow' ? limits : primary).get(row.ref);
+      const limit = limits.get(row.ref);
+      const selected = action ? includes(item, action.id) : !!item;
+      const mixed = !action && !!item?.actions;
+      const enabled = row.ready && (!action || !action.unavailable) &&
+        (column !== 'default' || (action ? includes(limit, action.id) : limit));
+      const whole = row.whole && (column !== 'default' || !limit?.actions);
+      const wrap = node('label', 'cap-check');
+      const box = node('input');
+      box.type = 'checkbox';
+      box.checked = selected && !mixed;
+      box.indeterminate = mixed;
+      box.disabled = (column === 'allow' && !admin) || (!enabled && (!selected || (action && !item?.actions)));
+      box.dataset.col = column;
+      box.dataset.focus = JSON.stringify([column, row.ref, action?.id]);
+      const hint = !action && (mixed ? '清空指定操作' : !whole ? '限定为当前可选操作' : '整项');
+      const title = [caption, label(row), action?.name || hint].filter(Boolean).join(' · ');
+      box.setAttribute('aria-label', title);
+      wrap.title = title;
+      box.addEventListener('change', () => update(column, row, action, box.checked, mixed));
+      wrap.append(box);
+      return wrap;
+    }
+    function renderRow(row, group, query) {
+      const active = primary.get(row.ref);
+      const grant = limits.get(row.ref);
+      const area = node('div', 'cap-row');
+      area.dataset.ref = row.ref;
+      area.dataset.host = row.host || '';
+      area.dataset.app = appName(row);
+      area.dataset.kind = row.kind;
+      area.dataset.target = row.target || '';
+      const heading = node('div', 'cap-line');
+      const title = viewState.view === 'app' ? label(row) : [appName(row), displayName(row)]
+        .filter((name, i, a) => name && a.indexOf(name) === i).join(' · ');
+      const note = [multipleSites && row.instance, row.target || deviceLabel(row.host) || row.host];
+      if (!agent && presets.has(row.ref)) note.push('默认');
+      const showState = item => !item ? '' : item.actions ? '指定 ' + item.actions.length + ' 项' : '整项';
+      if (agent && grant) note.push('允许' + showState(grant));
+      if (active) note.push((agent ? '默认' : '已选') + showState(active));
+      if (!row.ready || stale.has(row.ref)) {
+        note.push(!row.ready ? '已离线或未获授权' : '原操作已不可用');
+        area.classList.add('cap-stale');
+      }
+      const header = button('', () => {
+        const open = header.getAttribute('aria-expanded') !== 'true';
+        if (open) expanded.add(row.ref);
+        else expanded.delete(row.ref);
+        header.setAttribute('aria-expanded', String(open));
+        actions.hidden = !open;
+      }, 'cap-details');
+      header.title = [row.instance, row.host, row.instance_ref].filter(Boolean).join(' · ');
+      const actions = node('div', 'cap-actions');
+      const matches = row.actions.some(a => query && a.name.toLowerCase().includes(query));
+      const open = matches || expanded.has(row.ref);
+      actions.hidden = !open;
+      header.setAttribute('aria-expanded', String(open));
+      header.append(node('strong', '', title), node('small', '', note.filter(Boolean).join(' · ')));
+      heading.append(header);
+      for (const [column, caption] of columns) heading.append(toggle(row, column, caption));
+      const visible = new Map(row.actions.map(a => [a.id, a]));
+      for (const id of [...(active?.actions || []), ...(grant?.actions || [])])
+        if (!visible.has(id)) visible.set(id, {id, name:'原操作已不可用', unavailable:true});
+      for (const action of visible.values()) {
+        const line = node('div', 'cap-line');
+        line.dataset.action = action.name;
+        const name = node('span', '', action.name);
+        if (query && action.name.toLowerCase().includes(query)) name.classList.add('cap-match');
+        line.append(name);
+        for (const [column, caption] of columns) line.append(toggle(row, column, caption, action));
+        actions.append(line);
+      }
+      if (!visible.size) actions.append(node('p', 'cap-guide', '没有可用操作，取消勾选可移除此项。'));
+      area.append(heading, actions);
+      group.append(area);
+    }
+    const multipleSites = new Set(catalog.capabilities.map(row=>row.instance)).size > 1;
+    const collapsed = viewState.collapsed ||= new Set();
+    // Ref order is effectively random between installations. Keep the same
+    // device order inside each application, and vice versa.
+    const compare = new Intl.Collator('zh-CN', {numeric:true, sensitivity:'base'}).compare;
+    const compareRows = (a, b) => {
+      const secondary = viewState.view === 'app' ? hostName : appName;
+      return compare(secondary(a), secondary(b)) || compare(displayName(a), displayName(b))
+        || compare(a.target, b.target) || compare(a.ref, b.ref);
+    };
+    let stale;
+    function render() {
+      const active = document.activeElement?.dataset.focus;
+      const current = value();
+      const unavailable = missing(catalog, current);
+      stale = new Set([...unavailable, ...missing(catalog, {selection:[...limits.values()]})].map(x=>x.ref));
+      for (const tab of views.children) tab.setAttribute('aria-pressed', String(tab.dataset.view === viewState.view));
+      summary.setAttribute('aria-pressed', String(!!viewState.review));
+      const total = agent ? '允许 ' + limits.size + ' · 默认 ' + primary.size : '已选 ' + primary.size + ' 项';
+      summary.textContent = viewState.review ? '返回全部 · ' + total : total + ' ›';
+      input.disabled = !!viewState.review;
+      const query = viewState.review ? '' : input.value.trim().toLowerCase();
+      const rows = byRef(catalog.capabilities);
+      for (const ref of [...limits.keys(), ...primary.keys()]) {
+        if (!rows.has(ref)) rows.set(ref, {ref, ready:false, actions:[], name:'原选择不可用', app:'已失效', host:'已失效'});
+      }
+      const groups = new Map();
+      for (const row of rows.values()) {
+        if (viewState.review && !primary.has(row.ref) && !limits.has(row.ref)) continue;
+        const app = appName(row);
+        const terms = [app, row.kind === 'workspace' && '工作区', row.name, row.instance, row.target,
+          row.host, row.host_name, ...row.actions.map(a => a.name)].filter(Boolean).join(' ').toLowerCase();
+        if (query && !query.split(/\s+/).every(t => terms.includes(t))) continue;
+        const byApp = viewState.view === 'app';
+        const id = byApp ? app : JSON.stringify([row.instance, row.host]);
+        if (!groups.has(id)) groups.set(id, {name:byApp ? app : hostName(row), rows:[]});
+        groups.get(id).rows.push(row);
+      }
+      list.replaceChildren();
+      for (const [key, {name, rows}] of [...groups].sort((a,b) => compare(a[1].name,b[1].name) || compare(a[0],b[0]))) {
+        const group = node('section', 'cap-group');
+        const title = node('div', 'cap-line cap-title');
+        const id = viewState.view + ':' + key;
+        const body = node('div');
+        body.hidden = !query && !viewState.review && collapsed.has(id);
+        const groupButton = button('', () => {
+          body.hidden = !body.hidden;
+          if (body.hidden) collapsed.add(id); else collapsed.delete(id);
+          groupButton.setAttribute('aria-expanded', String(!body.hidden));
+        }, 'cap-toggle');
+        groupButton.append(node('strong', '', name));
+        groupButton.setAttribute('aria-expanded', String(!body.hidden));
+        title.append(groupButton);
+        for (const [,caption] of columns) title.append(node('span', '', caption));
+        group.append(title, body);
+        for (const row of rows.sort(compareRows)) renderRow(row, body, query);
+        list.append(group);
+      }
+      if (!groups.size) list.append(node('p', 'cap-empty', viewState.review ? '尚未选择能力。' :
+        query ? '没有匹配项，试试其他关键词。' : '当前没有可选能力。'));
+      if (active) Array.from(list.querySelectorAll('input')).find(n => n.dataset.focus === active)?.focus({preventScroll:true});
+      onChange?.(current, unavailable);
+    }
+    render();
+    return {element, apply(patch) {
+      if (admin && !equal({selection:allowed}, {selection:[...limits.values()]}))
+        patch.allowed_selection = [...limits.values()];
+      if (!equal(initial, value())) patch.default_selection = value().selection;
     }};
   }
-
+  function choices(container, catalog, initial, preferred, onChange, viewState) {
+    const control = capabilityPicker({catalog, initial, preferred, onChange, viewState});
+    container.replaceChildren(control.element);
+  }
   function attachDesk({client, activeRead, open, button, edit, field, link, controls, data, getActor, requestFor, rev}) {
     const eid = encodeURIComponent;
     async function access(agent, read) {
       const actor = getActor(), path = 'agents/' + eid(agent.id);
-      const [projects, sets, services] = await Promise.all([
-        read(path + '/workspaces' + (actor.admin ? '?all=true' : '')),
-        actor.admin ? read('catalog/toolsets') : [],
-        read(path + '/oi-services'),
-      ]);
-      const control = accessControl(agent, projects, sets, services, actor.admin);
-      // Rendering legacy defaults is not an edit. Do not materialize inherited
-      // selections or change their representation on an unrelated save.
-      const initial = control.read();
-      return {element:control.element, apply(patch) {
-        const values = control.read();
-        for (const [key, value] of Object.entries(values))
-          if (JSON.stringify(value) !== JSON.stringify(initial[key])) patch[key] = value;
-        // Legacy agents default to all granted services. Granting access alone
-        // must not silently select the newly available service in future chats.
-        if (values.tools && agent.default_services == null) patch.default_services = values.default_services;
-      }};
+      const capabilities = await read(path + '/capabilities' + (actor.admin ? '?all=true' : ''));
+      // When policy comes from device grants, an omitted list is distinct
+      // from an explicit empty list. Only persist a policy on a real edit.
+      const granted = agent.allowed_selection ??
+        (actor.admin ? await read(path + '/capabilities') : capabilities).map(row => row.whole ?
+          {ref:row.ref} : {ref:row.ref, actions:row.actions.map(action => action.id)});
+      const initial = defaults(agent);
+      return capabilityPicker({
+        catalog:{capabilities}, initial, preferred:initial,
+        allowed:granted, admin:actor.admin,
+      });
     }
 
     const actionPath = (host, action) => 'workspace-managers/' + eid(host.instance) + '/' +
-      eid(host.service) + '/' + action;
-    const can = (host, action) => !!host.service && host.ready && host.actions?.includes(action);
+      eid(host.instance_ref) + '/' + action;
+    const can = (host, action) => !!host.instance_ref && host.ready && host.actions?.includes(action);
     const read = (host, action, args = {}) => activeRead(actionPath(host, action), {method:'POST', body:args});
 
     async function admit(host, project) {
@@ -541,7 +440,7 @@ window.LoomWorkspaces = (() => {
       const send = mutation(host, action);
       const related = (p.sessions || []).map(s => s.title || s.id);
       const message = action === 'delete_workspace' ?
-        '将撤下执行服务并释放项目实例，文件会保留。同名重建无法恢复这些会话的绑定。' :
+        '将停止项目操作并释放项目实例，文件会保留。同名重建无法恢复这些会话的绑定。' :
         '将停止这个项目的实例，保留工作区定义和文件。';
       edit(title, [field('name', '工作区', host.host + ' / ' + (p.name || p.workspace_id), 'text',
         {disabled:true, hint:message + (related.length ? ' 涉及当前账号的会话 ' + related.join('、') : '')})],
@@ -551,13 +450,13 @@ window.LoomWorkspaces = (() => {
     const statusNames = {ready:'已就绪',partial:'部分可用',stopped:'已停止',failed:'启动失败',empty:'未选择 App',
       starting:'启动中',stopping:'停止中',offline:'离线',pending:'准备中',unavailable:'执行入口不可用'};
     function projectCard(host, p) {
-      const card = node('article', 'oi-service ws-card');
+      const card = node('article', 'oi-instance ws-card');
       card.dataset.workspace = p.workspace_id || p.workspace_ref;
-      const top = node('div', 'oi-service-head');
+      const top = node('div', 'oi-instance-head');
       const title = node('div');
       title.append(node('h4', '', p.name || p.workspace_ref || p.workspace_id),
         node('small', '', [p.target || p.alias, p.environment, p.directory].filter(Boolean).join(' · ')));
-      // A host without a management Service can still execute a project. Only
+      // A host without a management instance can still execute a project. Only
       // its execution entry tells us whether that workspace is available.
       const status = p.status || (p.ready ? 'ready' : 'unavailable');
       top.append(title, node('span', 'oi-state ' + (p.ready ? 'ready' : ''), statusNames[status] || status));
@@ -582,7 +481,7 @@ window.LoomWorkspaces = (() => {
       const detail = node('details', 'ws-detail');
       detail.append(node('summary', '', '来源与会话 · ' + (p.sessions || []).length),
         node('small', '', '工作区 ID  ' + (p.workspace_id || p.workspace_ref)),
-        node('small', '', '执行 Service  ' + (p.service || '暂无可用入口')));
+        node('small', '', '执行实例  ' + (p.instance_ref || '暂无可用入口')));
       if (p.actions?.length) detail.append(node('small', '', '操作  ' + p.actions.join('、')));
       for (const s of p.sessions || []) detail.append(link(s.title || s.id, 'session', s.id));
       if (p.instances?.length) detail.append(data('实例与修订', {
@@ -612,7 +511,7 @@ window.LoomWorkspaces = (() => {
       const head = node('div', 'oi-connection');
       const title = node('div');
       title.append(node('h3', '', deviceLabel(host.host) || host.host || host.instance),
-        node('p', '', [host.instance, host.service || '仅执行'].join(' · ')));
+        node('p', '', [host.instance, host.instance_ref || '仅执行'].join(' · ')));
       describeDevice(title, host);
       head.append(title);
       if (can(host, 'create_workspace') && can(host, 'list_available_apps'))
@@ -635,14 +534,14 @@ window.LoomWorkspaces = (() => {
           for (const row of rows) {
             const p = projects.get(row.workspace_id);
             projects.set(row.workspace_id, {...row, alias:p?.alias || row.alias, target:p?.target, error:row.error || p?.error,
-              ready:p?.ready, service:p?.service, admitted:p?.admitted,
+              ready:p?.ready, instance_ref:p?.instance_ref, admitted:p?.admitted,
               actions:p?.actions, sessions:p?.sessions || row.sessions, workspace_ref:p?.workspace_ref});
           }
         } catch (e) {
           view.append(node('p', 'oi-notice', '读取管理目录失败。' + e.message));
         }
       }
-      const cards = node('div', 'oi-services');
+      const cards = node('div', 'oi-instances');
       for (const p of projects.values()) cards.append(projectCard(host, p));
       if (!cards.childElementCount && !view.querySelector('.oi-notice'))
         cards.append(node('p', 'desk-empty', '此主机还没有工作区。'));
@@ -651,7 +550,7 @@ window.LoomWorkspaces = (() => {
     }
 
     function deviceInvitation(agentId, pageSignal, refreshHosts) {
-      const card = node('section', 'oi-service device-join');
+      const card = node('section', 'oi-instance device-join');
       const header = node('div', 'oi-connection');
       const title = node('div');
       title.append(node('h3', '', '接入 Windows 设备'),
@@ -838,5 +737,5 @@ window.LoomWorkspaces = (() => {
     }
     return {manage, access};
   }
-  return {projectKey, projectLabel, toolLabel, selected, defaults, changes, equal, indexCatalog, choices, attachDesk};
+  return {label, byRef, subset, toolLabel, selected, defaults, changes, equal, missing, choices, attachDesk};
 })();

@@ -15,11 +15,10 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
     return b;
   };
   const path = 'agents/' + encodeURIComponent(agent.id);
-  const [effective, options, services] = await Promise.all([
+  const [effective, options] = await Promise.all([
     read(path + '/tools'),
     admin ? Promise.all([read('catalog/toolsets'), read('catalog/tools')]).then(
       ([toolsets, tools]) => ({toolsets, tools})) : read(path + '/tool-options'),
-    admin ? [] : read(path + '/oi-services'),
   ]);
   const {toolsets:sets, tools} = options;
   const live = new Map(effective.map(tool => [tool.id, tool]));
@@ -28,20 +27,19 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
   // The host injects these tools from the Agent's self-management policy.
   // They remain visible in the effective list, with no second grant switch.
   const automatic = new Set(groups.get('loom.self')?.members || []);
-  // Only individual ordinary OI members can be bound here. Service-level
-  // bindings and managed workspace tools have their own access editor.
-  const oiSets = new Set(services.map(s => s.id));
+  // OI permissions live on concrete instances and workspace projects.
+  // A tool binding must never grant an OI capability through a second path.
+  const oiSets = new Set();
   const managed = new Set();
   for (const s of sets) {
     if (s.source !== 'oi') continue;
     oiSets.add(s.id);
-    if (s.kind === 'manager' || s.kind === 'host-manager' || s.kind === 'workspace' || s.workspaces)
-      for (const id of s.members || []) managed.add(id);
+    for (const id of s.members || []) managed.add(id);
   }
   for (const t of catalog.values()) {
     if (t.source !== 'oi') continue;
     if (t.toolset) oiSets.add(t.toolset);
-    if (t.binding?.managed || t.binding?.manager || t.binding?.host_manager) managed.add(t.id);
+    managed.add(t.id);
   }
 
   const kinds = {toolset:'工具集', tool:'工具'};
@@ -74,7 +72,7 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
   const element = node('div', 'agent-tools');
   const intro = node('div', 'agent-tools-intro');
   const explanation = node('p');
-  const workspaces = button('工作区与服务', 'desk-link');
+  const workspaces = button('外部能力', 'desk-link');
   workspaces.addEventListener('click', () => goToWorkspaces());
   intro.append(explanation, workspaces);
   const controls = node('div', 'agent-tools-controls');
@@ -105,7 +103,7 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
     const checking = filter === 'live';
     for (const b of filters.children) b.setAttribute('aria-pressed', String(b.dataset.filter === filter));
     explanation.textContent = checking ?
-      '这里显示已保存配置下实际可用的工具。具体会话还会受工作区和服务选择影响。' :
+      '这里显示已保存配置下实际可用的工具。具体会话还会受外部能力选择影响。' :
       '按授权绑定工具集或单个工具。工具和 Skill 变更从下次运行生效，Agent 可调用 refresh_context 刷新当前运行。';
     extra.hidden = checking;
     const sections = new Map();
@@ -180,7 +178,7 @@ window.LoomAgentTools = async function({agent, admin, read, goToWorkspaces}) {
     const wanted = new Set(selected);
     for (const id of ids.value.split(/[,，]/).map(v => v.trim()).filter(Boolean)) {
       if (id === 'loom.self') throw Error('内置自我管理工具由宿主提供，请在「自我管理」中调整。');
-      if (oiSets.has(id)) throw Error('请在「工作区与服务」中设置 OI 服务 ' + id);
+      if (oiSets.has(id)) throw Error('请在「外部能力」中设置 OI 能力 ' + id);
       wanted.add('toolset:' + id);
     }
     const added = [...wanted].filter(key => !initial.has(key));

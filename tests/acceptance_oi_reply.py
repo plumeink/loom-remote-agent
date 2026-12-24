@@ -1,4 +1,4 @@
-"""Deliver replies to ordinary OI Service Actions, including a portless worker.
+"""Deliver replies to ordinary OI App Actions, including a portless worker.
 
 Set LOOM_TEST_OIS_BIN and LOOM_TEST_OIC_BIN to exercise the real OI processes.
 Only the model and a small stdio connector are fixtures in that test.
@@ -16,7 +16,7 @@ import tempfile
 import threading
 import unittest
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from acceptance_context import Provider, answer
 from acceptance_oi_connect import Ois
@@ -42,13 +42,17 @@ def source(action):
 
 class ReplyOis(Ois):
     def do_GET(self):
-        if self.path != "/api/v1/consumer/services":
+        if self.path != "/api/v1/consumer/instances":
             return super().do_GET()
-        actions = [{"name": name, "description": name, "inputSchema": inputs,
-                    "source": source(name)}
-                   for name, inputs in [("send", SEND), ("lookup", LOOKUP), ("wrong", schema("x"))]]
-        self.reply(200, {"requires_pairing": False, "services": [{"id": name, "actions": actions}
-                                      for name in ("mail", "other")]})
+        instances = []
+        for name, app in (("mail", "connector"), ("other", "aux-connector")):
+            actions = [{"name": op, "description": op, "inputSchema": inputs,
+                        "source": dict(source(op), app=app)}
+                       for op, inputs in [("send", SEND), ("lookup", LOOKUP), ("wrong", schema("x"))]]
+            instances.append({"id": name, "host": "host", "channel": "host", "app": app,
+                              "ready": True, "actions": actions})
+        self.reply(200, {"requires_pairing": False, "instance_id": self.server.identity,
+                         "instances": instances})
 
     def do_POST(self):
         if self.path != "/api/v1/exec":
@@ -83,8 +87,9 @@ class OiReply(unittest.TestCase):
         self.bind(f"http://127.0.0.1:{peer.server_port}", both=True, schedule=schedule)
         return peer.calls
 
-    def bind(self, url, both=False, schedule=()):
+    def bind(self, url, both=False, schedule=(), local=None):
         self.ra = self.stack.enter_context(Instance({
+            **(local or {}),
             "LOOM_MODEL_ROUTES": json.dumps({"fixture": {
                 "base_url": f"http://127.0.0.1:{self.model.http.server_port}/v1",
                 "model": "fixture"}}),
@@ -93,14 +98,18 @@ class OiReply(unittest.TestCase):
             "LOOM_NOTIFICATION_RETRY_SECONDS": json.dumps(schedule),
         }))
         self.api = self.ra.api
-        instance = self.api("POST", "oi/connect", {"url": url}, token="admin-token")["instance"]
-        self.mail, self.other = instance + ".mail", instance + ".other"
-        sets = [self.mail, self.other] if both else [self.mail]
-        self.api("POST", "agents", {
-            "id": "agent", "tools": [{"toolset": s} for s in sets],
-            "grants": {"toolsets": sets},
-        }, token="admin-token")
-        self.sid = self.api("POST", "sessions", {"agent_id": "agent", "services": sets})["id"]
+        if not local:
+            self.api("POST", "oi/connect", {"url": url}, token="admin-token")
+        self.api("POST", "agents", {"id": "agent"})
+        rows = eventually(lambda: self.api("GET", "agents/agent/capabilities?all=true",
+                                          token="admin-token"), timeout=10)
+        main = next(r for r in rows if r["app"] == "connector")
+        self.mail = main["instance"] + "." + main["instance_ref"]
+        self.other = main["instance"] + ".other"
+        self.mail_choice = {"ref": main["ref"]}
+        chosen = [{"ref": r["ref"]} for r in rows if r == main or both]
+        self.api("PATCH", "agents/agent", {"allowed_selection": chosen}, token="admin-token")
+        self.sid = self.api("POST", "sessions", {"agent_id": "agent", "selection": chosen})["id"]
         self.sender = self.mail + ".send"
         self.query = self.mail + ".lookup"
 
@@ -154,7 +163,7 @@ class OiReply(unittest.TestCase):
     def test_revocation_before_retry_prevents_another_send(self):
         calls = self.fixture()
         self.initial_attempt()
-        self.api("PATCH", "agents/agent", {"tools": [], "grants": {}}, token="admin-token")
+        self.api("PATCH", "agents/agent", {"allowed_selection": []}, token="admin-token")
         self.retry("failed")
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.ra.wait(self.run_id, timeout=5)["status"], "failed")
@@ -169,7 +178,7 @@ class OiReply(unittest.TestCase):
         for header, body in calls:
             self.assertEqual(header, self.reply_id)
             self.assertEqual(body["idempotency_key"], self.reply_id)
-            self.assertEqual(body["service"], "mail")
+            self.assertEqual(body["instance_ref"], "mail")
             self.assertEqual(body["action"], "send")
             self.assertEqual(body["expected_source"], source("send"))
             self.assertEqual(body["arguments"], {"delivery_id": self.reply_id, "content": TEXT})
@@ -197,13 +206,13 @@ class OiReply(unittest.TestCase):
 
     def test_target_requires_selected_authorized_matching_actions(self):
         calls = self.fixture()
-        empty = self.api("POST", "sessions", {"agent_id": "agent", "services": []})["id"]
-        self.assertIn(self.mail, self.api("GET", f"sessions/{empty}")["unselected_toolsets"])
+        empty = self.api("POST", "sessions", {"agent_id": "agent", "selection": []})["id"]
+        self.assertEqual(self.api("GET", f"sessions/{empty}")["selection"], [])
         self.api("POST", "agents", {"id": "unprivileged"})
         with self.assertRaises(HTTPError) as denied_set:
-            self.api("PATCH", "agents/unprivileged", {"tools": [{"toolset": self.mail}]})
-        self.assertEqual(denied_set.exception.code, 400)
-        self.assertIn(self.mail, json.load(denied_set.exception)["error"])
+            self.api("POST", "sessions", {"agent_id": "unprivileged", "selection": [self.mail_choice]})
+        self.assertEqual(denied_set.exception.code, 403)
+        self.assertIn(self.mail_choice["ref"], json.load(denied_set.exception)["error"])
         denied_set.exception.close()
         denied = self.api("POST", "sessions", {"agent_id": "unprivileged"})["id"]
         for args in [
@@ -228,13 +237,14 @@ class OiReply(unittest.TestCase):
         ois = Path(os.environ["LOOM_TEST_OIS_BIN"]).resolve()
         oic = Path(os.environ["LOOM_TEST_OIC_BIN"]).resolve()
         url = f"http://127.0.0.1:{free_port()}"
-        env = dict(os.environ, CHANNEL_SECRET=secrets.token_hex(24), ADMIN_SECRET=secrets.token_hex(24))
+        env = dict(os.environ, CLIENT_SECRET=secrets.token_hex(24), CHANNEL_SECRET=secrets.token_hex(24), ADMIN_SECRET=secrets.token_hex(24))
         write(root / "ois.yaml", {
             "version": 1, "state_dir": "./server",
             "server": {"listen": url.split("//")[1], "public_url": url, "data_file": "./server/config.json"},
             "channels": {"host": {"expected_host_id": "host", "credential_env": "CHANNEL_SECRET"}},
             "admin": {"token_env": "ADMIN_SECRET"},
-            "services": {"mail": {"actions": [{"name": "send", "source": source("send")}]}}
+            "instance_grants": [{"channel": "host", "app": "connector", "actions": ["send"],
+                                 "access": {"credential_env": "CLIENT_SECRET"}}]
         })
         write(root / "oic.yaml", {
             "version": 1, "state_dir": "./host", "channel": {"id": "host"},
@@ -263,14 +273,20 @@ class OiReply(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
         def online():
-            with urlopen(url + "/api/v1/consumer/services", timeout=2) as response:
-                return any(s["id"] == "mail" and s.get("ready", True) and s.get("actions")
-                           for s in json.load(response)["services"])
+            req = Request(url + "/api/v1/consumer/instances",
+                          headers={"Authorization": "Bearer " + env["CLIENT_SECRET"]})
+            with urlopen(req, timeout=2) as response:
+                return any(s["app"] == "connector" and s["ready"] and s["actions"]
+                           for s in json.load(response)["instances"])
 
         eventually(lambda: cli("status"), timeout=8)
         cli("load", str(root / "app.yaml"))
         eventually(online, timeout=8)
-        self.bind(url)
+        with urlopen(url + "/.well-known/loom-oi", timeout=2) as response:
+            identity = json.load(response)["instance_id"]
+        self.bind(url, local={"LOOM_OI_LOCAL_URL": url, "LOOM_OI_LOCAL_INSTANCE_ID": identity,
+                              "LOOM_OI_LOCAL_OWNER": "qa",
+                              "LOOM_OI_LOCAL_WORKSPACE_TOKEN": env["CLIENT_SECRET"]})
         self.initial_attempt()
         cli("reload", "connector")
         eventually(online, timeout=8)

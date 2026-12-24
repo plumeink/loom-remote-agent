@@ -618,7 +618,7 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
       if (!context.currentView()) return;
       if (result.retained_packages?.length) message += '。保留 ' + result.retained_packages.join('、');
       if (result.refresh === 'ready') message += '。' + context.agentName + ' 已获授权，工具目录已刷新。已有会话保留原选择。';
-      else if (result.refresh === 'pending') message += '。设备操作已完成，等待服务目录同步，请稍后刷新。';
+      else if (result.refresh === 'pending') message += '。设备操作已完成，等待应用目录同步，请稍后刷新。';
       await context.loadDevice(message);
     } catch (error) {
       throw Error(readable(error));
@@ -654,17 +654,16 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
     const receipt = node('div','da-receipt');
     receipt.setAttribute('role','status');
     const run = node('input');
-    const grant = node('input');
-    const authorize = node('label','da-run');
     run.type = 'checkbox';
+    const grant = node('input');
+    grant.type = 'checkbox';
+    const consent = node('label','da-run');
+    consent.hidden = true;
+    consent.append(grant,node('span','','同时授权当前 Agent 使用下列操作'));
     if (!pkg && row.kind === 'app') {
       const label = node('label','da-run');
       label.append(run,node('span','','安装后启动实例'));
-      grant.type = 'checkbox';
-      grant.checked = true;
-      authorize.hidden = true;
-      authorize.append(grant,node('span','', '发布 Service 并授权给 ' + context.agentName + ' 使用以下操作'));
-      details.append(label,authorize);
+      details.append(label, consent, node('p','da-caption','实例启动后自动发布。授予使用权后，仍受 Agent 允许范围和会话选择限制。'));
     }
     details.append(receipt);
     let generation = 0, plan;
@@ -690,9 +689,8 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
       const body = pkg ? {name:key,...release,dry_run:true} : {source:row.source,...release,inputs};
       if (run.checked) {
         body.instance = {name:row.name,config:{}};
-        if (grant.checked) body.publish = true;
+        body.grant = grant.checked;
       }
-      authorize.hidden = !run.checked;
       try {
         const result = await context.call(pkg ? 'upgrade_app' : 'plan_install',body);
         if (!active()) return;
@@ -700,18 +698,18 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
             !result.packages?.length || (!pkg && !result.plan_id))
           throw Error('计划与所选版本或摘要不一致，请刷新目录后重试。');
         receipt.replaceChildren();
-        if (body.publish && !result.instances?.some(i=>i.service?.name && i.service.actions?.length))
-          throw Error('设备没有返回授权范围。请更新 OIC，或取消授权后仅在本机启动。');
+        if (run.checked && !result.instances?.some(i=>i.exports?.instance_ref && i.exports.actions?.length))
+          throw Error('设备未返回实例的操作范围，请刷新目录后重试。');
         const names = result.instances?.map(i => i.instance_id || i.name).filter(Boolean) || [];
         if (result.requires_stop?.length) receipt.append(node('p','da-restart',
           '升级会暂停并重启 ' + result.requires_stop.join('、') + '，正在执行的操作可能中断。'));
         else if (names.length) receipt.append(node('p','',(pkg ? '关联实例' : '创建实例') + ' · ' + names.join('、')));
         else if (!pkg) receipt.append(node('p','','仅安装应用包，不会启动实例。'));
         for (const i of result.instances || []) {
-          if (!i.service?.actions?.length) continue;
+          if (!i.exports?.actions?.length) continue;
           const actions = node('details','da-package');
-          actions.append(node('summary','',i.service.name + ' · 授权 ' + i.service.actions.length + ' 个操作'),
-            node('p','',i.service.actions.join('、')));
+          actions.append(node('summary','',(i.name || i.exports.instance_ref) + ' · 发布 ' + i.exports.actions.length + ' 个操作'),
+            node('p','',i.exports.actions.join('、')));
           receipt.append(actions);
         }
         for (const p of result.packages) {
@@ -731,7 +729,12 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
         if (active()) receipt.replaceChildren(node('p','desk-form-error',readable(error)),button('重新预览',preview));
       }
     }
-    run.onchange = grant.onchange = preview;
+    run.onchange = () => {
+      consent.hidden = !run.checked;
+      if (!run.checked) grant.checked = false;
+      preview();
+    };
+    grant.onchange = preview;
     preview();
   }
   return {discover:view(true), devices:view(false)};

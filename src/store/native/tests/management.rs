@@ -22,7 +22,7 @@ const ACTIONS: &[&str] = &[
     "list_tools",
     "list_toolsets",
     "list_workspaces",
-    "list_services",
+    "list_capabilities",
     "list_models",
     "list_plugins",
     "get_plugin",
@@ -37,7 +37,7 @@ fn peers() -> Endpoint {
         .iter()
         .map(|name| {
             json!({
-                "service":"admin-tools","action":name,
+                "instance_ref":"admin-tools","action":name,
                 "expected_source":{"channel":"ra-main","app":"remote-agent","action":name},
                 "principal":"test-client","owner":"user","agents":["research","manager"],
                 "fields":["description"],"caller_agents":["manager"],"caller_peer":"ra",
@@ -70,7 +70,7 @@ fn initial(home: &Path) -> App {
 fn command(a: &App, ep: &Endpoint, action: &str, args: Value, decision: &str) -> Envelope {
     let sender = Peer::new(&ep.realm, &ep.endpoint, &ep.peer, ep.key.as_bytes()).unwrap();
     let entry = ep.entries.iter().find(|i| i["action"] == action).unwrap();
-    let payload = json!({"service":entry["service"],"action":action,"expected_source":entry["expected_source"],
+    let payload = json!({"instance_ref":entry["instance_ref"],"action":action,"expected_source":entry["expected_source"],
         "principal":entry["principal"],"arguments":args,"decision_id":decision,
         "caller":{"agent_id":"manager","owner":"user","deployment":a.db.instance_id().unwrap()},"caller_peer":"ra"});
     sender
@@ -176,13 +176,12 @@ async fn session_revision_retries_and_runtime_controls_across_replicas() {
     let a = initial(dir.path());
     let b = replica(dir.path());
     let ep = peers();
-    let new = json!({"agent_id":"research","title":"check","services":[],"workspaces":[]});
+    let new = json!({"agent_id":"research","title":"check","selection":[]});
     let packet = command(&a, &ep, "create_session", new.clone(), "first");
     let out = deliver(&a, &ep, &packet).await;
     assert!(out["result"]["revision"].is_string(), "{out}");
     let session = &out["result"];
-    assert_eq!(session["services"], json!([]));
-    assert_eq!(session["workspaces"], json!([]));
+    assert_eq!(session["selection"], json!([]));
     assert_eq!(out, deliver(&b, &ep, &packet).await);
     let duplicate = command(&a, &ep, "create_session", new, "first");
     assert_eq!(session, &deliver(&b, &ep, &duplicate).await["result"]);
@@ -291,7 +290,7 @@ async fn actor_scope_and_implicit_vs_explicit_recipient() {
         ("create_session", json!({"agent_id":"outside"})),
         (
             "create_session",
-            json!({"agent_id":"research","services":["forged"]}),
+            json!({"agent_id":"research","selection":[{"ref":"forged"}]}),
         ),
         (
             "call_agent",
@@ -391,7 +390,7 @@ async fn creation_grant_only_follows_original_service_and_actor() {
     assert_eq!(deliver(&a, &ep, &stale).await["error"]["code"], "CONFLICT");
     let mut unrelated = ep.clone();
     for entry in &mut unrelated.entries {
-        entry["service"] = "other".into();
+        entry["instance_ref"] = "other".into();
     }
     let unapproved = command(
         &a,
@@ -445,7 +444,7 @@ async fn refresh_jobs_are_scoped_and_durable() {
             true,
             "POST",
             "plugins",
-            json!({"id":"office","enabled":true,"package":"internal-tools","version":"1.0.0"}),
+            json!({"id":"office","enabled":true,"package":"internal-tools","version":crate::catalog::OI_VERSION}),
         )
         .await
         .unwrap();
@@ -489,7 +488,7 @@ fn outbound_identity_is_bound_to_run_only_for_management_sdk() {
     let command = |app: &str, route: Value| {
         let call=store.record_call(&w,"tool_call",json!({"call_key":id("key"),"tool_id":"tools.get_agent","arguments":{"caller":"fake"}})).unwrap();
         let cid = field(&call, "id").unwrap();
-        let data = json!({"service":"admin-tools","action":"get_agent","expected_source":{"channel":"ra-main","app":app,"action":"get_agent"},"arguments":{"caller":"fake"}});
+        let data = json!({"instance_ref":"admin-tools","action":"get_agent","expected_source":{"channel":"ra-main","app":app,"action":"get_agent"},"arguments":{"caller":"fake"}});
         store
             .submit_native(&w, cid, &ep, json!({"binding":{"routing_key":route}}), data)
             .unwrap();
@@ -569,7 +568,7 @@ async fn home_file_maintenance_replays_receipt_and_rejects_agent_fallback() {
     let b = replica(dir.path());
     let mut ep = endpoint("ois");
     ep.entries=["read_file","write_file"].into_iter().map(|name|json!({
-        "service":"home","action":name,"expected_source":{"channel":"ra-main","app":"ra-home","action":name},
+        "instance_ref":"home","action":name,"expected_source":{"channel":"ra-main","app":"ra-home","action":name},
         "principal":"test-client","owner":"user","agents":["research"]
     })).collect();
     let script = |packet: &Envelope| {

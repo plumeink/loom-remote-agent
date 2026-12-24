@@ -12,7 +12,7 @@ const PUBLIC: &[(&str, &str)] = &[
     ("agents/{id}/tools", "get"),
     ("agents/{id}/tool-options", "get"),
     ("agents/{id}/workspaces", "get"),
-    ("agents/{id}/oi-services", "get"),
+    ("agents/{id}/capabilities", "get"),
     ("agents/{id}/tools/preview", "post"),
     ("sessions", "get post"),
     ("sessions/{id}", "get patch"),
@@ -65,7 +65,10 @@ const ADMIN: &[(&str, &str)] = &[
     ("agents/{id}/device-apps", "get"),
     ("agents/{id}/device-apps/{channel}/{action}", "post"),
     ("workspace-managers", "get"),
-    ("workspace-managers/{instance}/{service}/{action}", "post"),
+    (
+        "workspace-managers/{instance}/{instance_ref}/{action}",
+        "post",
+    ),
     ("oi/local", "get"),
     ("oi/connect", "post"),
     ("oi/pairings/{pairing_id}/complete", "post"),
@@ -167,10 +170,9 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                     );
                 }
                 if path == "agents/{id}/tools" {
-                    op["parameters"] = json!([
-                        {"name":"instance","in":"query","schema":{"type":"string"},"description":"OI connection for an authorized Workspace. Supply together with workspace_ref."},
-                        {"name":"workspace_ref","in":"query","schema":{"type":"string"},"description":"Project reference for projecting tool names and invocation modes."}
-                    ]);
+                    op["summary"] = json!(
+                        "List Agent tools with default_selection. Use POST tools/preview for a Session."
+                    );
                 }
             }
             if path == "runs/{id}/stream" {
@@ -243,9 +245,7 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
             if path == "sessions/{id}" && method == "get" {
                 op["responses"]["200"]["content"]["application/json"]["schema"] = json!({
                     "type":"object","properties":{
-                        "services":{"$ref":"#/components/schemas/ServiceList"},
-                        "unselected_toolsets":{"type":["array","null"],"items":{"type":"string"},
-                            "description":"Ordinary OI services selected and granted on the Agent but absent from this Session's pinned services. Null when the catalog is unavailable."}
+                        "selection":{"$ref":"#/components/schemas/Selection"}
                     }
                 });
             }
@@ -269,7 +269,7 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                             "properties":{"tool_id":{"type":"string"},"query_tool_id":{"type":"string"}},
                             "required":["tool_id"],"additionalProperties":false}]},
                         "capability":{"type":"string"},"when":{"type":"string"}},
-                    "description":"HTTP allowlisted URL or an authorized OI Action ID in the Session. OI requires idempotent or query_by_key with a separate query_tool_id from the same Service."
+                    "description":"HTTP allowlisted URL or an authorized OI Action ID in the Session. OI requires idempotent or query_by_key with a separate query_tool_id from the same App instance."
                 });
             }
             if path == "oi/pairings/{pairing_id}/complete" {
@@ -285,12 +285,9 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                     | ("sessions/{id}/branches", "post")
                     | ("agents/{id}/tools/preview", "post")
             ) {
-                op["requestBody"]["content"]["application/json"]["schema"]["properties"]["workspace"] =
-                    json!({"$ref":"#/components/schemas/WorkspaceSelection"});
                 let props =
                     &mut op["requestBody"]["content"]["application/json"]["schema"]["properties"];
-                props["workspaces"] = json!({"$ref":"#/components/schemas/WorkspaceList"});
-                props["services"] = json!({"$ref":"#/components/schemas/ServiceList"});
+                props["selection"] = json!({"$ref":"#/components/schemas/Selection"});
                 if path == "agents/{id}/tools/preview" {
                     props["session_id"] = json!({"type":"string","description":"Preview an existing Session, retaining previously selected unavailable resources."});
                 }
@@ -299,47 +296,42 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
                 (path, method),
                 ("agents", "post") | ("agents/{id}", "patch")
             ) {
-                op["requestBody"]["content"]["application/json"]["schema"]["properties"]["default_workspace"] =
-                    json!({"$ref":"#/components/schemas/WorkspaceSelection"});
                 let props =
                     &mut op["requestBody"]["content"]["application/json"]["schema"]["properties"];
-                props["workspace_policy"] = json!({"enum":["all","selected","none"]});
-                props["allowed_workspaces"] = json!({"$ref":"#/components/schemas/WorkspaceList"});
-                props["default_workspaces"] = json!({"$ref":"#/components/schemas/WorkspaceList"});
-                props["default_services"] = json!({"$ref":"#/components/schemas/ServiceList"});
+                for k in ["allowed_selection", "default_selection"] {
+                    props[k] = json!({"$ref":"#/components/schemas/Selection"});
+                }
                 props["workspace_code_mode_only"] = json!({"type":"boolean"});
                 props["context_plugin"] = json!({"type":["string","null"],"description":"Plugin instance registering loom.context via register_context."});
                 props["grants"]["type"] = json!("object");
-                props["grants"]["properties"]["toolsets"] = json!({"type":"array","items":{"type":"string"},"description":"Full OI Toolset grants. Selecting an OI Toolset requires this grant or access to individual members."});
-                props["grants"]["properties"]["service_hosts"] = json!({
-                    "type":"object","description":"Full ordinary Toolset ID to allowed Host IDs. Omit an entry to allow all hosts. An empty list allows none.",
-                    "additionalProperties":{"type":"array","uniqueItems":true,"items":{"type":"string","minLength":1}}});
+            }
+            if path == "agents/{id}/capabilities" {
+                op["summary"] = json!("List authorized App instances and projects by stable ref");
+                op["parameters"] = json!([{"name":"all","in":"query","description":"Admin only. Include assignable candidates.","schema":{"type":"boolean"}}]);
             }
             if path == "agents/{id}/workspaces" {
                 op["summary"] = json!(
-                    "List project Workspaces available through this Agent's granted OI Services"
+                    "List project Workspaces available through this Agent's allowed projects"
                 );
             }
             if path == "sessions/{id}" && method == "patch" {
                 op["summary"] = json!(
-                    "Change workspace or Service sets for future Runs; [] clears, omitted sets stay unchanged"
+                    "Replace selection at expected_revision. Omit to keep the current selection or pass [] to clear."
                 );
                 op["requestBody"]["required"] = json!(true);
                 let schema = &mut op["requestBody"]["content"]["application/json"]["schema"];
                 schema["properties"]["expected_revision"] = json!({"type":"string"});
                 schema["properties"]["title"] = json!({"type":"string"});
                 schema["minProperties"] = json!(1);
-                schema["not"] = json!({"required":["workspace","workspaces"]});
+                schema["dependentRequired"] = json!({"selection":["expected_revision"]});
                 schema["additionalProperties"] = json!(false);
             }
             entry[method] = op;
         }
     }
-    let workspace = json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
-        "required":["instance","workspace_ref"],"properties":{"instance":{"type":"string","minLength":1},
-        "workspace_ref":{"type":"string","minLength":1}}}]});
     json!({"openapi":"3.1.0","info":{"title":"Loom Harness","version":env!("CARGO_PKG_VERSION")},"security":[{"bearer":[]}],
-        "components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}},"schemas":{"WorkspaceSelection":workspace,
-            "WorkspaceList":{"type":"array","uniqueItems":true,"items":workspace["oneOf"][1]},
-            "ServiceList":{"type":"array","uniqueItems":true,"items":{"type":"string","minLength":1},"description":"Full authorized OI Toolset IDs"}}},"paths":paths})
+        "components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}},"schemas":{"Selection":{"type":"array","uniqueItems":true,"items":{
+                "type":"object","additionalProperties":false,"required":["ref"],
+                "properties":{"ref":{"type":"string","minLength":1},
+                    "actions":{"type":"array","uniqueItems":true,"minItems":1,"items":{"type":"string","minLength":1}}}}}}},"paths":paths})
 }

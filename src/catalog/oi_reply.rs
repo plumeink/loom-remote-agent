@@ -64,7 +64,8 @@ impl Catalog {
             && (send["toolset"] != check["toolset"] || send["id"] == check["id"])
         {
             return Err(
-                "invalid: query_tool_id must be a distinct Action of the same OI Service".into(),
+                "invalid: query_tool_id must be a distinct Action of the same OI App instance"
+                    .into(),
             );
         }
         Ok((send, query))

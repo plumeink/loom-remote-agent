@@ -27,12 +27,12 @@ class Ois(BaseHTTPRequestHandler):
         if self.path == "/.well-known/loom-oi":
             return self.reply(200, {"product": self.server.product, "protocol": "loom-oi-connect.v1",
                                     "instance_id": self.server.identity})
-        if self.path == "/api/v1/consumer/services":
+        if self.path == "/api/v1/consumer/instances":
             granted = self.headers.get("Authorization") == "Bearer fixture-device-token"
-            services = [{"id": "files", "actions": [{"name": "read", "description": "Read file",
+            instances = [{"id": "files", "host": "mac", "channel":"mac","app":"fs","ready": True, "actions": [{"name": "read", "description": "Read file",
                          "inputSchema": {"type": "object"},
                          "source": {"channel": "mac", "app": "fs", "action": "read"}}]}]
-            return self.reply(200, {"services": services if self.server.public or granted else [],
+            return self.reply(200, {"instance_id":self.server.identity,"instances": instances if self.server.public or granted else [],
                                     "requires_pairing": self.server.restricted and not granted})
         self.reply(404, {})
 
@@ -90,20 +90,17 @@ class OiConnect(unittest.TestCase):
             self.assertEqual(upgraded["instance"], public["instance"])
             self.assertFalse(upgraded["authorization_available"])
 
-    def test_existing_legacy_origin_needs_no_protocol_or_credentials(self):
+    def test_reject_manual_service_configuration(self):
         with ois() as peer, Instance() as ra:
             def admin(method, path, body=None):
                 return ra.api(method, path, body, token="admin-token")
-
-            peer.product = "old-version-without-handshake"
-            admin("POST", "plugins", {"id": "legacy", "package": "internal-tools", "version": "1.0.0",
-                                      "enabled": False})
-            original = admin("PATCH", "settings/legacy", {"base_url": peer.url, "catalog_service": "old-catalog",
-                                                          "catalog_credential_ref": "legacy-credential"})
-            result = admin("POST", "oi/connect", {"url": peer.url + "/"})
-            self.assertEqual(result["instance"], "legacy")
-            self.assertFalse(result["enabled"])
-            self.assertEqual(admin("GET", "settings/legacy")["revision"], original["revision"])
+            admin("POST", "plugins", {"id":"office", "package":"internal-tools",
+                                      "version":"2.0.0", "enabled":False})
+            with self.assertRaises(HTTPError) as failure:
+                admin("PATCH", "settings/office", {"transport":"oi-http", "ois_instance_id":peer.identity,
+                       "base_url":peer.url, "catalog_service":"catalog"})
+            self.assertIn(failure.exception.code, [400, 422])
+            failure.exception.close()
             self.assertEqual(peer.requests, [])
 
     def test_url_only_discovery_and_reuse(self):
@@ -149,7 +146,7 @@ class OiConnect(unittest.TestCase):
             settings=admin("GET",f"settings/{key}")
             self.assertEqual(settings["base_url"],peer.url)
             self.assertNotIn("fixture-device-token",json.dumps(settings))
-            self.assertIn(("/api/v1/consumer/services","Bearer fixture-device-token"),peer.requests)
+            self.assertIn(("/api/v1/consumer/instances","Bearer fixture-device-token"),peer.requests)
             # An alternate origin can only refer us to the original binding.
             self.assertEqual(admin("POST","oi/connect",{"url":alias.url})["url"],peer.url)
             self.assertFalse(any(auth for _,auth in alias.requests))

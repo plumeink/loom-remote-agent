@@ -1,6 +1,6 @@
 # 多 OIS 接入、工作区管理与会话多选
 
-**目标待实现。** 设备上的 App 实例通过登记自动发布能力，Agent 和 Session 从同一份授权目录选用。移除独立 Service 及其选择、绑定和回退路径。下文描述终态验收，已有基于 Service 的脚本和实测记录只能证明原版本的覆盖范围。
+**实例选择。** 设备上的 App 实例通过登记自动发布能力，Agent 和 Session 从同一份授权目录选用。移除独立 Service 及其选择、绑定和回退路径。下文描述终态验收，已有基于 Service 的脚本和实测记录只能证明原版本的覆盖范围。
 
 对照[部署脚本与 Compose](../../../deploy/README.md)、[管理调用](../../../src/catalog/workspace_manager.rs)、[Run 多选](../../../src/catalog/run_selection.rs)和[主动刷新](../../../src/engine/tools/refresh.rs)核对实现。Windows 安装和多副本等已有[实测记录](../../acceptance/core-oi-results.md)。真实 Mac 和其他环境按下文分别验收。[职责边界](project.md) · [接入规范](../reference/oi-http-workspaces.md)
 

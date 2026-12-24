@@ -15,19 +15,20 @@ from urllib.error import HTTPError
 from harness import Instance
 
 
-SELF = {"self_get", "self_capabilities", "self_history", "context_preview"}
 FILES = ["list_directory", "find_files", "search_content", "read_file",
          "write_file", "edit_file", "view_image"]
 SHELL = ["exec_command", "write_stdin"]
 SKILLS = ["list_skills", "read_skill"]
 
 
-def source(name, service=None):
-    app = "shell" if name in SHELL else "skills" if name in SKILLS else "filesystem"
-    if service in ("project-one", "project-two"):
-        app = f"{app}-{service}"
-    return {"channel": "host-a", "app": app,
-            "action": "view_image" if name == "view_on_a" else name}
+def source(name, instance=None):
+    if instance == "docs":
+        app = "docs"
+    else:
+        app = "shell" if name in SHELL else "skills" if name in SKILLS else "filesystem"
+        if instance in ("project-one", "project-two"):
+            app = f"{app}-{instance}"
+    return {"channel": "host-a", "app": app, "action": name}
 
 
 def screenshot():
@@ -73,16 +74,14 @@ class OiPeer(BaseHTTPRequestHandler):
                 release.wait(10)
             function = None
             if last["role"] == "user" and isinstance(last["content"], str):
-                if last["content"] == "Read the image format via Lua":
-                    name, args = "code_exec", {"code": "return tools.call('filesystem_view_on_a', {}).content[1].mimeType"}
-                elif last["content"].startswith("use "):
+                if last["content"].startswith("use "):
                     name, args = json.loads(last["content"][4:])
                 else:
-                    name, args = "search_tools", {"query": "filesystem_view_on_a"}
+                    name, args = "view_image", {}
                 function = {"name": name, "arguments": json.dumps(args)}
             elif last["role"] == "tool":
                 found = json.loads(last["content"])
-                if isinstance(found, dict) and found.get("items"):
+                if isinstance(found, dict) and found.get("items") and not getattr(self.server, "search_only", False):
                     name = found["items"][0]["name"]
                     function = {"name": "code_exec", "arguments": json.dumps(
                         {"code": f"return tools.call('{name}', {{}})"})}
@@ -112,98 +111,52 @@ class OiPeer(BaseHTTPRequestHandler):
                     }
                 )
             return
-        sid = self.path.split("/")[-1]
-        token = self.server.required_tokens.get(sid, "consumer")
-        if self.headers.get("Authorization") != "Bearer " + token:
-            self.reply({}, 403)
-            return
-        method = req["method"]
-        if method == "notifications/initialized":
-            self.reply({}, 202)
-            return
-        if method == "initialize":
-            result = {
-                "protocolVersion": req["params"]["protocolVersion"],
-                "capabilities": {"tools": {}},
-            }
-        elif method == "tools/list":
-            if sid not in self.server.services:
-                self.reply({}, 404)
-                return
-            if self.server.fail_list == sid and req["params"].get("cursor"):
-                self.reply({}, 503)
-                return
-            result = {
-                "tools": [
-                    {"name": n, "inputSchema": {"type": "object"}}
-                    for n in self.server.services[sid]
-                ]
-            }
-            if self.server.fail_list == sid:
-                result["tools"] = result["tools"][:1]
-                result["nextCursor"] = "next"
-        elif method == "tools/call" and sid == "catalog":
-            if self.server.fail_directory:
-                self.reply({}, 503)
-                return
-            items = [
-                {
-                    "id": s,
-                    "publish": {"mcp": True},
-                    "actions": [{"name": n, "source": source(n, s)} for n in names],
-                }
-                for s, names in self.server.services.items()
-            ]
-            result = {"content": [], "structuredContent": {"items": items}}
-            if (
-                self.server.hold_directory
-                and not self.server.snapshot_captured.is_set()
-            ):
-                self.server.snapshot_captured.set()
-                self.server.release_snapshot.wait(8)
-        else:
-            self.server.calls.append(req["params"])
-            if sid in ("project-one", "project-two"):
-                result = {"content": [], "structuredContent": {"project": sid, "action": req["params"]["name"]},
-                          "_meta": {"call_id": "oi-" + sid}}
-                self.reply({"jsonrpc": "2.0", "id": req["id"], "result": result})
-                return
-            result = self.server.tool_error or {
-                "content": [
-                    {
-                        "type": "image",
-                        "mimeType": "image/png",
-                        "data": self.server.image,
-                    }
-                ],
-                "_meta": {"call_id": "oi-42"},
-            }
-        self.reply({"jsonrpc": "2.0", "id": req["id"], "result": result})
+        self.reply({}, 404)
 
 
 class NativeOiPeer(OiPeer):
     def do_GET(self):
-        if self.path != "/api/v1/consumer/services":
-            self.reply({}, 404)
-            return
+        if self.path == "/.well-known/loom-oi":
+            return self.reply({"product":"loom-oi", "protocol":"loom-oi-connect.v1", "instance_id":"ois-native"})
+        if self.path != "/api/v1/consumer/instances":
+            return self.reply({}, 404)
         if self.headers.get("Loom-Expected-Instance") != "ois-native":
-            self.reply({}, 409)
-            return
-        self.reply({"services": [
-            {"id": key, "actions": [{"name": name, "inputSchema": {"type": "object"},
-                                     "source": source(name, key)} for name in names]}
-            for key, names in self.server.services.items()
-        ], "requires_pairing": False})
+            return self.reply({}, 409)
+        if self.headers.get("Authorization") != "Bearer consumer":
+            return self.reply({}, 403)
+        if self.server.fail_directory:
+            return self.reply({}, 503)
+        rows = []
+        for key, names in self.server.instances.items():
+            row = {"id": key, "host": "mac", "channel":"host-a", "ready":key != self.server.offline,
+                   "actions":[{"name":name,"inputSchema":{"type":"object"},"host":"mac",
+                               "source":source(name,key)} for name in names]}
+            if key == "docs":
+                row["app"] = key
+            else:
+                project = key.removeprefix("project-")
+                row.update(revision="rev1", metadata={
+                    "workspace_id":project, "alias":project, "manager_ref":"host-manager",
+                    "binding_revision":"rev1", "capabilities":["loom.workspace.v1"],
+                })
+            rows.append(row)
+        if self.server.hold_directory and not self.server.snapshot_captured.is_set():
+            self.server.snapshot_captured.set()
+            self.server.release_snapshot.wait(12)
+        self.reply({"instance_id":"ois-native", "instances":rows, "requires_pairing":False})
 
     def do_POST(self):
         if self.path.endswith("/chat/completions"):
-            super().do_POST()
-            return
+            return super().do_POST()
         if self.path != "/api/v1/exec":
-            self.reply({}, 404)
-            return
+            return self.reply({}, 404)
+        if self.headers.get("Authorization") != "Bearer consumer":
+            return self.reply({}, 403)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.headers.get("Loom-Expected-Instance"), body))
+        ref = body["instance_ref"]
+        if ref.startswith("project-"):
+            return self.reply({"call_id":"oi-" + ref, "result":{"project":ref, "action":body["action"]}})
         if self.server.tool_error:
             self.reply(self.server.tool_error, 409)
             return
@@ -214,16 +167,16 @@ class NativeOiPeer(OiPeer):
 
 
 class InternalTools(unittest.TestCase):
-    def start_peer(self, handler=OiPeer):
+    def start_peer(self, handler=NativeOiPeer):
         peer = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.addCleanup(peer.server_close)
         self.addCleanup(peer.shutdown)
         threading.Thread(target=peer.serve_forever, daemon=True).start()
-        peer.services = {"workbench": ["view_on_a"], "other": ["other_tool"]}
-        peer.required_tokens = {"catalog": "directory"}
+        peer.instances = {"workbench": ["view_image"], "other": ["read_file"]}
+        peer.search_only = True
         peer.models, peer.calls = [], []
         peer.model_gate = None
-        peer.fail_list, peer.fail_directory = None, False
+        peer.offline, peer.fail_directory = None, False
         peer.tool_error = None
         peer.hold_directory = False
         peer.snapshot_captured, peer.release_snapshot = (
@@ -233,37 +186,46 @@ class InternalTools(unittest.TestCase):
         peer.image = base64.b64encode(screenshot()).decode()
         base = f"http://127.0.0.1:{peer.server_port}"
         env = {
-            "LOOM_MCP_CREDENTIAL_DIRECTORY": "directory",
-            "LOOM_MCP_CREDENTIAL_CONSUMER": "consumer",
-            "LOOM_MCP_CREDENTIAL_PRIVATE": "other-consumer",
+            "LOOM_OI_LOCAL_URL": base,
+            "LOOM_OI_LOCAL_INSTANCE_ID": "ois-native",
+            "LOOM_OI_LOCAL_WORKSPACE_TOKEN": "consumer",
+            "LOOM_OI_LOCAL_OWNER": "qa",
             "LOOM_MODEL_ROUTES": json.dumps(
                 {"vision": {"base_url": base, "model": "fixture", "images": True}}
             ),
         }
         return peer, base, env
 
+    def connection(self, app):
+        def admin(method, path, body=None):
+            return app.api(method, path, body, token="admin-token")
+        plugin, = [p for p in admin("GET", "plugins") if p["package"] == "internal-tools"]
+        key = plugin["id"]
+        admin("PATCH", "settings/" + key, {"auto_sync_instances":False})
+        self.assertTrue(admin("POST", f"plugins/{key}/refresh", {})["healthy"])
+        return key, admin
+
+    def choices(self, admin, agent):
+        admin("POST", "agents", {"id":agent})
+        rows = admin("GET", f"agents/{agent}/capabilities?all=true")
+        return {item["instance_ref"]:{"ref":item["ref"]} for item in rows}
+
     def test_http_catalog_and_dispatch_keep_source_and_receipt_without_mcp(self):
-        peer, base, env = self.start_peer(NativeOiPeer)
+        peer, base, env = self.start_peer()
         with Instance(env) as app:
-            admin = lambda method, path, body=None: app.api(method, path, body, token="admin-token")
-            admin("POST", "plugins", {"id": "office", "enabled": True, "package": "internal-tools", "version": "1.0.0"})
-            admin("PATCH", "settings/office", {"base_url": base, "transport": "oi-http",
-                  "ois_instance_id": "ois-native", "refresh_interval_secs": 300})
-            deadline = time.monotonic() + 10
-            while not admin("GET", "plugins/office/discovery")["healthy"]:
-                if time.monotonic() > deadline:
-                    self.fail("native OI service discovery did not finish")
-                time.sleep(0.08)
-            ts = "office.workbench"
-            admin("POST", "agents", {"id": "native", "tools": [{"toolset": ts}], "grants": {"toolsets": [ts]}})
+            _, admin = self.connection(app)
+            items = self.choices(admin, "native")
+            selected = [items["workbench"]]
+            admin("PATCH", "agents/native", {"allowed_selection":selected, "default_selection":selected})
+
             def invoke():
                 sid = app.api("POST", "sessions", {"agent_id": "native"})["id"]
                 rid = app.send(sid, "Read the image")["run_id"]
                 self.assertEqual(app.wait(rid)["status"], "completed")
                 return app.api("GET", f"runs/{rid}/tool-calls")[-1]
             call = invoke()
-            self.assertEqual(peer.calls, [("ois-native", {"service": "workbench", "action": "view_on_a",
-                             "arguments": {}, "expected_source": source("view_on_a")})])
+            self.assertEqual(peer.calls, [("ois-native", {"instance_ref": "workbench", "action": "view_image", "expected_revision":"rev1",
+                             "arguments": {}, "expected_source": source("view_image")})])
             self.assertEqual(call["binding"]["transport"], "http")
             self.assertEqual(call["oi_call_id"], "http-42")
             self.assertEqual(call["result"]["content"][0]["data"], peer.image)
@@ -284,43 +246,20 @@ class InternalTools(unittest.TestCase):
                 self.fail("unknown HTTP outcome was recorded as terminal or lost its OI call ID")
             self.assertEqual(len(peer.calls), 3)
 
-    def test_one_agent_two_workspaces_and_an_ordinary_service(self):
+    def test_one_agent_two_workspaces_and_an_ordinary_instance(self):
         peer, base, env = self.start_peer()
         actions = FILES + SHELL + SKILLS
-        peer.services = {service: actions for service in ("project-one", "project-two")}
-        peer.services["docs"] = ["lookup"]
-        profiles = [
-            {"instance": "office", "workspace_ref": project}
-            for project in ("one", "two")
-        ]
+        peer.instances = {ref: actions for ref in ("project-one", "project-two")}
+        peer.instances["docs"] = ["lookup"]
         with Instance(env) as app:
-            def admin(method, path, body=None):
-                return app.api(method, path, body, token="admin-token")
-
-            admin("POST", "plugins", {"id": "office", "package": "internal-tools",
-                                      "version": "1.0.0", "enabled": True})
-            settings = {
-                "base_url": base, "catalog_service": "catalog",
-                "catalog_credential_ref": "directory", "consumer_credential_ref": "consumer",
-                "refresh_interval_secs": 300,
-                "workspaces": [{"workspace_ref": p["workspace_ref"],
-                                "service": "project-" + p["workspace_ref"],
-                                "host": "mac", "channel": "host-a"}
-                               for p in profiles],
-            }
-            admin("PATCH", "settings/office", settings)
-            deadline = time.monotonic() + 10
-            while not admin("GET", "plugins/office/discovery")["healthy"]:
-                if time.monotonic() >= deadline:
-                    self.fail("workspace fixture discovery timed out")
-                time.sleep(0.08)
-            sets = ["office." + sid for sid in peer.services]
-            admin("POST", "agents", {"id": "both", "tools": [{"toolset": s} for s in sets],
-                                     "grants": {"toolsets": sets}})
+            key, admin = self.connection(app)
+            choices = self.choices(admin, "both")
+            admin("PATCH", "agents/both", {"allowed_selection":list(choices.values())})
             options = app.api("GET", "agents/both/workspaces")
             self.assertEqual({o["workspace_ref"] for o in options}, {"one", "two"})
-            sessions = [app.api("POST", "sessions", {"agent_id": "both", "workspace": p})["id"]
-                        for p in profiles]
+            sessions = [app.api("POST", "sessions", {"agent_id": "both",
+                         "selection": [choices["project-"+project],choices["docs"]]})["id"]
+                        for project in ("one", "two")]
 
             def invoke(session, name, arguments):
                 rid = app.send(session, "use " + json.dumps([name, arguments]))["run_id"]
@@ -332,15 +271,13 @@ class InternalTools(unittest.TestCase):
                 call = calls[-1]
                 self.assertEqual(call["status"], "completed", call.get("error"))
                 self.assertEqual(call["result"]["structuredContent"]["project"], expected)
-                self.assertEqual(call["binding"]["service"], expected)
+                self.assertEqual(call["binding"]["instance_ref"], expected)
                 self.assertEqual(call["oi_call_id"], "oi-" + expected)
 
             assert_project(invoke(sessions[0], "exec_command", {"cmd": "pwd"}), "project-one")
-            self.assertEqual(
-                {tool["function"]["name"] for tool in peer.models[0]["tools"]},
-                set(actions) | SELF | {"search_tools", "refresh_context", "code_exec"},
-            )
-            self.assertNotIn("filesystem_lookup", json.dumps(peer.models[0]["tools"]))
+            direct = {tool["function"]["name"] for tool in peer.models[0]["tools"]}
+            self.assertTrue(set(actions) <= direct)
+            self.assertNotIn("docs_lookup", direct)
 
             def workspace_hint(request):
                 return next(m["content"] for m in request["messages"]
@@ -348,9 +285,7 @@ class InternalTools(unittest.TestCase):
 
             self.assertIn("mac/one", workspace_hint(peer.models[0]))
             second_start = len(peer.models)
-            assert_project(invoke(sessions[1], "code_exec", {
-                "code": "return tools.call('read_file', {path='result.txt'})",
-            }), "project-two")
+            assert_project(invoke(sessions[1], "read_file", {"path":"result.txt"}), "project-two")
             def schemas(req):
                 return {t["function"]["name"]: t["function"]["parameters"] for t in req["tools"]}
             first, second = schemas(peer.models[0]), schemas(peer.models[second_start])
@@ -360,189 +295,108 @@ class InternalTools(unittest.TestCase):
             self.assertIn("mac/two", workspace_hint(peer.models[second_start]))
             assert_project(invoke(sessions[0], "list_skills", {}), "project-one")
 
-            denied, = invoke(sessions[1], "filesystem_lookup", {})
+            denied, = invoke(sessions[1], "docs_lookup", {})
             self.assertEqual(denied["status"], "failed")
             before = len(peer.calls)
-            found, program, child = invoke(sessions[1], "search_tools", {"query": "filesystem_lookup"})
-            self.assertEqual(found["result"]["items"][0]["name"], "filesystem_lookup")
-            self.assertNotIn("office.docs.lookup", str(found["result"]))
-            self.assertEqual(child["parent_id"], program["id"])
-            self.assertEqual(child["tool_id"], "office.docs.lookup")
-            self.assertEqual(len(peer.calls), before + 1)
-            self.assertEqual(peer.calls[-1]["name"], "lookup")
+            found, = invoke(sessions[1], "search_tools", {"query":"docs_lookup"})
+            self.assertEqual(found["result"]["items"][0]["name"], "docs_lookup")
+            self.assertNotIn(key + ".docs.lookup", str(found["result"]))
+            self.assertEqual(len(peer.calls), before)
             entered, release = threading.Event(), threading.Event()
             peer.model_gate = (entered, release)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 active = pool.submit(invoke, sessions[0], "read_file", {"path": "result.txt"})
                 try:
                     self.assertTrue(entered.wait(8), "first workspace model call was not reached")
-                    app.api("PATCH", "sessions/" + sessions[0], {"workspace": profiles[1]})
+                    path = "sessions/" + sessions[0]
+                    app.api("PATCH", path, {"expected_revision":app.api("GET",path)["revision"],
+                            "selection":[choices["project-two"]]})
                 finally:
                     release.set()
-                assert_project(active.result(timeout=15), "project-one")
+                denied, = active.result(timeout=30)
+                self.assertEqual(denied["status"], "failed")
+                self.assertEqual(len(peer.calls), before)
             assert_project(invoke(sessions[0], "read_file", {"path": "result.txt"}), "project-two")
 
-    def test_service_grants_sync_calls_and_native_images(self):
+    def test_instance_grants_sync_calls_and_native_images(self):
         peer, base, env = self.start_peer()
         with Instance(env) as app:
-
-            def admin(method, path, body=None):
-                return app.api(method, path, body, token="admin-token")
-
+            key, admin = self.connection(app)
             def refresh():
-                return admin("POST", "plugins/office/refresh", {})
+                return admin("POST", f"plugins/{key}/refresh", {})
 
-            def wait_until_ready():
-                until = time.monotonic() + 10
-                while not admin("GET", "plugins/office/discovery")["healthy"]:
-                    if time.monotonic() > until:
-                        self.fail("automatic Service discovery did not finish")
-                    time.sleep(0.08)
+            choices = self.choices(admin, "whole")
+            set_id = key + ".workbench"
+            binding = [choices["workbench"]]
+            admin("PATCH","agents/whole",{"allowed_selection":binding,"default_selection":binding})
+            single = [dict(binding[0], actions=["view_image"])]
+            admin("POST","agents",{"id":"single","allowed_selection":single,"default_selection":single})
 
-            admin(
-                "POST",
-                "plugins",
-                {
-                    "id": "office",
-                    "enabled": True,
-                    "package": "internal-tools",
-                    "version": "1.0.0",
-                },
-            )
-            admin(
-                "PATCH",
-                "settings/office",
-                {
-                    "base_url": base,
-                    "catalog_service": "catalog",
-                    "catalog_credential_ref": "directory",
-                    "consumer_credential_ref": "consumer",
-                    "refresh_interval_secs": 300,
-                },
-            )
-            wait_until_ready()
-            peer.required_tokens["other"] = "other-consumer"
-            restricted = {s["id"]: s for s in refresh()["services"]}
-            self.assertFalse(restricted["office.other"]["ready"])
-            self.assertIn("403", restricted["office.other"]["error"])
-            self.assertTrue(restricted["office.workbench"]["ready"])
-            admin(
-                "PATCH",
-                "settings/office",
-                {"service_credentials": {"other": "private"}},
-            )
-            wait_until_ready()
-            set_id = "office.workbench"
-            binding = [{"toolset": set_id}]
-            for agent, grants in [
-                ("whole", {"toolsets": [set_id]}),
-                ("single", {"tools": [set_id + ".view_on_a"]}),
-            ]:
-                admin(
-                    "POST", "agents", {"id": agent, "tools": binding, "grants": grants}
-                )
-
-            # A rejected selection must neither create an Agent nor overwrite
-            # an existing one. Member-level grants remain narrower than a set.
             with self.assertRaises(HTTPError) as denied:
-                admin("POST", "agents", {"id": "none", "tools": binding, "grants": {}})
-            with denied.exception as error:
-                self.assertEqual(error.code, 400)
-                self.assertIn(set_id, json.load(error)["error"])
-            unbound = admin("POST", "agents", {"id": "none", "tools": [], "grants": {}})
+                admin("POST","agents",{"id":"none","allowed_selection":[],"default_selection":binding})
+            denied.exception.close()
+            unbound = admin("POST","agents",{"id":"none","allowed_selection":[]})
             with self.assertRaises(HTTPError) as denied:
-                app.api("PATCH", "agents/none", {"tools": binding})
-            with denied.exception as error:
-                self.assertEqual(error.code, 400)
-                self.assertIn(set_id, json.load(error)["error"])
-            self.assertEqual(app.api("GET", "agents/none"), unbound)
+                app.api("PATCH","agents/none",{"default_selection":binding})
+            denied.exception.close()
+            self.assertEqual(app.api("GET","agents/none"),unbound)
 
             def names(agent):
-                return [
+                return sorted(
                     t["model_name"]
                     for t in app.api("GET", "agents/" + agent + "/tools") if t["source"] == "oi"
-                ]
-
+                )
             self.assertEqual(names("none"), [])
-            peer.services["workbench"].append("new_tool")
+            peer.instances["workbench"].append("list_directory")
             refresh()
             self.assertEqual(names("none"), [])
-            self.assertEqual(names("single"), ["filesystem_view_on_a"])
-            self.assertEqual(names("whole"), ["filesystem_new_tool", "filesystem_view_on_a"])
+            self.assertEqual(names("single"), ["view_image"])
+            self.assertEqual(names("whole"), ["list_directory", "view_image"])
             sid = app.api("POST", "sessions", {"agent_id": "whole"})["id"]
             rid = app.send(sid, "Read the image")["run_id"]
             run = app.wait(rid)
             self.assertEqual(
                 run["status"], "completed", run.get("error") or run.get("stop_reason")
             )
-            search, program, call = app.api("GET", "runs/" + rid + "/tool-calls")
-            self.assertEqual(search["tool_id"], "search_tools")
-            self.assertEqual(search["result"]["items"][0]["name"], "filesystem_view_on_a")
-            self.assertEqual((program["tool_id"], call["parent_id"]), ("code_exec", program["id"]))
-            self.assertEqual(call["tool_id"], set_id + ".view_on_a")
-            self.assertEqual(call["oi_call_id"], "oi-42")
-            self.assertEqual(call["binding"]["source"], source("view_on_a"))
-            self.assertEqual(
-                peer.calls[0]["_meta"]["loom.expected_source"], source("view_on_a")
-            )
+            call, = app.api("GET", "runs/" + rid + "/tool-calls")
+            self.assertEqual(call["tool_id"], set_id + ".view_image")
+            self.assertEqual(call["oi_call_id"], "http-42")
+            self.assertEqual(call["binding"]["source"], source("view_image"))
+            self.assertEqual(peer.calls[0][1]["expected_source"], source("view_image"))
             self.assertEqual(call["result"]["content"][0]["data"], peer.image)
-            first, after_search, second = peer.models
-            self.assertEqual({t["function"]["name"] for t in first["tools"]}, SELF | {"search_tools", "refresh_context", "code_exec"})
-            self.assertNotIn("view_on_a", json.dumps(first["tools"]))
-            self.assertEqual(first["tools"], after_search["tools"])
-            self.assertEqual(second["messages"][-2]["tool_call_id"], "tc-code_exec")
+            first, second = peer.models
+            self.assertIn("view_image", {t["function"]["name"] for t in first["tools"]})
+            self.assertEqual(second["messages"][-2]["tool_call_id"], "tc-view_image")
             self.assertNotIn(peer.image[:80], second["messages"][-2]["content"])
-            self.assertEqual(
-                second["messages"][-1]["content"][-1]["image_url"]["url"],
-                "data:image/png;base64," + peer.image,
-            )
+            self.assertEqual(second["messages"][-1]["content"][-1]["image_url"]["url"],
+                             "data:image/png;base64," + peer.image)
 
-            sid = app.api("POST", "sessions", {"agent_id": "whole"})["id"]
-            via_lua = app.send(sid, "Read the image format via Lua")["run_id"]
-            self.assertEqual(app.wait(via_lua)["status"], "completed")
-            outer, child = app.api("GET", f"runs/{via_lua}/tool-calls")
-            self.assertEqual((outer["tool_id"], outer["result"]), ("code_exec", "image/png"))
-            self.assertEqual(child["parent_id"], outer["id"])
-            self.assertEqual(child["entry"], "program")
-            self.assertEqual(child["tool_id"], call["tool_id"])
-            self.assertEqual(child["binding"], call["binding"])
-            self.assertEqual(child["oi_call_id"], "oi-42")
-            self.assertEqual(len(peer.calls), 2)
-
-            peer.tool_error = {
-                "isError": True,
-                "content": [{"type": "text", "text": "image file missing"}],
-                "structuredContent": {"error": {"code": "FILE_NOT_FOUND"}},
-                "_meta": {"call_id": "oi-43"},
-            }
+            peer.tool_error = {"call_id":"oi-43", "error":{"code":"FILE_NOT_FOUND","message":"image file missing"}}
             sid = app.api("POST", "sessions", {"agent_id": "whole"})["id"]
             failed_run = app.send(sid, "Read the missing image")["run_id"]
             app.wait(failed_run)
             failed = next(c for c in app.api("GET", "runs/" + failed_run + "/tool-calls")
-                          if c["tool_id"] == set_id + ".view_on_a")
+                          if c["tool_id"] == set_id + ".view_image")
             self.assertEqual(
                 (failed["status"], failed["oi_call_id"]), ("failed", "oi-43")
             )
-            self.assertEqual(failed["result"], peer.tool_error)
-
-            peer.services["other"].append("view_on_a")
+            self.assertEqual(failed["result"]["structuredContent"]["error"], peer.tool_error["error"])
+            peer.instances["other"].append("view_image")
             refresh()
-            admin("PATCH", "agents/whole", {
-                "tools": binding + [{"toolset": "office.other"}],
-                "grants": {"toolsets": [set_id, "office.other"]},
-            })
-            self.assertEqual(names("whole").count("filesystem_view_on_a"), 2)
+            both = list(choices.values())
+            admin("PATCH", "agents/whole", {"allowed_selection":both,"default_selection":both})
+            self.assertEqual(names("whole").count("view_image"), 2)
             routes = {t["target"] for t in app.api("GET", "agents/whole/tools")
-                      if t.get("model_name") == "filesystem_view_on_a"}
-            self.assertEqual(routes, {"workbench", "other"})
-            admin("PATCH", "agents/whole", {"tools": binding, "grants": {"toolsets": [set_id]}})
-            peer.fail_list = "workbench"
+                      if t.get("model_name") == "view_image"}
+            self.assertEqual(routes, {"mac/workbench", "mac/other"})
+            admin("PATCH","agents/whole",{"allowed_selection":binding,"default_selection":binding})
+            peer.offline = "workbench"
             status = refresh()
-            cached = next(s for s in status["services"] if s["id"] == set_id)
+            cached = next(s for s in status["instances"] if s["id"] == set_id)
             self.assertFalse(cached["ready"])
             self.assertEqual(len(cached["members"]), 2)
             self.assertEqual(names("whole"), [])
-            peer.fail_list, peer.fail_directory = None, True
+            peer.offline, peer.fail_directory = None, True
             self.assertFalse(refresh()["healthy"])
             peer.fail_directory = False
             peer.hold_directory = True
@@ -550,9 +404,9 @@ class InternalTools(unittest.TestCase):
                 stale = executor.submit(refresh)
                 try:
                     self.assertTrue(peer.snapshot_captured.wait(3))
-                    del peer.services["workbench"]
+                    del peer.instances["workbench"]
                     self.assertEqual(
-                        [s["id"] for s in refresh()["services"]], ["office.other"]
+                        [s["id"] for s in refresh()["instances"]], [key + ".other"]
                     )
                 finally:
                     peer.release_snapshot.set()
@@ -561,7 +415,7 @@ class InternalTools(unittest.TestCase):
                 self.assertEqual(superseded.exception.code, 409)
                 superseded.exception.close()
             self.assertEqual(
-                [s["id"] for s in admin("GET", "plugins/office/discovery")["services"]],
-                ["office.other"],
+                [s["id"] for s in admin("GET", f"plugins/{key}/discovery")["instances"]],
+                [key + ".other"],
             )
             self.assertEqual(names("whole"), [])

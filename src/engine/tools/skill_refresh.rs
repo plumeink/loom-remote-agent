@@ -183,7 +183,7 @@ pub(super) async fn execute(
             "target":tool["target"],"list_tool":tool["model_name"],"items":rows});
         // Opaque references belong to the issuing Skills instance.
         if let Some(reader) = action(tools, project, "read_skill").filter(authorized)
-            && reader["binding"]["service"] == tool["binding"]["service"]
+            && reader["binding"]["instance_ref"] == tool["binding"]["instance_ref"]
             && ["channel", "app"].iter().all(|field| {
                 reader["binding"]["source"][*field] == tool["binding"]["source"][*field]
             })

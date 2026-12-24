@@ -79,7 +79,7 @@ MANAGEMENT_ACTIONS = frozenset(
         "list_tools",
         "list_toolsets",
         "list_workspaces",
-        "list_services",
+        "list_capabilities",
         "list_models",
         "list_plugins",
         "get_plugin",
@@ -131,7 +131,7 @@ def management_policy(value):
             "create_agent" not in value["actions"]
             or not isinstance(delegation, dict)
             or delegation.keys()
-            - {"grants", "allowed_workspaces", "workspace_policy", "self_management"}
+            - {"grants", "allowed_selection", "self_management"}
         ):
             raise ValueError("Only create_agent can delegate approved scopes")
     pins = value.get("source_digests", {})
@@ -194,16 +194,26 @@ def exports_for(ra, ois, management, home):
     return saved
 
 
+def local_ref(channel, app):
+    """The combined distribution pins Host=channel and package=instance.
+
+    Bootstrap only: SDK callbacks must be scoped before the first registration.
+    Consumers always select refs from the authorized directory.
+    """
+    parts = json.dumps([channel, channel, app, app], separators=(",", ":"))
+    return "inst-" + hashlib.sha256(parts.encode()).hexdigest()[:30]
+
+
 def endpoint(realm, origin, owner, exports):
     validate_exports(exports)
     entries = []
     if exports["home"]:
         entries.extend(
             {
-                "service": "ra-home",
+                "instance_ref": local_ref("ra-main", "ra-home"),
                 "action": s["action"],
                 "expected_source": s,
-                "principal": "consumer:ra-home:OI_HOME",
+                "principal": "consumer:" + local_ref("ra-main", "ra-home") + ":OI_HOME",
                 "owner": owner,
                 "agents": ["assistant"],
             }
@@ -216,14 +226,14 @@ def endpoint(realm, origin, owner, exports):
         delegate = policy.pop("delegate", None)
         entries.extend(
             {
-                "service": "remote-agent",
+                "instance_ref": local_ref("ra-main", "remote-agent"),
                 "action": name,
                 "expected_source": {
                     "channel": "ra-main",
                     "app": "remote-agent",
                     "action": name,
                 },
-                "principal": "consumer:remote-agent:OI_ACCESS",
+                "principal": "consumer:" + local_ref("ra-main", "remote-agent") + ":OI_ACCESS",
                 "owner": owner,
                 "caller_peer": "ra-main",
                 **policy,
@@ -246,7 +256,7 @@ def endpoint(realm, origin, owner, exports):
         "consumer_token_env": "OI_ACCESS",
         "origin": origin,
         "executor": {
-            "service": "code-mode",
+            "instance_ref": local_ref("server", "code-mode"),
             "action": "execute",
             "expected_source": EXECUTE,
         },
@@ -257,22 +267,17 @@ def endpoint(realm, origin, owner, exports):
 def server_config(root, realm, url, tls, pg, exports):
     validate_exports(exports)
 
-    def service(members, credential="OI_ACCESS"):
+    def grant(channel, app, actions, credential="OI_ACCESS"):
         return {
-            "actions": [{"name": s["action"], "source": s} for s in members],
+            "channel": channel, "app": app, "actions": list(actions),
             "access": {"credential_env": credential},
         }
 
-    services = {"code-mode": service([EXECUTE])}
+    grants = [grant("server", "code-mode", ["execute"])]
     if exports["home"]:
-        services["ra-home"] = service(HOME, "OI_HOME")
-    if grant := exports["management"]:
-        services["remote-agent"] = service(
-            [
-                {"channel": "ra-main", "app": "remote-agent", "action": name}
-                for name in grant["actions"]
-            ]
-        )
+        grants.append(grant("ra-main", "ra-home", (m["action"] for m in HOME), "OI_HOME"))
+    if policy := exports["management"]:
+        grants.append(grant("ra-main", "remote-agent", policy["actions"]))
     server = {
         "listen": ("0.0.0.0" if tls else "127.0.0.1") + ":" + str(urlsplit(url).port),
         "public_url": url,
@@ -318,12 +323,12 @@ def server_config(root, realm, url, tls, pg, exports):
                 "credential_env": "OI_CHANNEL",
                 "delegate_actions": ["code-mode.execute"],
                 "managed_apps": ["workspace-manager"],
-                "publish_credential_env": "OI_ACCESS",
+                "project_credential_env": "OI_ACCESS",
                 "management_credential_env": "OI_ACCESS",
             },
             "ra-main": {"expected_host_id": "ra-main", "credential_env": "OI_REVERSE"},
         },
-        "services": services,
+        "instance_grants": grants,
     }
 
 
@@ -394,10 +399,7 @@ def initialize(
     expected = server_config(ois, namespace, url, compose, pg, exports)
     actual = config(ois, "ois.yaml", expected)
     if (
-        any(
-            actual.get("services", {}).get(service) != expected["services"].get(service)
-            for service in ("ra-home", "remote-agent")
-        )
+        actual.get("instance_grants") != expected["instance_grants"]
         or actual.get("core", {}).get("peers", {}).get("ra-main")
         != expected["core"]["peers"]["ra-main"]
     ):
@@ -686,30 +688,35 @@ def client(stack, root, bundle, env, bind, reuse):
     def check():
         result = api(
             url,
-            "/api/v1/consumer/services",
+            "/api/v1/consumer/instances",
             env["LOOM_OI_LOCAL_WORKSPACE_TOKEN"],
             ca=ca,
             expected=identity,
         )
         if result.get("instance_id") != identity:
             raise RuntimeError("Unexpected OIS catalog")
-        return [s for s in result["services"] if s.get("ready", True)]
+        return [s for s in result["instances"] if s.get("ready", True)]
 
     deadline = time.monotonic() + (2 if reuse else 30)
     while True:
         catalog = check()
         executor = any(
-            s["id"] == "code-mode" and any(a["name"] == "execute" for a in s["actions"])
+            s.get("app") == "code-mode" and any(a.get("source") == EXECUTE for a in s["actions"])
             for s in catalog
         )
         workspace = any(
-            s.get("workspaces")
-            or "loom.workspace.v1" in s.get("metadata", {}).get("capabilities", [])
+            "loom.workspace.v1" in s.get("metadata", {}).get("capabilities", [])
             for s in catalog
         )
         if (executor and workspace) or time.monotonic() > deadline:
             break
         time.sleep(0.3)
+    if executor and not reuse:
+        peer["executor"]["instance_ref"] = next(
+            row["id"] for row in catalog if row.get("app") == "code-mode"
+            and any(a.get("source") == EXECUTE for a in row["actions"])
+        )
+        env["LOOM_OI_PEERS"] = json.dumps({identity: peer})
     print(
         "OIS catalog",
         identity,
@@ -721,7 +728,7 @@ def client(stack, root, bundle, env, bind, reuse):
     )
     if not executor:
         print(
-            "Check the code-mode package and its execute Service grant on OIC.",
+            "Check the code-mode package and its execute grant on OIC.",
             flush=True,
         )
     archive = bundle / "oic-windows-amd64.zip"
@@ -770,12 +777,12 @@ def main():
         "--ra-management",
         type=Path,
         metavar="POLICY.json",
-        help="Publish selected remote-agent Service actions on first combined startup (or set LOOM_RA_MANAGEMENT to the JSON policy)",
+        help="Publish selected remote-agent actions on first combined startup (or set LOOM_RA_MANAGEMENT to the JSON policy)",
     )
     p.add_argument(
         "--ra-home",
         action="store_true",
-        help="Publish the assistant YAML maintenance Service with its own credential on first combined startup",
+        help="Publish the assistant YAML maintenance App with its own credential on first combined startup",
     )
     p.add_argument("--bind", default="127.0.0.1:7331")
     p.add_argument("--ois-port", type=int, default=OIS_PORT)

@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from acceptance_install_refresh import BROWSE, GITHUB, HOST, MANAGER, SERVICE
+from acceptance_install_refresh import BROWSE, GITHUB, HOST, EXPORTS
 from harness import Instance, free_port
 from oi_workspace_e2e import eventually, launch, lua_literal, write
 
@@ -51,12 +51,12 @@ class Fixture(BaseHTTPRequestHandler):
         step = None
         if n == 0:
             step = ("search_tools", {"query": "plan_install"})
-        elif n == 1 and MANAGER + "_plan_install" in content:
+        elif n == 1 and "oic_plan_install" in content:
             step = (
                 "code_exec",
                 {
                     "code": "return tools.call("
-                    + lua_literal(MANAGER + "_plan_install")
+                    + lua_literal("oic_plan_install")
                     + ","
                     + lua_literal(self.server.plan)
                     + ").structuredContent.plan_id"
@@ -69,7 +69,7 @@ class Fixture(BaseHTTPRequestHandler):
                     "code_exec",
                     {
                         "code": "return tools.call("
-                        + lua_literal(MANAGER + "_install_app")
+                        + lua_literal("oic_install_app")
                         + ","
                         + lua_literal({"plan_id": plan_id})
                         + ")"
@@ -169,7 +169,6 @@ def run(args, folder, stack):
             "name": "browser-a",
             "config": {"state_dir": args.state.resolve().as_posix()},
         },
-        "service": SERVICE,
     }
     env = dict(os.environ)
     for name in ("TEST_ADMIN", "TEST_CONSUMER", "TEST_CHANNEL"):
@@ -194,9 +193,7 @@ def run(args, folder, stack):
                     "expected_host_id": HOST,
                     "credential_env": "TEST_CHANNEL",
                     "management_actions": actions,
-                    "publish_services": ["browser"],
                     "management_credential_env": "TEST_CONSUMER",
-                    "publish_credential_env": "TEST_CONSUMER",
                 }
             },
         },
@@ -232,21 +229,8 @@ def run(args, folder, stack):
         if os.environ.get("LOOM_DATABASE_URL"):
             srv["core"]["database_env"] = "LOOM_DATABASE_URL"
         srv["channels"][HOST]["delegate_actions"] = ["code-mode.execute"]
-        srv["services"] = {
-            "code-mode": {
-                "access": {"credential_env": "TEST_CONSUMER"},
-                "actions": [
-                    {
-                        "name": "execute",
-                        "source": {
-                            "channel": HOST,
-                            "app": "code-mode",
-                            "action": "execute",
-                        },
-                    }
-                ],
-            }
-        }
+        srv["instance_grants"] = [{"access": {"credential_env": "TEST_CONSUMER"}, "channel": HOST,
+                                   "app": "code-mode", "actions": ["execute"]}]
         write(folder / "ois.yaml", srv)
     for name in ("ois", "oic"):
         exe = args.bin.resolve() / (name + (".exe" if os.name == "nt" else ""))
@@ -279,6 +263,10 @@ def run(args, folder, stack):
                 check=True,
                 timeout=90,
             )
+        def executor():
+            rows = request(url + "/api/v1/consumer/instances", token=env["TEST_CONSUMER"])["instances"]
+            return next((row["id"] for row in rows if row["ready"] and row["app"] == "code-mode"), None)
+
         peer = {
             "realm": realm,
             "endpoint": "ois-main",
@@ -288,7 +276,7 @@ def run(args, folder, stack):
             "consumer_token_env": "TEST_CONSUMER",
             "origin": url,
             "executor": {
-                "service": "code-mode",
+                "instance_ref": eventually(executor),
                 "action": "execute",
                 "expected_source": {
                     "channel": HOST,
@@ -323,33 +311,18 @@ def run(args, folder, stack):
         method, path, body, "admin-token", key
     )
 
-    def manager():
-        return next(
-            (
-                s
-                for s in admin("GET", "catalog/toolsets")
-                if s.get("service") == MANAGER and s.get("ready")
-            ),
-            None,
-        )
+    admin("POST", "agents", {"id": "primary"})
 
-    service = eventually(manager)
-    assert service["kind"] == "host-manager", service["kind"]
-    actions = [service["id"] + "." + name for name in ["plan_install", "install_app"]]
-    admin(
-        "POST",
-        "agents",
-        {
-            "id": "primary",
-            "tools": [{"tool": k} for k in actions],
-            "grants": {"tools": actions},
-            "default_services": [],
-        },
-    )
+    def manager():
+        rows = admin("GET", "agents/primary/capabilities?all=true")
+        return next((row for row in rows if row["host"] == HOST and row["management"]
+                     and {"plan_install", "install_app"} <= {a["id"] for a in row["actions"]}), None)
+
+    device = eventually(manager)
+    selection = [{"ref": device["ref"], "actions": ["plan_install", "install_app"]}]
+    admin("PATCH", "agents/primary", {"allowed_selection": selection, "default_selection": []})
     other = ra.api("POST", "sessions", {"agent_id": "primary"})["id"]
-    sid = ra.api(
-        "POST", "sessions", {"agent_id": "primary", "services": [service["id"]]}
-    )["id"]
+    sid = ra.api("POST", "sessions", {"agent_id": "primary", "selection": selection})["id"]
     rid = ra.send(sid, "Install Browser and open GitHub")["run_id"]
     calls = lambda: ra.api("GET", f"runs/{rid}/tool-calls")
 
@@ -366,13 +339,14 @@ def run(args, folder, stack):
     assert review["host"] == HOST and review["packages"][0]["sha256"] == sha
     assert (
         review["session_id"] == sid
-        and review["instances"][0]["service"]["actions"] == SERVICE["actions"]
+        and set(EXPORTS["actions"]) <= set(review["instances"][0]["exports"]["actions"])
     )
+    installed_ref = review["instances"][0]["exports"]["instance_ref"]
     if args.native:
         first = ra
         ra = stack.enter_context(Instance(settings, home=folder / "pod-b"))
         assert first.home != ra.home and first.port != ra.port
-        assert ra.api("GET", "sessions/" + sid)["services"] == [service["id"]]
+        assert ra.api("GET", "sessions/" + sid)["selection"] == selection
         assert (
             next(c for c in calls() if c["id"] == pending["id"])["install_review"]
             == review
@@ -429,8 +403,8 @@ def run(args, folder, stack):
     admin("POST", approval_path, decision, "confirm-browser")
     run = ra.wait(rid, timeout=160)
     assert run["status"] == "completed", (run.get("error"), summary())
-    assert ra.api("GET", "sessions/" + other)["services"] == []
-    assert ra.api("GET", "agents/primary")["default_services"] == []
+    assert ra.api("GET", "sessions/" + other)["selection"] == []
+    assert ra.api("GET", "agents/primary")["default_selection"] == []
     answer = model.requests[-1]["messages"][-1]["content"]
     assert GITHUB in answer and "tab_id" in answer and "chrome-error:" not in answer, (
         summary()
@@ -488,7 +462,7 @@ def run(args, folder, stack):
         admin(
             "PATCH",
             "agents/primary",
-            {"tools": [{"tool": k} for k in actions], "grants": {"tools": actions}},
+            {"allowed_selection": selection},
         )
         assert "browser_open_tab" not in str(preview())
         print("An existing Session cannot use a revoked Agent grant.", flush=True)
@@ -503,10 +477,10 @@ def run(args, folder, stack):
 
         def withdrawn():
             state = admin(
-                "POST", "plugins/" + service["id"].rsplit(".", 1)[0] + "/refresh", {}
+                "POST", "plugins/" + device["instance"] + "/refresh", {}
             )
             return not any(
-                s["service"] == "browser" and s["ready"] for s in state["services"]
+                s["instance_ref"] == installed_ref and s["ready"] for s in state["instances"]
             )
 
         eventually(withdrawn)
@@ -514,7 +488,7 @@ def run(args, folder, stack):
             request(
                 url + "/api/v1/exec",
                 {
-                    "service": "browser",
+                    "instance_ref": installed_ref,
                     "action": "create_session",
                     "arguments": {},
                     "expected_source": {
@@ -529,7 +503,7 @@ def run(args, folder, stack):
         except HTTPError as exc:
             assert exc.code in (403, 404, 409, 422, 503), exc.code
             exc.close()
-        print("OIS rejected the withdrawn Service.", flush=True)
+        print("OIS rejected the withdrawn instance.", flush=True)
 
 
 if __name__ == "__main__":

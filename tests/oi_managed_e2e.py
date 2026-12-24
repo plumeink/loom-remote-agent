@@ -8,8 +8,6 @@ import argparse
 import json
 import os
 import secrets
-import shutil
-import subprocess
 import tempfile
 import threading
 from contextlib import ExitStack
@@ -34,60 +32,40 @@ def run(bundle, folder, stack):
         "admin": {"token_env": "OI_TEST_ADMIN"},
         "channels": {"channel-" + host: {"expected_host_id": host, "credential_env": "OI_TEST_" + host.upper()}
                      for host in ("local", "remote")},
-        "workspaces": {"credential_env": "OI_TEST_MANAGED"},
+        "workspaces": {"credential_env": "OI_TEST_MANAGED", "management_credential_env": "OI_TEST_MANAGED"},
     })
     launch(stack, bundle / ("ois" + suffix), folder / "ois.yaml", env, folder)
     marker = eventually(lambda: request(origin + "/.well-known/loom-oi"))
 
+    apps = ["filesystem", "shell", "skills"]
+
     def host_client(host, *projects):
         config = folder / (host + ".yaml")
-        settings, labels, manifests = {}, {}, {}
-        for index, project in enumerate(projects):
-            root, home = folder / project, folder / (project + "-home")
-            home.mkdir()
-            package = root / ".agents" / "skills" / "sample"
+        home = folder / (host + "-home")
+        home.mkdir()
+        base = folder / host
+        for project in projects:
+            package = base / project / ".agents" / "skills" / "sample"
             package.mkdir(parents=True)
             (package / "SKILL.md").write_text(
                 f"---\nname: sample\ndescription: Skill for {project}\n---\nInstructions for {project}.\n",
                 encoding="utf-8",
             )
-            for app, options in {
-                "filesystem": {"root": str(root), "read_only": False},
-                "shell": {"default_cwd": str(root)},
-                "skills": {"workspace": str(root), "home": str(home)},
-            }.items():
-                code = app if not index else app + "-" + project
-                manifest = bundle / "apps" / app / "app.yaml"
-                if index:
-                    # Same binaries with distinct App IDs on one OIC.
-                    copy = folder / code
-                    shutil.copytree(manifest.parent, copy)
-                    manifest = copy / "app.yaml"
-                    manifest.write_text(manifest.read_text(encoding="utf-8").replace(
-                        "code: " + app, "code: " + code, 1), encoding="utf-8")
-                settings[code] = options
-                labels[code] = {"project": project}
-                manifests[code] = manifest
         write(config, {
             "version": 1, "state_dir": "./client-" + host,
             "host": {"id": host, "name": host}, "channel": {"id": "channel-" + host},
             "ois": {"url": origin, "credential_env": "OI_TEST_" + host.upper()},
-            "app_config": settings, "workspace_roles": labels,
+            "app_config": {"filesystem": {"read_only": False}, "skills": {"home": str(home)}},
+            "workspace_manager": {
+                "environments": {"projects": str(base)},
+                "packages": {app: str(bundle / "apps" / app / "app.yaml") for app in apps},
+                "default": {"name": projects[0], "alias": projects[0], "environment": "projects",
+                            "directory": projects[0], "apps": apps[:2] if host == "local" else apps},
+            },
         })
-        exe = bundle / ("oic" + suffix)
-        launch(stack, exe, config, env, folder)
-        ctl = [str(exe), "--config", str(config)]
-        eventually(lambda: subprocess.run(ctl + ["status"], env=env, capture_output=True, timeout=4).returncode == 0)
+        launch(stack, bundle / ("oic" + suffix), config, env, folder)
 
-        def load(*codes):
-            for code in codes:
-                proc = subprocess.run(ctl + ["load", str(manifests[code])], env=env, capture_output=True, timeout=35)
-                assert proc.returncode == 0, (code, proc.stdout, proc.stderr)
-
-        return load
-
-    local = host_client("local", "alpha", "beta")
-    local("filesystem", "shell")
+    host_client("local", "alpha", "beta")
     model = ThreadingHTTPServer(("127.0.0.1", 0), OiPeer)
     model.models, model.model_gate = [], None
     stack.callback(model.server_close)
@@ -101,53 +79,62 @@ def run(bundle, folder, stack):
     }))
     original = ra.api("POST", "agents", {"id": "primary"})
 
+    admin = "admin-token"
     def choices(expected):
         def ready():
-            rows = ra.api("GET", "agents/primary/workspaces")
-            if len(rows) == len(expected) and {p["workspace_ref"]: len(p["actions"]) for p in rows} == expected:
-                return {p["workspace_ref"]: {"workspace_ref": p["workspace_ref"], "instance": p["instance"]}
-                        for p in rows}
-
-        result = eventually(ready, timeout=20)
+            rows = ra.api("GET", "agents/primary/workspaces?all=true", token=admin)
+            keyed = {p["host"] + "." + p["alias"]: p for p in rows}
+            if len(rows) == len(expected) and {k: len(p["actions"]) for k, p in keyed.items()} == expected:
+                return keyed
+        result = eventually(ready)
         print("Automatically discovered", expected, flush=True)
         return result
 
-    first = choices({"local.alpha": 9})
-    local("skills")
-    assert first == choices({"local.alpha": 11})
-    local("filesystem-beta", "shell-beta", "skills-beta")
-    remote = host_client("remote", "gamma")
-    remote("filesystem", "shell", "skills")
+    first = choices({"local.alpha": 9})["local.alpha"]
+    manager = next(m for m in ra.api("GET", "workspace-managers", token=admin) if m["host"] == "local")
+    prefix = "workspace-managers/" + manager["instance"] + "/" + manager["instance_ref"] + "/"
+    project = ra.api("POST", prefix + "get_workspace", {"workspace_id": first["workspace_ref"]}, token=admin)
+    ra.api("POST", prefix + "update_workspace", {"workspace_id": first["workspace_ref"],
+        "revision": project["revision"], "changes": {"apps": apps}}, token=admin)
+    assert first["ref"] == choices({"local.alpha": 11})["local.alpha"]["ref"]
+    ra.api("POST", prefix + "create_workspace", {"name": "beta", "alias": "beta", "environment": "projects",
+        "directory": "beta", "apps": apps}, token=admin)
+    host_client("remote", "gamma")
     available = choices({"local.alpha": 11, "local.beta": 11, "remote.gamma": 11})
     assert original == ra.api("GET", "agents/primary")
     assert not any(t["source"] == "oi" for t in ra.api("GET", "agents/primary/tools"))
-    sessions = {ref: ra.api("POST", "sessions", {"agent_id": "primary", "workspace": row})["id"]
+    selection = [{"ref": row["ref"]} for row in available.values()]
+    ra.api("PATCH", "agents/primary", {"allowed_selection": selection}, token=admin)
+    sessions = {ref: ra.api("POST", "sessions", {"agent_id": "primary", "selection": [{"ref": row["ref"]}]})["id"]
                 for ref, row in available.items()}
 
     def invoke(ref, action, args):
         host, project = ref.split(".")
-        rid = ra.send(sessions[ref], "use " + json.dumps([host + "_" + action, args]))["run_id"]
+        rid = ra.send(sessions[ref], "use " + json.dumps([action, args]))["run_id"]
         finished = ra.wait(rid)
         assert finished["status"] == "completed", (action, finished.get("error"))
         calls = ra.api("GET", f"runs/{rid}/tool-calls")
         assert len(calls) == 1 and calls[0]["status"] == "completed", (ref, action, calls)
         call = calls[0]
         assert call["oi_call_id"].startswith("call_")
-        assert call["binding"]["service"] == "ra-workspace-" + host
+        assert call["binding"]["instance_ref"] == available[ref]["instance_ref"]
+        assert call["binding"]["source"]["channel"] == "channel-" + host
         assert call["binding"]["source"]["action"] == action
         offered = {t["function"]["name"] for t in model.models[-1]["tools"]}
-        assert {host + "_" + a for a in FILES + SHELL + SKILLS} <= offered
+        assert set(FILES + SHELL + SKILLS) <= offered
         print("Verified", project, action, flush=True)
         return call["result"]["structuredContent"]
 
     for ref in sessions:
         project = ref.split(".")[1]
-        result = invoke(ref, "exec_command", {"cmd": f"echo from-{project} > result.txt"})
+        cmd = (f"[IO.File]::WriteAllText((Join-Path $PWD 'result.txt'), 'from-{project}')" if os.name == "nt"
+               else f"echo from-{project} > result.txt")
+        result = invoke(ref, "exec_command", {"cmd": cmd})
         assert result["exit_code"] == 0, result
     for ref in sessions:
         project = ref.split(".")[1]
         assert invoke(ref, "read_file", {"path": "result.txt"})["text"].strip() == "from-" + project
-        assert (folder / project / "result.txt").read_text(encoding="utf-8").strip() == "from-" + project
+        assert (folder / ref.split(".")[0] / project / "result.txt").read_text(encoding="utf-8").strip() == "from-" + project
         rows = invoke(ref, "list_skills", {})["items"]
         assert len(rows) == 1 and rows[0]["description"] == "Skill for " + project, rows
         skill = invoke(ref, "read_skill", {"ref": rows[0]["ref"]})

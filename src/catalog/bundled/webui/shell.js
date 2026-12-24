@@ -36,7 +36,7 @@ window.createLoomShell = function createLoomShell(client) {
     }
     add('操作','新建会话','',client.newChat);
     if(isAdmin) add('操作','添加设备','Windows · 设备与工作区',()=>client.openDesk('workspaces'));
-    if(isAdmin) add('操作','接入 OI','连接主机 · 发现 OIS Service 并授权给 Agent',()=>client.openDesk('oi'));
+    if(isAdmin) add('操作','接入 OI','连接主机 · 查看已发布的应用和工作区',()=>client.openDesk('oi'));
     for(const b of nav.querySelectorAll('[data-section]:not([data-section="oi"])'))
       add('管控台',b.lastElementChild.textContent,b.dataset.section,()=>b.click());
     for(const s of sessions)

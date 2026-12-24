@@ -12,7 +12,7 @@ pub(crate) use state::paired_token;
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 
 const DISCOVERY: &str = "/.well-known/loom-oi";
-const CATALOG: &str = "/api/v1/consumer/services";
+const CATALOG: &str = "/api/v1/consumer/instances";
 const PAIRINGS: &str = "/api/v1/consumer/pairings";
 const PROTOCOL: &str = "loom-oi-connect.v1";
 
@@ -199,7 +199,7 @@ async fn grants(
     url: &Url,
     token: Option<&str>,
 ) -> Result<(usize, bool, bool), ApiError> {
-    // The handshake only needs to know whether any Service is visible.
+    // The handshake only needs to know whether any instance is visible.
     let mut req = app
         .catalog
         .oi_http
@@ -219,9 +219,9 @@ async fn grants(
         ));
     }
     let v = json_response(rsp, 16 * 1024 * 1024).await?;
-    let items = v["services"]
+    let items = v["instances"]
         .as_array()
-        .ok_or_else(|| upstream("OIS 缺少服务目录。"))?;
+        .ok_or_else(|| upstream("OIS 缺少应用实例目录。"))?;
     let protected = v["requires_pairing"]
         .as_bool()
         .ok_or_else(|| upstream("OIS 缺少配对状态。"))?;
@@ -246,11 +246,10 @@ struct Bound {
 async fn connections(app: &App, who: &Identity) -> Result<Vec<Bound>, ApiError> {
     let instances = manage(app, who, "GET", "/plugins", json!({})).await?;
     let mut result = Vec::new();
-    for p in instances
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| p["package"] == "internal-tools")
+    for p in
+        instances.as_array().into_iter().flatten().filter(|p| {
+            p["package"] == "internal-tools" && p["version"] == crate::catalog::OI_VERSION
+        })
     {
         let Some(key) = p["id"].as_str() else {
             continue;
@@ -398,7 +397,7 @@ async fn enable(app: &App, who: &Identity, base: &str, identity: &str) -> Result
         let old = match manage(app, who, "GET", &path, json!({})).await {
             Ok(p) => p,
             Err(e) if e.0 == StatusCode::NOT_FOUND => {
-                let new = json!({"id":name,"package":"internal-tools","version":"1.0.0",
+                let new = json!({"id":name,"package":"internal-tools","version":crate::catalog::OI_VERSION,
                     "enabled":false,"oi_onboarding_id":identity,"oi_setup_pending":true});
                 match manage(app, who, "POST", "/plugins", new).await {
                     Ok(p) => p,

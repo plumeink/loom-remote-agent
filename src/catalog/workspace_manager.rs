@@ -84,7 +84,7 @@ impl Catalog {
             }
             let ready = self.source_enabled(&set)?;
             let entry = |host: &str| {
-                json!({"instance":instance,"host":host,"service":null,"ready":false,
+                json!({"instance":instance,"host":host,"instance_ref":null,"ready":false,
                 "actions":[],"projects":[]})
             };
             if set["kind"] == "manager" {
@@ -97,10 +97,10 @@ impl Catalog {
                 let item = hosts
                     .entry((instance.to_owned(), host.to_owned()))
                     .or_insert_with(|| entry(host));
-                if !item["service"].is_null() {
+                if !item["instance_ref"].is_null() {
                     return Err("conflict: multiple managers claim the same host".into());
                 }
-                item["service"] = set["service"].clone();
+                item["instance_ref"] = set["instance_ref"].clone();
                 item["ready"] = json!(ready);
                 item["error"] = set["error"].clone();
                 item["actions"] = json!(
@@ -139,9 +139,9 @@ impl Catalog {
                 let alias = oi_workspace::project_alias(&settings, p)?;
                 let target = oi_workspace::target_label(Some(host), alias)?;
                 item["projects"].as_array_mut().unwrap().push(json!({"workspace_ref":reference,"workspace_id":reference,
-                    "legacy_workspace_ref":p["legacy_workspace_ref"],
+                    "manager_ref":p["manager_ref"],
                     "admitted":settings["auto_workspaces"] == true || oi_workspace::admitted(&settings["admitted_workspaces"],p),
-                    "alias":alias,"target":target,"name":p["name"],"host":host,"service":set["service"],"ready":ready,"error":set["error"],"actions":actions,"sessions":used}));
+                    "alias":alias,"target":target,"name":p["name"],"host":host,"instance_ref":set["instance_ref"],"ready":ready,"error":set["error"],"actions":actions,"sessions":used}));
             }
         }
         Ok(json!(hosts.into_values().collect::<Vec<_>>()))
@@ -151,7 +151,7 @@ impl Catalog {
         &self,
         owner: &str,
         instance: &str,
-        service: &str,
+        instance_ref: &str,
         action: &str,
         mut args: Value,
         key: Option<&str>,
@@ -159,7 +159,7 @@ impl Catalog {
         if !READS.contains(&action) && !MUTATIONS.contains(&action) {
             return Err("invalid: unknown workspace manager operation".into());
         }
-        let set_id = resources::scoped(id(instance)?, id(service)?);
+        let set_id = resources::scoped(id(instance)?, id(instance_ref)?);
         let lookup = || -> R<Value> {
             if !self.manager_available(owner, instance)? {
                 return Err("forbidden: workspace management disabled".into());
@@ -169,7 +169,7 @@ impl Catalog {
             if set["kind"] != "manager"
                 || tool["binding"]["manager"] != true
                 || tool["instance"] != instance
-                || tool["binding"]["service"] != service
+                || tool["binding"]["instance_ref"] != instance_ref
                 || tool["binding"]["member"] != action
                 || !self.source_enabled(&tool)?
             {

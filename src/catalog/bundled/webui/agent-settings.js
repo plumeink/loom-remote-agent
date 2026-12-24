@@ -174,8 +174,7 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
       ['instructions.self', '自写指令', '记录工作方法，可通过 refresh_context 刷新当前运行的指令。'],
       ['description', '描述', '更新自己的用途说明。'],
       ['tools', '工具和工具集', '只能选用已获授权的工具。'],
-      ['default_workspaces', '默认工作区', '仅影响新会话。'],
-      ['default_services', '默认 Service', '仅影响新会话。'],
+      ['default_selection', '默认能力', '仅影响新会话。'],
       ['extensions', 'Agent 级插件配置', '仅限插件允许此 Agent 修改的配置。'],
     ];
     const extra = [
@@ -307,7 +306,7 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
   tab('model', '模型与运行', '模型', 'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10', model);
   tab('tools', '工具管理', '工具', 'M4 6h7m5 0h4M4 18h3m5 0h8M16 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M12 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0',
     () => window.LoomAgentTools({agent, admin:actor.admin, read, goToWorkspaces:() => show('workspaces')}));
-  tab('workspaces', '工作区与服务', '工作区', 'M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM3 10h18',
+  tab('workspaces', '外部能力', '能力', 'M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM3 10h18',
     () => access(agent, read));
   navigation.addEventListener('keydown', e => {
     const keys = [...tabs.keys()];
@@ -322,7 +321,6 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
   show(initial);
   return {element, read() {
     const patch = {};
-    // Apply Service membership first. Individual bindings then amend the same list.
     for (const id of ['profile', 'prompt', 'self', 'model', 'workspaces', 'tools']) {
       try { tabs.get(id).control?.apply(patch); }
       catch (error) { show(id); throw error; }

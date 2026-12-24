@@ -104,9 +104,9 @@ def check_both_hosts():
     assert (
         len(
             {
-                m.get("service")
+                m.get("instance_ref")
                 for m in managers.values()
-                if m.get("service") and m["ready"]
+                if m.get("instance_ref") and m["ready"]
             }
         )
         >= 2
@@ -114,7 +114,7 @@ def check_both_hosts():
     available = api("agents/assistant/workspaces")
     targets = {p["alias"]: p["target"] for p in available}
     projects = {
-        p["alias"]: {k: p[k] for k in ("instance", "workspace_ref")}
+        p["alias"]: {"ref": p["ref"]}
         for p in available
     }
     assert {"local", "windows"} <= projects.keys(), list(projects)
@@ -122,7 +122,7 @@ def check_both_hosts():
         "sessions",
         {
             "agent_id": "assistant",
-            "workspaces": [projects["local"], projects["windows"]],
+            "selection": [projects["local"], projects["windows"]],
         },
     )["id"]
     proof = uuid.uuid4().hex
@@ -161,7 +161,8 @@ def check_both_hosts():
     assert targets["windows"] in str(search["result"])
     code = next(x for x in calls if x["tool_id"] == "code_exec")
     assert "win-" + proof in str(code["result"])
-    api("sessions/" + sid, {"workspaces": [projects["local"]]}, method="PATCH")
+    api("sessions/" + sid, {"selection": [projects["local"]],
+                            "expected_revision": api("sessions/" + sid)["revision"]}, method="PATCH")
     current = invoke(
         sid,
         "steps",
@@ -196,7 +197,7 @@ if __name__ == "__main__":
             "sessions",
             {
                 "agent_id": "assistant",
-                "workspaces": [{k: local[k] for k in ("instance", "workspace_ref")}],
+                "selection": [{"ref": local["ref"]}],
             },
         )["id"]
         proof = uuid.uuid4().hex

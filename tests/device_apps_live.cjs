@@ -19,9 +19,9 @@ async function run() {
     if (artifacts) await page.screenshot({animations:'disabled',path:path.join(artifacts,name+'.png')});
   };
   const grants = async agent => {
-    const r = await page.request.get(base+'/api/agents/'+agent+'/oi-services',{headers:{Authorization:'Bearer '+token}});
+    const r = await page.request.get(base+'/api/agents/'+agent+'/capabilities',{headers:{Authorization:'Bearer '+token}});
     assert.equal(r.ok(),true);
-    return (await r.json()).filter(x=>x.host===host&&x.kind==='device-app'&&x.device_instance==='code-mode');
+    return (await r.json()).filter(x=>x.host===host&&x.kind==='app'&&x.name==='code-mode');
   };
   let selected = host;
   const submit = async (name,action) => {
@@ -51,21 +51,23 @@ async function run() {
     await button(card,'安装').click();
     await dialog.getByLabel('安装后启动实例').check();
     await dialog.getByText('创建实例 · code-mode').waitFor();
+    await dialog.getByLabel('同时授权当前 Agent 使用下列操作').check();
+    await dialog.getByText('创建实例 · code-mode').waitFor();
     await shot('install');
     const installed = await submit('确认安装','install_app');
     assert.equal(installed.version,versions[0]);
     assert.equal(installed.refresh,'ready');
     const published=await grants('assistant');
     assert.equal(published.length,1);
-    assert.ok(published[0].members.length);
+    assert.ok(published[0].actions.length);
     for (const explicit of [false,true]) {
       const response=await page.request.post(base+'/api/sessions',{
         headers:{Authorization:'Bearer '+token},
-        data:{agent_id:'assistant',workspaces:[],...(explicit ? {services:[]} : {})}
+        data:{agent_id:'assistant',selection:explicit ? [{ref:published[0].ref}] : []}
       });
       assert.equal(response.ok(),true);
       const session=await response.json();
-      assert.equal(session.services.includes(published[0].id),!explicit);
+      assert.equal(session.selection.some(row=>row.ref===published[0].ref),explicit);
     }
     assert.equal((await grants('other')).length,0);
     await page.locator('#desk-nav [data-section=devices]').click();
@@ -76,7 +78,7 @@ async function run() {
     assert.equal(upgraded.version,versions.at(-1));
     assert.ok(upgraded.restarted.includes('code-mode'));
     assert.equal(upgraded.refresh,'ready');
-    assert.equal((await grants('assistant'))[0].id,published[0].id);
+    assert.equal((await grants('assistant'))[0].ref,published[0].ref);
     await button(card,'卸载').click();
     assert.ok(await button(dialog,'确认卸载').isDisabled());
     await button(dialog,'取消').click();

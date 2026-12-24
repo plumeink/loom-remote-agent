@@ -121,18 +121,11 @@ def start(root, stack, args):
     stack.callback(web.shutdown)
     files = "http://127.0.0.1:" + str(web.server_port)
 
-    def svc(key, *actions):
-        return {
-            "access": {"credential_env": key},
-            "actions": [
-                {
-                    "name": a,
-                    "source": {"channel": "store", "app": "registry", "action": a},
-                }
-                for a in actions
-            ],
-        }
+    def registry_grant(key, *actions):
+        return {"channel": "store", "app": "registry", "actions": list(actions),
+                "access": {"credential_env": key, "require_https": True}}
 
+    registry_ref = deploy.local_ref("store", "registry")
     ois = write(
         server / "ois.yaml",
         {
@@ -156,11 +149,11 @@ def start(root, stack, args):
             "channels": {
                 "store": {"expected_host_id": "store", "credential_env": "OI_HOST"}
             },
-            "services": {
-                "registry": svc("OI_REGISTRY", "search_packages", "resolve_package"),
-                "publisher": svc("OI_PUBLISHER", "publish_package", "publish_bundle"),
-            },
-            "device_registry": "registry",
+            "instance_grants": [
+                registry_grant("OI_REGISTRY", "search_packages", "resolve_package"),
+                registry_grant("OI_PUBLISHER", "publish_package", "publish_bundle"),
+            ],
+            "device_registry": {"channel": "store", "app": "registry", "credential_env": "OI_REGISTRY"},
             "registry_artifacts": {"directory": str(store), "origin": files},
         },
     )
@@ -197,7 +190,7 @@ def start(root, stack, args):
                     "source": "test",
                     "state_dir": str(client / "registry"),
                     "artifact_origins": [files],
-                    "publishers": {"consumer:publisher:OI_PUBLISHER": args.publisher},
+                    "publishers": {f"consumer:{registry_ref}:OI_PUBLISHER": args.publisher},
                 }
             ),
         ],
@@ -210,7 +203,7 @@ def start(root, stack, args):
             "/api/v1/exec",
             auth["OI_PUBLISHER"],
             {
-                "service": "publisher",
+                "instance_ref": registry_ref,
                 "action": action,
                 "arguments": body,
                 "expected_source": {
@@ -224,10 +217,10 @@ def start(root, stack, args):
 
     def ready():
         return any(
-            s["id"] == "publisher" and s.get("ready", True)
+            s["id"] == registry_ref and s["app"] == "registry" and s["ready"]
             for s in deploy.api(
-                origin, "/api/v1/consumer/services", auth["OI_PUBLISHER"], ca=cert
-            )["services"]
+                origin, "/api/v1/consumer/instances", auth["OI_PUBLISHER"], ca=cert
+            )["instances"]
         )
 
     deploy.wait(ready, "Registry", timeout=15)

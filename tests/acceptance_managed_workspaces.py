@@ -6,29 +6,24 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
-from urllib.parse import urlencode
 
 from acceptance_internal_tools import FILES, SHELL, SKILLS, OiPeer
 from harness import Instance
 
 
-def managed(host, revision, *projects, skills=True):
-    actions, workspaces = [], []
-    for project in projects:
-        channel = "channel-" + host
-        members = {}
-        for name in FILES + SHELL + (SKILLS if skills else []):
-            role = "files" if name in FILES else "shell" if name in SHELL else "skills"
-            members[name] = name + "_" + project
-            actions.append({
-                "name": members[name], "inputSchema": {"type": "object"},
-                "source": {"channel": channel, "app": role + "-" + project, "action": name},
-            })
-        workspaces.append({
-            "workspace_ref": project, "host": host, "channel": channel,
-            "revision": revision, "members": members,
+def managed(host, revision, project, skills=True):
+    channel = "channel-" + host
+    actions = []
+    for name in FILES + SHELL + (SKILLS if skills else []):
+        role = "files" if name in FILES else "shell" if name in SHELL else "skills"
+        actions.append({
+            "name": name, "inputSchema": {"type": "object"}, "host": host,
+            "source": {"channel": channel, "app": role + "-" + project, "action": name},
         })
-    return {"id": "ra-workspace-" + host, "workspaces": workspaces, "actions": actions}
+    return {"id": f"project-{host}-{project}", "host": host, "channel": channel,
+            "revision": revision, "ready": True, "actions": actions, "metadata": {
+                "manager_ref": f"manager-{host}", "workspace_id": project, "alias": project,
+                "capabilities": ["loom.workspace.v1"], "binding_revision": revision}}
 
 
 class ManagedPeer(OiPeer):
@@ -40,8 +35,8 @@ class ManagedPeer(OiPeer):
         if self.path == "/.well-known/loom-oi":
             self.reply({"product": "loom-oi", "protocol": "loom-oi-connect.v1",
                         "instance_id": "local-test"})
-        elif self.path == "/api/v1/consumer/services" and self.authorized():
-            self.reply({"instance_id": "local-test", "services": self.server.catalog})
+        elif self.path == "/api/v1/consumer/instances" and self.authorized():
+            self.reply({"instance_id": "local-test", "instances": self.server.catalog})
         else:
             self.reply({}, 403)
 
@@ -81,8 +76,7 @@ class ManagedWorkspaces(unittest.TestCase):
                     got = {p["workspace_ref"]: len(p["actions"]) for p in choices}
                     self.assertEqual(len(got), len(choices))
                     if got == expected:
-                        return {p["workspace_ref"]: {"workspace_ref": p["workspace_ref"],
-                                                    "instance": p["instance"]} for p in choices}
+                        return {p["workspace_ref"]: {"ref": p["ref"]} for p in choices}
                     if time.monotonic() >= deadline:
                         self.fail(f"automatic workspace discovery: {got} != {expected}")
                     time.sleep(0.15)
@@ -93,41 +87,42 @@ class ManagedWorkspaces(unittest.TestCase):
             self.assertEqual(app.api("GET", "agents/other/workspaces", token="other-token"), [])
             self.assertFalse(any(t["source"] == "oi" for t in app.api("GET", "agents/primary/tools")))
             with self.assertRaises(HTTPError) as denied:
-                app.api("POST", "sessions", {"agent_id": "other", "workspace": home},
+                app.api("POST", "sessions", {"agent_id": "other", "selection": [home]},
                         token="other-token")
             denied.exception.close()
             self.assertEqual(denied.exception.code, 403)
 
             # No POST refresh, project registration or Agent PATCH is required.
             local = managed("local", "r2", "home")
-            peer.catalog = [local, managed("mac", "r3", "one", "two")]
+            peer.catalog = [local, managed("mac", "r3", "one"), managed("mac", "r3", "two")]
             choices = wait_for({"home": 11, "one": 11, "two": 11})
             self.assertEqual(home, choices["home"])
             self.assertEqual(original, app.api("GET", "agents/primary"))
-            selected = app.api("GET", "agents/primary/tools?" + urlencode(choices["one"]))
+            selected = app.api("POST", "agents/primary/tools/preview", {"selection": [choices["one"]]})
             direct = [t for t in selected if t["source"] == "oi"]
             self.assertEqual(len(direct), 11)
             self.assertTrue(all(t["direct"] for t in direct))
             self.assertEqual({t["model_name"] for t in direct},
                              set(FILES + SHELL + SKILLS))
             self.assertEqual({t["target"] for t in direct}, {"mac/one"})
-            self.assertTrue(all(t["binding"]["member"].endswith("_one") for t in direct))
+            self.assertTrue(all(t["binding"]["source"]["app"].endswith("-one") for t in direct))
 
             sessions = [app.api("POST", "sessions", {"agent_id": "primary",
-                                                     "workspace": choices[ref]})["id"]
+                                                     "selection": [choices[ref]]})["id"]
                         for ref in ("one", "two")]
             for sid, project, request in [
                 (sessions[0], "one", ["read_file", {"path": "result.txt"}]),
-                (sessions[1], "two", ["code_exec", {"code": "return tools.call('read_file', {})"}]),
+                (sessions[1], "two", ["read_file", {"path": "second.txt"}]),
             ]:
                 rid = app.send(sid, "use " + json.dumps(request))["run_id"]
                 run = app.wait(rid)
                 self.assertEqual(run["status"], "completed", run.get("error"))
                 self.assertEqual(run["workspace"]["managed_revision"], "r3")
                 body = peer.calls[-1]
-                self.assertEqual(body["workspace"], {"workspace_ref": project, "revision": "r3"})
+                self.assertEqual(body["instance_ref"], "project-mac-" + project)
+                self.assertEqual(body["expected_revision"], "r3")
                 self.assertEqual(body["expected_source"]["app"], "files-" + project)
-                self.assertEqual(body["action"], "read_file_" + project)
+                self.assertEqual(body["action"], "read_file")
 
             # Drop the grant while the model is preparing a previously available action.
             entered, release = threading.Event(), threading.Event()

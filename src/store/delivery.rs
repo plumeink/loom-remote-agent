@@ -305,7 +305,7 @@ pub(super) fn apply_delivery(
                 let choices = catalog
                     .prepare_selection(&agent, None, &draft)
                     .map_err(StoreError::Invalid)?;
-                for key in ["workspaces", "services"] {
+                for key in ["selection"] {
                     draft[key] = choices[key].clone();
                 }
             }
@@ -362,7 +362,7 @@ pub(super) fn apply_delivery(
                 Some(catalog) => catalog
                     .freeze_selection(&snapshot, session)
                     .map_err(StoreError::Invalid)?,
-                None => session.clone(),
+                None => json!({"workspaces":crate::catalog::selectors(session)}),
             };
             let contract = &body["delivery_contract"];
             if !contract["target"].is_null() && !contract["target"].is_string() {
@@ -396,7 +396,7 @@ pub(super) fn apply_delivery(
                 Some(s),
                 json!({
                     "session_id":s,"agent_id":agent,"agent_snapshot":snapshot,"agent_revision":snapshot["revision"],"workspace":selection["workspace"],
-                    "workspaces":selection["workspaces"],"services":session["services"],
+                    "workspaces":selection["workspaces"],"selection":session["selection"],
                     "oi_bindings":selection["oi_bindings"],"workspace_diagnostic":selection["workspace_diagnostic"],
                     "system_prompt_event_id":prompt_event,
                     "delivery_id":did,"status":"queued","version":1,"step":0,"input":event,"inputs":[event],

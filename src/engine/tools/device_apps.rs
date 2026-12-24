@@ -1,5 +1,5 @@
 //! Agent-side Registry installation. Resolve the target and pinned artifact on
-//! the server. Models supply neither credentials nor a Service or grant.
+//! the server. Models supply neither credentials nor an instance or grant.
 use super::*;
 use crate::api::oi_connect::{agent_device_action, agent_devices};
 use anyhow::ensure;
@@ -119,10 +119,10 @@ fn check_release(receipt: &Value, artifact: &Value) -> Result<Value> {
                 .all(|k| p[*k] == artifact[*k] && receipt[*k] == artifact[*k])
             && i["package"] == name
             && i["name"] == name
-            && i["service"]["name"].is_string(),
+            && i["exports"]["instance_ref"].is_string(),
         "device plan does not match the selected Registry artifact or instance"
     );
-    let actions = i["service"]["actions"]
+    let actions = i["exports"]["actions"]
         .as_array()
         .context("missing approved action set")?;
     let mut seen = BTreeSet::new();
@@ -134,7 +134,7 @@ fn check_release(receipt: &Value, artifact: &Value) -> Result<Value> {
             ),
         "invalid publication scope"
     );
-    Ok(json!({"name":name,"package":name,"service":i["service"]}))
+    Ok(json!({"name":name,"package":name,"exports":i["exports"]}))
 }
 
 fn automatic(rule: &Value, name: &str) -> bool {
@@ -222,16 +222,13 @@ async fn prepare(app: &App, work: &Work, call: &Value, conn: &str, agent: &Value
         "plan_install",
         &json!({
         "source":source,"version":r["version"],"sha256":r["sha256"],
-        "instance":{"name":name},"publish":true}),
+        "instance":{"name":name}}),
     )
     .await?;
     let instance = check_release(&plan, r)?;
-    let set = app
-        .catalog
-        .device_service_id(conn, s(&instance["service"], "name")?)
-        .map_err(anyhow::Error::msg)?;
+    let instance_ref = s(&instance["exports"], "instance_ref")?;
     Ok(
-        json!({"host":host,"channel":host,"instance":conn,"service_id":set,
+        json!({"host":host,"channel":host,"instance":conn,"instance_ref":instance_ref,
         "plan_id":plan["plan_id"],"packages":[{"name":name,"version":r["version"],"source":source,"sha256":r["sha256"],"publisher":publisher}],
         "instances":[instance],"agent_id":agent["id"],"agent_revision":agent["revision"],
         "session_id":work.run["session_id"],"needs_admin":!automatic(rule,name)}),
@@ -257,30 +254,11 @@ fn validated_selection(
         "installation returned but the authorized publication has not been verified"
     );
     let run = &work.run;
-    let owner = s(run, "owner")?;
-    let agent = s(run, "agent_id")?;
-    let mut next = session.clone();
-    if next["services"].is_null() {
-        next["services"] = app
-            .catalog
-            .legacy_services(owner, agent)
-            .map_err(anyhow::Error::msg)?
-    }
-    let services = next["services"]
-        .as_array_mut()
-        .context("invalid Session selection")?;
-    if !services.contains(&review["service_id"]) {
-        services.push(review["service_id"].clone())
-    }
-    let (selection, refresh) = app
+    let (_, selection, refresh, selected) = app
         .catalog
-        .reselect_oi(run, &next, &objects(&call["directory"]))
+        .preview_device_install(run, session, review, &objects(&call["directory"]))
         .map_err(anyhow::Error::msg)?;
-    let (selected, _) = app
-        .catalog
-        .run_tools(owner, false, agent, &selection)
-        .map_err(anyhow::Error::msg)?;
-    let actions = instance["service"]["actions"]
+    let actions = instance["exports"]["actions"]
         .as_array()
         .context("missing approved actions")?;
     let mut names = Vec::new();
@@ -290,7 +268,10 @@ fn validated_selection(
         .as_array()
         .context("invalid selected tools")?
         .iter()
-        .filter(|t| t["toolset"] == review["service_id"])
+        .filter(|t| {
+            t["binding"]["instance_ref"] == review["instance_ref"]
+                && t["instance"] == review["instance"]
+        })
     {
         let b = &t["binding"];
         let action = s(&b["source"], "action")?;
@@ -304,12 +285,12 @@ fn validated_selection(
                 && b["device_app"]["package"] == artifact["name"]
                 && actions.iter().any(|a| a == action)
                 && actual.insert(action),
-            "live Service binding differs from the approved device"
+            "live instance binding differs from the approved device"
         );
         let expected = s(b, "expected_revision")?;
         ensure!(
             revision.replace(expected).is_none_or(|r| r == expected),
-            "mixed Service revisions"
+            "mixed instance revisions"
         );
         names.push(json!({"action":action,"name":s(t,"model_name")?, "target":s(t,"target")?}));
     }
@@ -318,7 +299,7 @@ fn validated_selection(
         "not all approved actions are available in this Run"
     );
     let receipt = json!({"installed":true,"host":review["host"],"app":artifact["name"],"version":artifact["version"],
-        "service_id":review["service_id"],"service_revision":revision,"refresh":refresh,"tools":names,
+        "instance_ref":review["instance_ref"],"instance_revision":revision,"refresh":refresh,"tools":names,
         "next":"Ready in this Run. Continue the user's task using each returned name and target. Inspect parameters with top-level search_tools if offered or tools.describe(name) inside code_exec. Use tools.call(name, args) in Lua."});
     Ok((selection, receipt))
 }
@@ -451,15 +432,15 @@ mod tests {
             json!({"package":"viewer","kind":"app","version":"1.0.2","publisher":"lab"});
         package["actions"] = json!(["read", "preview"]);
         let receipt = json!({"version":item["version"],"sha256":item["sha256"],"packages":[package],"instances":[
-            {"name":"viewer","package":"viewer","service":{"name":"device-viewer","actions":["preview"]}}]});
+            {"name":"viewer","package":"viewer","exports":{"instance_ref":"device-viewer","actions":["preview"]}}]});
         check_release(&receipt, &item).unwrap();
         for (path, bad) in [
             ("/packages/0/registry/publisher", json!("other")),
             ("/packages/0/sha256", json!("b".repeat(64))),
             ("/instances/0/name", json!("other")),
-            ("/instances/0/service/actions", json!(["install"])),
-            ("/instances/0/service/actions", json!(["read", "read"])),
-            ("/instances/0/service/actions", json!([])),
+            ("/instances/0/exports/actions", json!(["install"])),
+            ("/instances/0/exports/actions", json!(["read", "read"])),
+            ("/instances/0/exports/actions", json!([])),
         ] {
             let mut damaged = receipt.clone();
             *damaged.pointer_mut(path).unwrap() = bad;

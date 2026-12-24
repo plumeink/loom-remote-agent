@@ -99,40 +99,35 @@ class LocalWorkspaceTest(unittest.TestCase):
     def test_managed_readiness_with_partial_or_deleted_workspace(self):
         host = {"host": "local", "channel": "local", "ready": True}
         manager = {**host, "id": "manager", "metadata": {"capabilities": [start.MANAGER_CAPABILITY]}}
-        project = {**host, "id": "project", "metadata": {"capabilities": [start.PROJECT_CAPABILITY]},
-                   "workspace_id": "ws_123", "revision": "rev", "actions": [{"name": "read_file"}]}
-        self.assertTrue(start.local_ready({"services": [project]}, management=False))
-        self.assertFalse(start.local_ready({"services": [project]}, management=True))
-        self.assertTrue(start.local_ready({"services": [manager]}, management=True))
-        self.assertFalse(start.local_ready({"services": [manager]}, management=False))
-        self.assertTrue(start.local_ready({"workspace_hosts": [host], "services": []}, management=False))
+        project = {**host, "id": "project", "metadata": {"capabilities": [start.PROJECT_CAPABILITY],
+                   "workspace_id": "ws_123", "manager_ref": "manager"}, "revision": "rev", "actions": [{"name": "read_file"}]}
+        self.assertTrue(start.local_ready({"instances": [project]}, management=False))
+        self.assertFalse(start.local_ready({"instances": [project]}, management=True))
+        self.assertTrue(start.local_ready({"instances": [manager]}, management=True))
+        self.assertFalse(start.local_ready({"instances": [manager]}, management=False))
+        self.assertTrue(start.local_ready({"workspace_hosts": [host], "instances": []}, management=False))
         self.assertFalse(start.local_ready({"workspace_hosts": [host]}, management=True))
         for change in ({"ready": False}, {"channel": "other"}, {"host": "other"}):
             self.assertFalse(start.local_ready({"workspace_hosts": [{**host, **change}],
-                                                "services": [{**project, **change}, {**manager, **change}]}))
-        self.assertFalse(start.local_ready({"services": [{**project, "metadata": {}}]}))
+                                                "instances": [{**project, **change}, {**manager, **change}]}))
+        self.assertFalse(start.local_ready({"instances": [{**project, "metadata": {}}]}))
 
-    def test_legacy_readiness(self):
-        profile = {"host": "local", "channel": "local", "members": {
-            "read_file": "read", "write_file": "write", "exec_command": "exec",
-            "list_skills": "list", "read_skill": "skill",
-        }}
-        legacy = {"id": "ra-workspace-local", "ready": True, "workspaces": [profile]}
-        self.assertTrue(start.local_ready({"services": [legacy]}, management=False))
-        self.assertFalse(start.local_ready({"services": [legacy]}, management=True))
-        del profile["members"]["exec_command"]
-        self.assertFalse(start.local_ready({"services": [legacy]}))
+    def test_untrusted_or_legacy_project_never_reports_ready(self):
+        host = {"ready": True, "host": "local", "channel": "local", "revision": "v1"}
+        row = {**host, "metadata": {"workspace_id": "one", "capabilities": [start.PROJECT_CAPABILITY]}}
+        self.assertFalse(start.local_ready({"instances": [row]}))
+        self.assertFalse(start.local_ready({"services": [{**host, "workspaces": [row]}]}))
 
     def test_readiness_checks_whole_catalog_with_one_revision(self):
-        first = {"instance_id": "ois_a", "revision": "one", "next_cursor": "second", "services": []}
+        first = {"instance_id": "ois_a", "revision": "one", "next_cursor": "second", "instances": []}
         manager = {"ready": True, "host": "local", "channel": "local",
                    "metadata": {"capabilities": [start.MANAGER_CAPABILITY]}}
-        last = {"instance_id": "ois_a", "revision": "one", "services": [manager]}
+        last = {"instance_id": "ois_a", "revision": "one", "instances": [manager]}
         with patch.object(start, "get_json", side_effect=[first, last]) as get:
             catalog = start.local_catalog(25220, "private", "ois_a")
             self.assertTrue(start.local_ready(catalog, management=True))
             self.assertFalse(start.local_ready(catalog, management=False))
-            self.assertEqual(get.call_args_list[1].args[1], "/api/v1/consumer/services?cursor=second")
+            self.assertEqual(get.call_args_list[1].args[1], "/api/v1/consumer/instances?cursor=second")
             for call in get.call_args_list:
                 self.assertEqual(call.args[2]["Loom-Expected-Instance"], "ois_a")
                 self.assertEqual(call.args[2]["Loom-Catalog-Limit"], "100")

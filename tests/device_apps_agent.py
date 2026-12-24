@@ -68,11 +68,11 @@ def configure(stack, env):
 
 
 def exercise(model, api, wait, host, publisher, versions, endpoint, viewer):
-    def services(agent="assistant"):
+    def apps(agent="assistant"):
         return [
-            row for row in api(f"agents/{agent}/oi-services")
-            if row.get("host") == host and row.get("kind") == "device-app"
-            and row.get("device_instance") == APP
+            row for row in api(f"agents/{agent}/capabilities")
+            if row.get("host") == host and row.get("kind") == "app"
+            and row.get("app") == APP
         ]
 
     def installed():
@@ -92,7 +92,7 @@ def exercise(model, api, wait, host, publisher, versions, endpoint, viewer):
         if installed():
             api(endpoint + "uninstall_app", {"name": APP})
         assert not installed()
-        wait(lambda: not services(), "Service withdrawal", timeout=12)
+        wait(lambda: not apps(), "App withdrawal", timeout=12)
 
     def exercise_one(version, review_required):
         model.offers = []
@@ -101,11 +101,11 @@ def exercise(model, api, wait, host, publisher, versions, endpoint, viewer):
         rule = {"publisher": publisher, "packages": [] if review_required else [APP]}
         api("agents/assistant", {"grants": {"device_apps": {host: rule}}}, method="PATCH")
         sid, other = [
-            api("sessions", {"agent_id": "assistant", "services": [], "workspaces": []})["id"]
+            api("sessions", {"agent_id": "assistant", "selection": []})["id"]
             for _ in range(2)
         ]
         for session in (sid, other):
-            assert api("sessions/" + session)["services"] == []
+            assert api("sessions/" + session)["selection"] == []
             assert not any(tool.get("source") == "oi" for tool in preview(session))
 
         event = api("events", {"content": f"Install {APP} {version} on my authorized device."})
@@ -129,7 +129,7 @@ def exercise(model, api, wait, host, publisher, versions, endpoint, viewer):
             review = pending["install_review"]
             assert review["needs_admin"] and review["session_id"] == sid and review["host"] == host
             assert review["packages"][0]["name"] == APP and review["packages"][0]["version"] == version
-            assert not installed() and not services()
+            assert not installed() and not apps()
             path = "tool-calls/" + pending["id"] + "/approval"
             decision = {"allow": True, "arguments": pending["arguments"]}
             try:
@@ -155,23 +155,25 @@ def exercise(model, api, wait, host, publisher, versions, endpoint, viewer):
         assert receipt["refresh"]["revision"] == run["tool_directory_revision"] == 1
         assert len(model.offers) == 2 and WIRE in model.offers[0]
         returned, = model.results
-        assert receipt["service_id"] in returned and "plan_id" not in returned
+        assert receipt["instance_ref"] in returned and "plan_id" not in returned
         release, = installed()
         assert release["version"] == version
-        service, = services()
-        assert not services("other")
-        assert service["id"] == receipt["service_id"] and receipt["service_revision"]
-        assert api("sessions/" + sid)["services"] == [service["id"]]
-        assert api("sessions/" + other)["services"] == []
-        assert not any(t.get("toolset") == service["id"] for t in preview(other))
-        selected = [t for t in preview(sid) if t.get("toolset") == service["id"]]
-        assert selected and {t["id"] for t in selected} == set(service["members"])
+        instance, = apps()
+        assert not apps("other")
+        assert instance["instance_ref"] == receipt["instance_ref"] and receipt["instance_revision"]
+        selection, = api("sessions/" + sid)["selection"]
+        assert selection["ref"] == instance["ref"]
+        assert set(selection["actions"]) == {op["action"] for op in receipt["tools"]}
+        assert api("sessions/" + other)["selection"] == []
+        assert not any(t.get("capability_ref") == instance["ref"] for t in preview(other))
+        selected = [t for t in preview(sid) if t.get("capability_ref") == instance["ref"]]
+        assert selected and {t["binding"]["member"] for t in selected} == set(selection["actions"])
         assert {t["model_name"] for t in selected} == {t["name"] for t in receipt["tools"]}
-        assert all(t["binding"]["expected_revision"] == receipt["service_revision"] for t in selected)
+        assert all(t["binding"]["expected_revision"] == receipt["instance_revision"] for t in selected)
         print("PASS Agent", "approved" if review_required else "delegated",
               APP, version, "same Run refresh; other Session unselected", flush=True)
 
-    assert not installed() and not services()
+    assert not installed() and not apps()
     for version, reviewed in [(versions[0], False), (versions[-1], True)]:
         try:
             exercise_one(version, reviewed)

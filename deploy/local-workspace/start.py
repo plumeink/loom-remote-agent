@@ -249,28 +249,22 @@ def local_ready(catalog, management=None):
 
     host_ready = any(local(row) for row in catalog.get("workspace_hosts", []))
     manager_ready = project_ready = False
-    for row in catalog.get("services", []):
+    for row in catalog.get("instances", []):
         if local(row):
-            capabilities = row.get("metadata", {}).get("capabilities", [])
-            if capabilities == [MANAGER_CAPABILITY]:
+            metadata = row.get("metadata", {})
+            capabilities = metadata.get("capabilities", [])
+            if MANAGER_CAPABILITY in capabilities:
                 manager_ready = True
-            elif capabilities == [PROJECT_CAPABILITY] and row.get("workspace_id") and row.get("revision"):
+            elif (PROJECT_CAPABILITY in capabilities and metadata.get("workspace_id")
+                  and metadata.get("manager_ref") and row.get("revision")):
                 project_ready = True
-        if row.get("id") == "ra-workspace-local" and row.get("ready"):
-            for profile in row.get("workspaces", []):
-                if profile.get("host") == "local" and profile.get("channel") == "local" and {
-                    "read_file", "write_file", "exec_command", "list_skills", "read_skill"
-                }.issubset(profile.get("members", {})):
-                    project_ready = True
     if management is not None and manager_ready != management:
         return False
     return manager_ready or project_ready or host_ready
 
 
 def local_catalog(port, token, instance):
-    # Old servers ignore the limit header. New ones can split a large
-    # collection of projects without splitting an individual Service.
-    path = "/api/v1/consumer/services"
+    path = "/api/v1/consumer/instances"
     headers = {"Authorization": f"Bearer {token}", "Loom-Expected-Instance": instance,
                "Loom-Catalog-Limit": "100"}
     catalog = get_json(port, path, headers)
@@ -289,7 +283,7 @@ def local_catalog(port, token, instance):
         page = get_json(port, path + "?cursor=" + cursor, headers)
         if page.get("revision") != catalog["revision"]:
             raise OSError("Workspace catalog changed during startup")
-        catalog["services"].extend(page["services"])
+        catalog["instances"].extend(page["instances"])
 
 
 def wait_for_workspace(state, port, token, pinned, timeout=90, management=None):

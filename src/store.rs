@@ -181,7 +181,7 @@ fn create_session_in(c: &Connection, owner: &str, mut body: Value) -> Result<Val
         .map(str::to_owned)
         .unwrap_or_else(|| id("ses"));
     if let Some(agent) = body["agent_id"].as_str()
-        && (body.get("workspaces").is_none() || body.get("services").is_none())
+        && body.get("selection").is_none()
     {
         let default: Option<String> = c
             .query_row(
@@ -194,29 +194,23 @@ fn create_session_in(c: &Connection, owner: &str, mut body: Value) -> Result<Val
             .optional()?;
         if let Some(value) = default {
             let agent: Value = serde_json::from_str(&value)?;
-            if body.get("workspace").is_none() && body.get("workspaces").is_none() {
-                if agent["default_workspaces"].is_array() {
-                    body["workspaces"] = agent["default_workspaces"].clone();
-                } else {
-                    body["workspace"] = agent["default_workspace"].clone();
-                }
-            }
-            if body.get("services").is_none() && agent["default_services"].is_array() {
-                body["services"] = agent["default_services"].clone();
+            if agent["default_selection"].is_array() {
+                body["selection"] = agent["default_selection"].clone();
             }
         }
     }
-    normalize_workspaces(&mut body);
+    if body.get("selection").is_none() {
+        body["selection"] = json!([]);
+    }
+    if ["workspace", "workspaces", "services"]
+        .iter()
+        .any(|k| body.get(*k).is_some())
+    {
+        return Err(StoreError::Invalid(
+            "use selection for Session capabilities".into(),
+        ));
+    }
     create(c, owner, "session", &key, None, body)
-}
-fn normalize_workspaces(record: &mut Value) {
-    let ws = crate::catalog::selectors(record);
-    record["workspace"] = if ws.len() == 1 {
-        ws[0].clone()
-    } else {
-        Value::Null
-    };
-    record["workspaces"] = Value::Array(ws);
 }
 fn fetch_many(c: &Connection, sql: &str, args: impl loom_core::db::Params) -> Result<Vec<Value>> {
     let stmt = c.prepare(sql)?;
@@ -436,22 +430,21 @@ impl Store {
         })
     }
     pub fn with_catalog(mut self, catalog: crate::catalog::Catalog) -> Result<Self> {
-        // Older Sessions had no Service field. Materialize their prior bindings
-        // once, before starting discovery or accepting new grants.
+        // Do not infer access from retired Service names. Existing histories
+        // remain readable and require an explicit selection before using OI.
         self.tx(|c| {
-            let old = fetch_many(c, "SELECT doc FROM objects WHERE kind='session'
-                AND json_type(doc,'$.agent_id')='text' AND coalesce(json_type(doc,'$.services'),'null')='null'", [])?;
-            let mut choices = std::collections::BTreeMap::new();
-            for mut session in old {
-                let owner = field(&session,"owner")?;
-                let id = field(&session,"agent_id")?;
-                let key = (owner.to_owned(),id.to_owned());
-                if !choices.contains_key(&key) {
-                    let services = catalog.legacy_services(owner,id).map_err(StoreError::Storage)?;
-                    choices.insert(key.clone(),services);
+            for mut session in fetch_many(
+                c,
+                "SELECT doc FROM objects WHERE kind='session'
+                AND coalesce(json_type(doc,'$.selection'),'null')='null'",
+                [],
+            )? {
+                if let Some(obj) = session.as_object_mut() {
+                    for field in ["workspace", "workspaces", "services"] {
+                        obj.remove(field);
+                    }
+                    obj.insert("selection".into(), json!([]));
                 }
-                session["services"] = choices[&key].clone();
-                normalize_workspaces(&mut session);
                 save(c, "session", &session)?;
             }
             Ok(())
@@ -556,8 +549,7 @@ impl Store {
     #[cfg(test)]
     pub fn select_workspace(&self, owner: &str, sid: &str, selection: &Value) -> Result<Value> {
         let previous = self.get(owner, "session", sid)?;
-        let mut next = json!({"workspace":selection});
-        normalize_workspaces(&mut next);
+        let next = json!({"selection":selection});
         self.select_resources(owner, sid, &previous, &next)
     }
     pub fn select_resources(

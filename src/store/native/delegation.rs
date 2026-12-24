@@ -201,16 +201,16 @@ impl Endpoint {
     // The operator must explicitly delegate the policy decision to this OIS.
     // Managed projects, host control and approval remain bound to the Run.
     pub(crate) fn requires_approval(&self, t: &Value) -> bool {
-        self.approval_services
+        self.approval_instances
             .iter()
-            .any(|id| t["binding"]["service"] == *id)
+            .any(|id| t["binding"]["instance_ref"] == *id)
     }
     pub(crate) fn local_dispatch(&self, t: &Value) -> bool {
         let b = &t["binding"];
         !self.requires_approval(t)
-            && self.executor["local_services"]
+            && self.executor["local_instances"]
                 .as_array()
-                .is_some_and(|ids| ids.contains(&b["service"]))
+                .is_some_and(|ids| ids.contains(&b["instance_ref"]))
             && b["manager"] != true
             && b["host_manager"] != true
             && b["execution"].is_null()
@@ -292,7 +292,7 @@ impl Store {
                         && t["model_name"] == name
                         && t["target"].as_str() == selected.as_deref()
                         && target.is_object()
-                        && b["service"] == target["service"]
+                        && b["instance_ref"] == target["instance_ref"]
                         && b["member"] == target["action"]
                         && b["source"] == target["expected_source"]
                 })

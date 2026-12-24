@@ -1,76 +1,65 @@
-//! The Host proposes a publication. Approval is scoped to the exact actions
-//! and host, never to a future version of the entire Service.
+//! Approve exact instance members from verified OIC proposals. Both the
+//! built-in device tool and the ordinary OIC flow use the same selection.
 use super::*;
 use loom_core::db::Connection;
 
-fn members(plan: &Value) -> R<Vec<(String, String, String)>> {
-    let instance = string(plan, "instance")?;
-    let mut members = vec![];
-    let mut seen = BTreeSet::new();
-    for app in array(&plan["instances"]) {
-        if app["service"].is_null() {
-            continue;
-        }
-        let name = id(string(app, "name")?)?;
-        let service = id(string(&app["service"], "name")?)?;
-        let actions = app["service"]["actions"]
-            .as_array()
-            .filter(|a| !a.is_empty())
-            .ok_or("invalid: missing publication members")?;
-        for action in actions {
-            let action = id(action
-                .as_str()
-                .ok_or("invalid: invalid publication member")?)?;
-            let set = resources::scoped(instance, service);
-            let key = format!("{set}.{action}");
-            if !seen.insert(key.clone()) {
-                return Err("conflict: duplicate publication member".into());
+fn extend(choices: &mut Value, key: &str, action: &str) -> R<()> {
+    let rows = choices.as_array_mut().ok_or("invalid selection")?;
+    if let Some(row) = rows.iter_mut().find(|v| v["ref"] == key) {
+        if let Some(list) = row.get_mut("actions") {
+            let members = list.as_array_mut().ok_or("invalid actions")?;
+            if !members.iter().any(|v| v == action) {
+                members.push(json!(action));
             }
-            members.push((set, key, name.to_owned()));
         }
+    } else {
+        rows.push(json!({"ref":key,"actions":[action]}));
     }
-    Ok(members)
-}
-
-fn allowed(a: &Value, set: &str, key: &str) -> bool {
-    includes(&a["grants"]["tools"], key) || includes(&a["grants"]["toolsets"], set)
+    Ok(())
 }
 
 impl Catalog {
     pub(crate) fn install_review(&self, run: &Value, plan: &Value) -> R<Value> {
-        let a = self.get_agent(string(run, "owner")?, false, string(run, "agent_id")?)?;
-        let grants = members(plan)?;
+        let agent = self.get_agent(string(run, "owner")?, false, string(run, "agent_id")?)?;
+        let instance = string(plan, "instance")?;
+        let settings = self.get("settings", instance)?;
         let mut review = plan.clone();
         let mut names = Vec::new();
-        for app in array(&plan["instances"]) {
-            if app["service"].is_null() {
-                continue;
-            }
-            for action in array(&app["service"]["actions"]) {
-                names.push(oi_workspace::service_name(
-                    app["package"].as_str().unwrap_or(string(app, "name")?),
-                    action.as_str().ok_or("invalid action")?,
+        let mut needs_admin = false;
+        for app in array(&plan["instances"]).filter(|app| app["exports"].is_object()) {
+            let name = id(string(app, "name")?)?;
+            let exports = &app["exports"];
+            let key = id(string(exports, "instance_ref")?)?;
+            for member in array(&exports["actions"]) {
+                let op = id(member.as_str().ok_or("invalid action")?)?;
+                names.push(oi_workspace::app_action_name(
+                    app["package"].as_str().unwrap_or(name),
+                    op,
                 )?);
+                let candidate = json!({"instance":instance,"binding":{"host":plan["host"],
+                    "instance_ref":key,"member":op,"source":{"app":name,"channel":plan["channel"]}}});
+                needs_admin |= !oi_workspace::contains_member(
+                    &agent["allowed_selection"],
+                    &candidate,
+                    &settings,
+                )?;
             }
         }
         review["tool_names"] = json!(names);
-        review["agent_id"] = a["id"].clone();
-        review["agent_revision"] = a["revision"].clone();
+        review["agent_id"] = agent["id"].clone();
+        review["agent_revision"] = agent["revision"].clone();
         review["session_id"] = run["session_id"].clone();
-        review["needs_admin"] = json!(grants.iter().any(|(set, key, _)| !allowed(&a, set, key)));
+        review["needs_admin"] = json!(needs_admin);
         Ok(review)
     }
 
-    /// Caller holds the same write transaction used for Session selection and
-    /// the install receipt. Read only committed catalog members, never use a
-    /// model-supplied alias or a manifest as proof that the action is ready.
-    pub(crate) fn admit_install(
+    fn admitted_install(
         &self,
-        db: &Connection,
         owner: &str,
-        session: &mut Value,
+        session: &Value,
         review: &Value,
-    ) -> R<Value> {
+        device: bool,
+    ) -> R<(Value, Value, Vec<String>)> {
         let agent_id = string(review, "agent_id")?;
         let mut a = self.get_agent(owner, false, agent_id)?;
         if session["id"] != review["session_id"]
@@ -80,94 +69,87 @@ impl Catalog {
             return Err("conflict: Agent scope changed; confirm the plan again".into());
         }
         let instance = string(review, "instance")?;
-        if !includes(&session["services"], string(review, "toolset")?) {
-            return Err("forbidden: device management no longer selected".into());
+        let settings = self.get("settings", instance)?;
+        if !device {
+            if !array(&session["selection"]).any(|i| {
+                i["ref"].is_string()
+                    && i["ref"] == review["management_ref"]
+                    && i.get("actions")
+                        .is_none_or(|ops| includes(ops, "install_app"))
+            }) {
+                return Err("forbidden: device management no longer selected".into());
+            }
+            if self.install_review(
+                &json!({"owner":owner,"agent_id":agent_id,"session_id":session["id"]}),
+                review,
+            )? != *review
+                || oi_workspace::binding_revision(&settings) != review["settings_revision"]
+            {
+                return Err("conflict: installation scope changed".into());
+            }
         }
-        if self.install_review(
-            &json!({"owner":owner,"agent_id":agent_id,"session_id":session["id"]}),
-            review,
-        )? != *review
-        {
-            return Err("conflict: effective publication scope changed".into());
-        }
-        if oi_workspace::binding_revision(&self.get("settings", instance)?)
-            != review["settings_revision"]
-        {
-            return Err("conflict: OIS connection changed".into());
-        }
-        let requested = members(review)?;
         let old = a.clone();
-        let mut services: BTreeSet<_> = array(&session["services"])
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        let mut added = vec![];
-        for (set, key, app) in requested {
-            let tool = self.get("tool", &key)?;
-            let b = &tool["binding"];
-            if tool["source"] != "oi"
-                || tool["instance"] != instance
-                || tool["toolset"] != set
-                || b["managed"].is_object()
-                || b["manager"] == true
-                || b["host_manager"] == true
-                || b["source"]["channel"] != review["channel"]
-                || b["source"]["app"] != app
-                || b["source"]["action"] != b["member"]
-                || b["host"] != review["host"]
-                || !self.source_enabled(&tool)?
-            {
-                return Err(format!(
-                    "conflict: {key} is not bound to the approved instance"
-                ));
-            }
-            if let Some(hosts) = a["grants"]["service_hosts"].get(&set)
-                && !includes(hosts, string(review, "host")?)
-            {
-                return Err("forbidden: Agent host restriction".into());
-            }
-            if !allowed(&a, &set, &key) {
-                if review["needs_admin"] != true {
-                    return Err("forbidden: installation approval no longer applies".into());
+        let mut selected = session["selection"].clone();
+        let mut added = BTreeSet::new();
+        if a.get("allowed_selection").is_none() && !device {
+            a["allowed_selection"] = Value::Array(
+                array(&self.capabilities_for(owner, false, agent_id, false)?)
+                    .map(|v| json!({"ref":v["ref"]}))
+                    .collect(),
+            );
+        }
+        for app in array(&review["instances"]).filter(|app| app["exports"].is_object()) {
+            let app_name = string(app, "name")?;
+            let exports = &app["exports"];
+            let reference = id(string(exports, "instance_ref")?)?;
+            let set = resources::scoped(instance, reference);
+            let members = exports["actions"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or("invalid: missing instance members")?;
+            for member in members {
+                let action = id(member.as_str().ok_or("invalid action")?)?;
+                let key = format!("{set}.{action}");
+                let t = self.get("tool", &key)?;
+                let b = &t["binding"];
+                if t["source"] != "oi"
+                    || t["instance"] != instance
+                    || t["toolset"] != set
+                    || b["instance_ref"] != reference
+                    || b["managed"].is_object()
+                    || b["manager"] == true
+                    || b["host_manager"] == true
+                    || b["source"]["channel"] != review["channel"]
+                    || b["source"]["app"] != app_name
+                    || b["source"]["action"] != action
+                    || b["member"] != action
+                    || b["host"] != review["host"]
+                    || !self.source_enabled(&t)?
+                    || !added.insert(key.clone())
+                {
+                    return Err(format!(
+                        "conflict: {key} is not bound to the approved instance"
+                    ));
                 }
-                if a["grants"]["tools"].is_null() {
-                    a["grants"]["tools"] = json!([])
+                if device
+                    && (reference != review["instance_ref"]
+                        || b["device_app"]["package"] != app["package"]
+                        || b["device_app"]["publisher"] != review["packages"][0]["publisher"])
+                {
+                    return Err("forbidden: device scope changed".into());
                 }
-                a["grants"]["tools"]
-                    .as_array_mut()
-                    .ok_or("invalid tool grants")?
-                    .push(json!(key));
-                if a["grants"]["installed_sources"].is_null() {
-                    a["grants"]["installed_sources"] = json!({})
+                let cap = oi_workspace::capability_ref(&t, &settings)?;
+                if a["allowed_selection"].is_array() {
+                    extend(&mut a["allowed_selection"], &cap, action)?;
                 }
-                a["grants"]["installed_sources"].as_object_mut().ok_or("invalid installed sources")?.insert(key.clone(),json!({
-                    "source":b["source"],"host":review["host"],"settings_revision":review["settings_revision"]
-                }));
+                extend(&mut selected, &cap, action)?;
             }
-            if !array(&a["tools"])
-                .any(|item| item["toolset"] == set || item["tool"] == key || item == key.as_str())
-            {
-                if a["tools"].is_null() {
-                    a["tools"] = json!([])
-                }
-                a["tools"]
-                    .as_array_mut()
-                    .ok_or("invalid tools")?
-                    .push(json!({"tool":key}));
-            }
-            services.insert(set);
-            added.push(key);
         }
         if added.is_empty() {
-            return Ok(json!([]));
+            return Err("invalid: empty install selection".into());
         }
-        if old["default_services"].is_null() {
-            // Legacy Agent defaults used to be derived from all granted
-            // services. Freeze that prior set before adding a session-only one.
-            a["default_services"] = self.legacy_services(owner, agent_id)?;
-        }
-        let selected = json!({"services":services});
-        let resolved = self.prepare_selection(&a, Some(session), &selected)?;
+        self.validate_agent(&a, Some(&old))?;
+        let resolved = self.prepare_selection(&a, Some(session), &json!({"selection":selected}))?;
         let visible = self.project_selection(&a, &resolved, false)?.0;
         if added
             .iter()
@@ -175,19 +157,56 @@ impl Catalog {
         {
             return Err("forbidden: publication outside the current effective scope".into());
         }
-        if old != a {
-            self.validate_agent(&a, Some(&old))?;
-            let p = self.agent_path(agent_id)?;
-            Self::save_locked(
+        let mut next = session.clone();
+        next["selection"] = resolved["selection"].clone();
+        Ok((a, next, added.into_iter().collect()))
+    }
+
+    pub(crate) fn save_install_agent(&self, db: &Connection, a: &Value, review: &Value) -> R<()> {
+        let agent_id = string(a, "id")?;
+        if self.get_agent(string(a, "owner")?, false, agent_id)? != *a {
+            Self::save_agent_locked(
                 db,
-                "agent",
                 agent_id,
-                Some(string(&old, "revision")?),
-                Some((&p, None)),
-                || Ok(a),
+                Some(string(review, "agent_revision")?),
+                &self.agent_path(agent_id)?,
+                a.clone(),
+                json!({"source":"install","session_id":review["session_id"]}),
             )?;
         }
-        session["services"] = resolved["services"].clone();
+        Ok(())
+    }
+
+    pub(crate) fn admit_install(
+        &self,
+        db: &Connection,
+        owner: &str,
+        session: &mut Value,
+        review: &Value,
+    ) -> R<Value> {
+        let (agent, next, added) = self.admitted_install(owner, session, review, false)?;
+        self.save_install_agent(db, &agent, review)?;
+        *session = next;
         Ok(json!(added))
+    }
+
+    pub(crate) fn preview_device_install(
+        &self,
+        run: &Value,
+        session: &Value,
+        review: &Value,
+        directory: &[Value],
+    ) -> R<(Value, Value, Value, Value)> {
+        let (agent, next, _) =
+            self.admitted_install(string(run, "owner")?, session, review, true)?;
+        let (selection, refresh) = self.reselect_for_agent(&agent, run, &next, directory)?;
+        let selected = self
+            .restore_selection(
+                &agent,
+                selection["oi_bindings"].as_array().ok_or("missing pins")?,
+                None,
+            )?
+            .0;
+        Ok((agent, selection, refresh, selected))
     }
 }

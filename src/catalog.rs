@@ -1,6 +1,7 @@
 //! Versioned HOME resources, agent templates and dispatch-time tool authorization.
 #[cfg(test)]
 mod agent_selection_tests;
+pub(crate) const OI_VERSION: &str = "2.0.0";
 mod bundled;
 mod device_apps;
 mod home;
@@ -49,7 +50,6 @@ pub struct ToolScope<'a> {
 }
 pub use lua::evaluate_dispatch_rule;
 pub(crate) use oi_workspace::selectors;
-pub use oi_workspace::validate_workspace_selector;
 #[derive(Clone)]
 pub struct Catalog {
     home: Arc<PathBuf>,
@@ -344,6 +344,12 @@ impl Catalog {
                 m.remove(k);
             }
         }
+        if !admin
+            && (request.get("allowed_selection").is_some()
+                || request["spec"].get("allowed_selection").is_some())
+        {
+            return Err("forbidden: agent grants".into());
+        }
         management::owner_patch(&mut agent, &mut supplied)?;
         merge(&mut agent, &supplied);
         if let Some(v) = request.get("spec") {
@@ -385,7 +391,7 @@ impl Catalog {
             fields.remove(k);
         }
         if !admin
-            && ["grants", "workspace_policy", "allowed_workspaces"]
+            && ["grants", "allowed_selection"]
                 .iter()
                 .any(|key| fields.contains_key(*key))
         {
@@ -395,14 +401,6 @@ impl Catalog {
             .as_str()
             .unwrap_or(string(&a, "revision")?)
             .to_string();
-        if fields.contains_key("default_workspace") && fields.contains_key("default_workspaces") {
-            return Err("invalid: supply either default_workspace or default_workspaces".into());
-        }
-        if fields.contains_key("default_workspace") {
-            a.as_object_mut().unwrap().remove("default_workspaces");
-        } else if fields.contains_key("default_workspaces") {
-            a.as_object_mut().unwrap().remove("default_workspace");
-        }
         management::owner_patch(&mut a, &mut p)?;
         merge(&mut a, &p);
         let a = management::normalized(a)?;
@@ -454,27 +452,6 @@ impl Catalog {
             return Err("invalid: refresh_context is a PATCH option, not an Agent field".into());
         }
         device_apps::validate(&a["grants"])?;
-        if let Some(hosts) = a["grants"].get("service_hosts") {
-            for (set, names) in hosts
-                .as_object()
-                .ok_or("invalid: expected a Service Host map")?
-            {
-                id(set)?;
-                let mut seen = BTreeSet::new();
-                for host in names
-                    .as_array()
-                    .ok_or("invalid: expected an array of Host IDs")?
-                {
-                    let host = host
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or("invalid: expected Host ID")?;
-                    if !seen.insert(host) {
-                        return Err("invalid: duplicate Host ID".into());
-                    }
-                }
-            }
-        }
         crate::config::validate_max_rounds(&a["max_rounds"])
             .map_err(|e| format!("invalid: {e}"))?;
         if !a["context_plugin"].is_null() {
@@ -544,6 +521,18 @@ impl Catalog {
             }
             sets.insert(set.to_owned(), members);
         }
+        // Validate a publication once per instance. Every member is compared
+        // against that same plugin version, connection and membership list.
+        let mut active_sets = BTreeMap::new();
+        for set in self.all("toolset")? {
+            if matches!(scope, OiScope::Exclude) && set["source"] == "oi" {
+                continue;
+            }
+            if self.source_enabled(&set)? {
+                active_sets.insert(string(&set, "id")?.to_owned(), set);
+            }
+        }
+        let mut oi_settings = BTreeMap::new();
         for src in self.all("tool")? {
             if src["id"] == device_apps::NAME
                 || src["id"] == "set_wakeup"
@@ -559,34 +548,12 @@ impl Catalog {
                 continue;
             }
             let name = string(&src, "id")?;
-            if src["source"] == "oi"
-                && src["binding"]["managed"].is_null()
-                && src["binding"]["manager"] != true
-                && let Some(hosts) = grants["service_hosts"].get(string(&src, "toolset")?)
-                && src["binding"]["host"]
-                    .as_str()
-                    .is_none_or(|host| !includes(hosts, host))
-            {
-                continue;
-            }
-            if src["source"] == "oi"
-                && let Some(expected) = grants["installed_sources"].get(name)
-                && (src["binding"]["source"] != expected["source"]
-                    || src["binding"]["host"] != expected["host"]
-                    || src["settings_revision"] != expected["settings_revision"])
-            {
-                continue;
-            }
             let own_plugin = src["source"] == "plugin"
                 && src["instance"]
                     .as_str()
                     .is_some_and(|i| includes(&grants["plugins"], i))
                 && includes(&grants["operations"], "plugins.set_enabled");
             let mut permitted = own_plugin
-                || (src["source"] == "oi"
-                    && src["toolset"]
-                        .as_str()
-                        .is_some_and(|s| includes(&grants["toolsets"], s)))
                 || includes(&grants["tools"], name)
                 || includes(&src["allowed_agents"], a["id"].as_str().unwrap_or(""));
             if src["source"] == "oi"
@@ -595,7 +562,7 @@ impl Catalog {
             {
                 continue;
             }
-            // An operator-approved application is an ordinary selectable Service,
+            // An operator-approved application is an ordinary selectable instance,
             // with a hard ceiling on its recipient. A toolset grant cannot bypass
             // the enrollment, even after an Agent or a connection is changed.
             if src["source"] == "oi" && src["binding"]["device_app"].is_object() {
@@ -613,8 +580,7 @@ impl Catalog {
                 permitted = true;
             }
             if src["source"] == "oi" && src["binding"]["managed"].is_object() {
-                // A managed member is never an ordinary Service tool, even when
-                // an administrator explicitly granted the whole Toolset.
+                // Device enrollment remains an independent ceiling.
                 if !workspace_enabled || !oi_workspace::policy_allows(a, &src) {
                     continue;
                 }
@@ -633,7 +599,44 @@ impl Catalog {
                     }
                 }
             }
-            if !permitted || !self.source_enabled(&src)? {
+            if src["source"] == "oi" {
+                let instance = string(&src, "instance")?;
+                if !managed_access.contains_key(instance) {
+                    managed_access.insert(instance.to_owned(), self.managed_access(a, instance)?);
+                }
+                if matches!(managed_access[instance], ManagedAccess::Denied) {
+                    continue;
+                }
+                if !oi_settings.contains_key(instance) {
+                    oi_settings.insert(instance.to_owned(), self.get("settings", instance)?);
+                }
+                let settings = &oi_settings[instance];
+                let Some(set) = active_sets.get(string(&src, "toolset")?) else {
+                    continue;
+                };
+                if set["source"] != "oi"
+                    || set["instance"] != instance
+                    || set["instance_revision"] != src["instance_revision"]
+                    || set["settings_revision"] != src["settings_revision"]
+                    || oi_workspace::binding_revision(settings) != src["settings_revision"]
+                    || !includes(&set["members"], name)
+                {
+                    continue;
+                }
+                // Only administrative discovery lists all candidates. Dispatch and
+                // pinned runs always enforce the Agent's current restriction.
+                permitted = if matches!(scope, OiScope::AllInstances) {
+                    true
+                } else if let Some(choices) = a.get("allowed_selection") {
+                    oi_workspace::contains_member(choices, &src, settings)?
+                } else {
+                    automatic.contains(name)
+                };
+                if permitted {
+                    automatic.insert(name.to_owned());
+                }
+            }
+            if !permitted || src["source"] != "oi" && !self.source_enabled(&src)? {
                 continue;
             }
             let mut d = src.clone();
@@ -662,14 +665,11 @@ impl Catalog {
             }
             tools.insert(name.into(), d);
         }
-        for set in self.all("toolset")? {
-            if matches!(scope, OiScope::Exclude) && set["source"] == "oi" {
-                continue;
-            }
-            if self.source_enabled(&set)? {
-                oi_workspace::attach_host_display(&set, &mut tools);
+        for (id, set) in active_sets {
+            oi_workspace::attach_host_display(&set, &mut tools);
+            if set["source"] != "oi" {
                 sets.insert(
-                    string(&set, "id")?.into(),
+                    id,
                     array(&set["members"])
                         .filter_map(Value::as_str)
                         .map(String::from)
@@ -723,7 +723,9 @@ impl Catalog {
         self.selected_tools(&a)
     }
     fn selected_tools(&self, a: &Value) -> R<Value> {
-        self.workspace_directory(a, &Value::Null)
+        Ok(self
+            .project_selection(a, &json!({"selection":a["default_selection"]}), false)?
+            .0)
     }
     pub fn authorize(
         &self,
@@ -801,7 +803,7 @@ impl Catalog {
             .find(|t| t["id"] == old["id"])
             .ok_or("forbidden: tool binding revoked")?;
         if curr["source"] != old["source"]
-            || (curr["revision"] != old["revision"] && !self.oi_presentation_upgrade(old, curr)?)
+            || curr["revision"] != old["revision"]
             || curr["settings_revision"] != old["settings_revision"]
             || curr["agent_config_revision"] != old["agent_config_revision"]
         {

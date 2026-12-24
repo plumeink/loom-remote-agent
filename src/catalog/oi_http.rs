@@ -6,16 +6,16 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode};
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
-pub(super) type ServicePeers = BTreeMap<String, String>;
+pub(super) type InstancePeers = BTreeMap<String, String>;
 
-pub(super) fn service_peers(instance: &str, plugin: &str) -> R<Option<ServicePeers>> {
-    let raw = match std::env::var("LOOM_OI_SERVICE_PEERS") {
+pub(super) fn instance_peers(instance: &str, plugin: &str) -> R<Option<InstancePeers>> {
+    let raw = match std::env::var("LOOM_OI_INSTANCE_PEERS") {
         Ok(raw) => raw,
         Err(std::env::VarError::NotPresent) => return Ok(None),
-        Err(_) => return Err("invalid LOOM_OI_SERVICE_PEERS".into()),
+        Err(_) => return Err("invalid LOOM_OI_INSTANCE_PEERS".into()),
     };
-    let mut config: BTreeMap<String, BTreeMap<String, ServicePeers>> =
-        serde_json::from_str(&raw).map_err(|_| "invalid LOOM_OI_SERVICE_PEERS")?;
+    let mut config: BTreeMap<String, BTreeMap<String, InstancePeers>> =
+        serde_json::from_str(&raw).map_err(|_| "invalid LOOM_OI_INSTANCE_PEERS")?;
     let Some(mapping) = config
         .get_mut(instance)
         .and_then(|plugins| plugins.remove(plugin))
@@ -23,11 +23,11 @@ pub(super) fn service_peers(instance: &str, plugin: &str) -> R<Option<ServicePee
         return Ok(None);
     };
     if mapping.is_empty()
-        || mapping.iter().any(|(service, alias)| {
-            id(service).is_err() || alias.trim().is_empty() || alias == instance
+        || mapping.iter().any(|(instance_ref, alias)| {
+            id(instance_ref).is_err() || alias.trim().is_empty() || alias == instance
         })
     {
-        return Err("invalid OIS service peer mapping".into());
+        return Err("invalid OIS instance peer mapping".into());
     }
     Ok(Some(mapping))
 }
@@ -44,7 +44,7 @@ impl Catalog {
         let instance = string(settings, "ois_instance_id")?;
         let authority = base.origin().ascii_serialization();
         let token = if let Some(alias) = alias {
-            Some(crate::store::native::service_peer(instance, alias, &authority)?.1)
+            Some(crate::store::native::instance_peer(instance, alias, &authority)?.1)
         } else if let Some(token) = crate::store::native::static_token(instance, &authority)? {
             Some(token)
         } else {
@@ -69,16 +69,16 @@ impl Catalog {
         Ok((request, false))
     }
 
-    pub(super) async fn oi_http_services(
+    pub(super) async fn oi_http_instances(
         &self,
         settings: &Value,
         alias: Option<&str>,
     ) -> R<(Vec<Value>, Vec<Value>, Option<Value>)> {
         let (req, authenticated) = self
-            .oi_request(settings, Method::GET, "/api/v1/consumer/services", alias)
+            .oi_request(settings, Method::GET, "/api/v1/consumer/instances", alias)
             .await?;
         let req = req.header("Loom-Catalog-Limit", "100");
-        let mut services = Vec::new();
+        let mut instances = Vec::new();
         let mut issues = Vec::new();
         let mut revision = None;
         let mut native = None;
@@ -99,12 +99,7 @@ impl Catalog {
                 return Err(format!("OI catalog HTTP status {}", response.status()));
             }
             let mut data = response_json(response).await?;
-            if (alias.is_some()
-                || data.get("instance_id").is_some()
-                || cursor.is_some()
-                || !data["next_cursor"].is_null())
-                && data["instance_id"] != settings["ois_instance_id"]
-            {
+            if data["instance_id"] != settings["ois_instance_id"] {
                 return Err("conflict: OIS catalog identity changed".into());
             }
             // A scoped peer is already provisioned. Its permissions must
@@ -137,24 +132,24 @@ impl Catalog {
                         .map(|i| json!({"host":i["host"],"code":i["code"]})),
                 );
             }
-            let Some(Value::Array(items)) = data.get_mut("services").map(Value::take) else {
-                return Err("invalid: OIS consumer catalog requires services".into());
+            let Some(Value::Array(items)) = data.get_mut("instances").map(Value::take) else {
+                return Err("invalid: OIS consumer catalog requires instances".into());
             };
             if !authenticated
                 && items
                     .iter()
-                    .any(|s| oi_workspace::service_kind(s) != "ordinary")
+                    .any(|s| oi_workspace::instance_kind(s) != "ordinary")
             {
                 return Err("forbidden: workspace catalog requires a paired OIS".into());
             }
-            services.extend(items);
+            instances.extend(items);
             if data["next_cursor"].is_null() {
                 // Validate the bootstrap now, but only activate it together
                 // with the catalog revision after the stale-refresh check.
                 let binding = native
-                    .map(|b| crate::store::native::prepare_binding(b, &services))
+                    .map(|b| crate::store::native::prepare_binding(b, &instances))
                     .transpose()?;
-                return Ok((services, issues, binding));
+                return Ok((instances, issues, binding));
             }
             let next = string(&data, "next_cursor")?;
             let rev = string(&data, "revision")?;
@@ -203,7 +198,7 @@ impl Catalog {
             .oi_request(&settings, Method::POST, "/api/v1/exec", None)
             .await?;
         if !authenticated
-            && (body.get("workspace").is_some()
+            && (binding.get("managed").is_some()
                 || binding["manager"] == true
                 || binding["host_manager"] == true)
         {
@@ -294,19 +289,19 @@ impl Catalog {
         let settings = self.oi_settings(tool)?;
         let instance = string(&settings, "ois_instance_id")?;
         // A pinned tool cannot silently migrate to another credential, even
-        // when the same service also appears in the default peer's directory.
-        let mapping = service_peers(instance, string(tool, "instance")?)?;
-        let service = string(&tool["binding"], "service")?;
-        let pinned = tool["binding"]["service_peer"].as_str();
+        // when the same instance also appears in the default peer's directory.
+        let mapping = instance_peers(instance, string(tool, "instance")?)?;
+        let instance_ref = string(&tool["binding"], "instance_ref")?;
+        let pinned = tool["binding"]["instance_peer"].as_str();
         if let Some(mapping) = mapping {
             let alias = mapping
-                .get(service)
-                .ok_or("forbidden: no peer for this OIS service")?;
+                .get(instance_ref)
+                .ok_or("forbidden: no peer for this OIS instance")?;
             if pinned != Some(alias.as_str()) {
-                return Err("conflict: OIS service credential changed; refresh tools".into());
+                return Err("conflict: OIS instance credential changed; refresh tools".into());
             }
             let base = origin(string(&settings, "base_url")?).map_err(err)?;
-            let (endpoint, _) = crate::store::native::service_peer(
+            let (endpoint, _) = crate::store::native::instance_peer(
                 instance,
                 alias,
                 &base.origin().ascii_serialization(),
@@ -314,7 +309,7 @@ impl Catalog {
             return Ok(Some((alias.clone(), endpoint)));
         }
         if pinned.is_some() {
-            return Err("forbidden: OIS service credential mapping removed".into());
+            return Err("forbidden: OIS instance credential mapping removed".into());
         }
         Ok(crate::store::native::find(&self.db()?, instance)?.map(|ep| (instance.to_string(), ep)))
     }
@@ -346,13 +341,10 @@ impl Catalog {
     }
     pub(crate) fn invocation(tool: &Value, args: &Value, tracking: &Value) -> Value {
         let binding = &tool["binding"];
-        let mut body = json!({"service":binding["service"],"action":binding["member"],
+        let mut body = json!({"instance_ref":binding["instance_ref"],"action":binding["member"],
             "expected_source":binding["source"],"arguments":args});
         if binding["expected_revision"].is_string() {
             body["expected_revision"] = binding["expected_revision"].clone();
-        } else if let Some(managed) = binding.get("managed").or_else(|| binding.get("execution")) {
-            body["workspace"] =
-                json!({"workspace_ref":managed["workspace_ref"],"revision":managed["revision"]});
         }
         if binding["manager"] == true
             || binding["managed"]["directory_policy"]["mode"] == "per_subject"

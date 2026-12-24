@@ -15,16 +15,14 @@ async function run() {
     await page.locator('#token-input').fill('admin-token');
     await page.locator('#credential-save').click();
     const offer = page.locator('#oi-local-offer');
-    await offer.getByText(ois, {exact: true}).waitFor();
-    const connect = () => page.waitForResponse(r => r.url().endsWith('/api/oi/connect') && r.request().method() === 'POST');
-    const first = connect();
-    await offer.getByRole('button', {name: '一键连接'}).click();
-    const initial = await (await first).json();
-    assert.equal(initial.status, 'connected');
-    assert.ok(initial.instance);
-    await page.getByRole('heading', {name: 'public-files', exact: true}).waitFor();
-    await offer.waitFor({state: 'hidden'});
-    await page.getByRole('button', {name: '管理服务授权'}).click();
+    const target = offer.getByText(ois, {exact: true});
+    await target.waitFor();
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/oi/connect') && r.request().method() === 'POST'),
+      target.locator('xpath=following-sibling::button[1]').click(),
+    ]);
+    const initial = await response.json();
+    assert.equal(initial.status, 'authorization_required');
     const dialog = page.getByRole('dialog', {name: '授权 Loom OI'});
     const code = await dialog.locator('code').innerText();
     const verifier = page.waitForEvent('popup');
@@ -34,19 +32,10 @@ async function run() {
     await approval.locator('[name=admin_token]').fill(process.env.LOOM_BROWSER_OIS_ADMIN);
     await approval.locator('#load').click();
     await approval.locator('[name=user_code]').fill(code);
-    await approval.getByLabel(process.env.LOOM_BROWSER_SERVICE, {exact:true}).check();
+    await approval.locator('[name=workspaces]').check();
     await approval.locator('#approve').click();
     await dialog.waitFor({state:'hidden'});
-    await page.getByRole('heading', {name:process.env.LOOM_BROWSER_SERVICE, exact:true}).waitFor();
-    await page.locator('#desk-nav [data-section=oi]').click();
-    await page.getByRole('button', {name:'连接 Loom OI', exact:true}).click();
-    const form = page.getByRole('dialog', {name:'连接 Loom OI', exact:true});
-    assert.deepEqual(await form.locator('input').evaluateAll(fields => fields.map(f => f.name)), ['url']);
-    await form.getByLabel('OIS 地址').fill(ois + '/');
-    const again = connect();
-    await form.getByRole('button', {name:'连接', exact:true}).click();
-    assert.equal((await (await again).json()).instance, initial.instance);
-    await form.waitFor({state:'hidden'});
+    await target.waitFor({state: 'hidden'});
   } finally { await browser.close(); }
 }
 run().catch(err => { console.error(err); process.exitCode = 1; });

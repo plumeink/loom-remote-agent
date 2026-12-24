@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import ExitStack
@@ -15,6 +16,9 @@ from pathlib import Path
 from harness import Instance, free_port
 from oi_onboarding_e2e import request
 from oi_workspace_e2e import eventually, launch, write
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from deploy import local_ref
 
 
 class Model(BaseHTTPRequestHandler):
@@ -62,9 +66,9 @@ class Model(BaseHTTPRequestHandler):
             assert(not info.binding and not info.credential and not info.instance)
             local schema=info.input_schema
             local choices=schema.properties.target.enum
-            assert(choices[1]=='executor/onbox')
+            assert(choices[1]=='executor/filesystem')
             if input.expected then
-                assert(#choices==2 and choices[2]=='files/files')
+                assert(#choices==2 and choices[2]=='files/filesystem')
             else
                 assert(#choices==1)
             end
@@ -73,8 +77,8 @@ class Model(BaseHTTPRequestHandler):
                 if key=='target' then required=true end
             end
             assert(required)
-            return tools.parallel({{id='filesystem_read_file',args={target='executor/onbox',path='sample.txt'}},
-                                   {id='filesystem_read_file',args={target='files/files',path='sample.txt'}}})"""
+            return tools.parallel({{id='filesystem_read_file',args={target='executor/filesystem',path='sample.txt'}},
+                                   {id='filesystem_read_file',args={target='files/filesystem',path='sample.txt'}}})"""
             msg["tool_calls"] = [
                 {
                     "id": secrets.token_hex(5),
@@ -123,7 +127,7 @@ def check(args, root, stack):
     second_marker = secrets.token_hex(20)
     (local / "second.txt").write_text(second_marker)
     dependency = {
-        "service": "onbox",
+        "instance_ref": local_ref("executor", "filesystem"),
         "action": "read_file",
         "expected_source": {
             "channel": "executor",
@@ -147,38 +151,16 @@ def check(args, root, stack):
         env = {**os.environ, **test_env}
         source = {"channel": name, "app": app, "action": action}
         channel = {"expected_host_id": name, "credential_env": keys["DEVICE"]}
+        grants = [{"channel": name, "app": "filesystem", "actions": ["read_file"],
+                   "access": {"credential_env": keys["CONSUMER"]}}]
         if name == "executor":
             channel["delegate_actions"] = ["code-mode.execute"]
-            channel.update(
-                publish_services=["programs"],
-                publish_credential_env=keys["CONSUMER"],
-                app_consumers={
-                    "code-mode": {
-                        "credential_env": keys["CONSUMER"],
-                        "services": ["onbox"],
-                    }
-                },
-            )
-        services = {
-            name: {
-                "actions": [{"name": action, "source": source}],
-                "access": {"credential_env": keys["CONSUMER"]},
-            }
-        }
-        if name == "executor":
-            services["onbox"] = {
-                "actions": [
-                    {
-                        "name": "read_file",
-                        "source": {
-                            "channel": name,
-                            "app": "filesystem",
-                            "action": "read_file",
-                        },
-                    }
-                ],
-                "access": {"credential_env": keys["CONSUMER"]},
-            }
+            channel["app_consumers"] = {"code-mode": {
+                "credential_env": keys["CONSUMER"], "instances": [dependency["instance_ref"]]
+            }}
+            # Only this test author has the complete live Code Mode surface.
+            grants.append({"channel": name, "app": "code-mode", "all": True,
+                           "access": {"credential_env": keys["CONSUMER"]}})
         write(
             d / "ois.yaml",
             {
@@ -198,7 +180,7 @@ def check(args, root, stack):
                         }
                     },
                 },
-                "services": services,
+                "instance_grants": grants,
             },
         )
         launch(stack, args.bin / ("ois" + suffix), d / "ois.yaml", env, d)
@@ -248,7 +230,7 @@ def check(args, root, stack):
             shutil.copy2(manifest.parent / ("loom-code-mode" + suffix), pkg)
             (pkg / "app.yaml").write_text(
                 manifest.read_text(encoding="utf8")
-                + "\nservice: {name: programs, actions: [save_program,test_program,publish_program,unpublish_program]}\n",
+                + "\nexports: {actions: [execute,save_program,test_program,publish_program,unpublish_program]}\n",
                 encoding="utf8",
             )
             for command in (["install", str(pkg / "app.yaml")], ["run", "code-mode"]):
@@ -259,14 +241,8 @@ def check(args, root, stack):
                     check=True,
                     timeout=35,
                 )
-        else:
-            subprocess.run(
-                ctl + ["load", str(manifest.resolve())],
-                env=env,
-                stdout=subprocess.PIPE,
-                check=True,
-                timeout=35,
-            )
+        for command in (["install", str(args.filesystem.resolve())], ["run", "filesystem"]):
+            subprocess.run(ctl + command, env=env, stdout=subprocess.PIPE, check=True, timeout=35)
         peer = {
             "realm": realm,
             "endpoint": "ois",
@@ -279,7 +255,7 @@ def check(args, root, stack):
         bindings[identity] = peer
         if name == "files":
             files_id = identity
-            peer["approval_services"] = ["files"]
+            peer["approval_instances"] = [local_ref("files", "filesystem")]
             test_env.update(
                 LOOM_OI_LOCAL_URL=url,
                 LOOM_OI_LOCAL_INSTANCE_ID=identity,
@@ -288,18 +264,11 @@ def check(args, root, stack):
             )
         else:
             assert files_id != identity
-            subprocess.run(
-                ctl + ["load", str(args.filesystem.resolve())],
-                env=env,
-                stdout=subprocess.PIPE,
-                check=True,
-                timeout=35,
-            )
             peer["executor"] = {
-                "service": name,
+                "instance_ref": local_ref(name, app),
                 "action": action,
                 "expected_source": source,
-                "local_services": ["onbox"],
+                "local_instances": [dependency["instance_ref"]],
             }
             peer["share_with_executor"] = [files_id]
     test_env.update(
@@ -325,7 +294,7 @@ def check(args, root, stack):
             (
                 s
                 for s in admin("GET", "catalog/toolsets")
-                if s.get("service") == "files" and s.get("ready")
+                if s.get("instance_ref") == local_ref("files", "filesystem") and s.get("ready")
             ),
             None,
         )
@@ -336,7 +305,7 @@ def check(args, root, stack):
             (
                 s
                 for s in admin("GET", "catalog/toolsets")
-                if s.get("service") == "onbox" and s.get("ready")
+                if s.get("instance_ref") == dependency["instance_ref"] and s.get("ready")
             ),
             None,
         )
@@ -346,21 +315,13 @@ def check(args, root, stack):
     )
     tool = svc["id"] + ".read_file"
     onbox = nearby["id"] + ".read_file"
-    admin(
-        "POST",
-        "agents",
-        {
-            "id": "reader",
-            "tools": [{"tool": tool}, {"tool": onbox}],
-            "grants": {"tools": [tool, onbox]},
-            "default_services": [],
-        },
-    )
-    sid = ra.api(
-        "POST",
-        "sessions",
-        {"agent_id": "reader", "services": [svc["id"], nearby["id"]]},
-    )["id"]
+    admin("POST", "agents", {"id": "reader"})
+    candidates = admin("GET", "agents/reader/capabilities?all=true")
+    selected = [{"ref": row["ref"], "actions": ["read_file"]} for row in candidates
+                if row["instance_ref"] in {svc["instance_ref"], nearby["instance_ref"]}]
+    assert len(selected) == 2
+    admin("PATCH", "agents/reader", {"allowed_selection": selected})
+    sid = ra.api("POST", "sessions", {"agent_id": "reader", "selection": selected})["id"]
     for approved in (True, False):
         if not approved:
             ra.stop()
@@ -401,7 +362,7 @@ def check(args, root, stack):
         assert (
             native[0]["parent_id"] == parent["id"]
             and native[0]["status"] == "completed"
-            and native[0]["target"] == "executor/onbox"
+            and native[0]["target"] == "executor/filesystem"
             and native[0]["arguments"] == {"path": "sample.txt"}
         ), details
         assert local_marker in str(parent["result"]), details
@@ -409,7 +370,7 @@ def check(args, root, stack):
             assert len(reads) == 1 and reads[0]["parent_id"] == parent["id"], details
             assert reads[0]["external_dispatch"]["transport"] == "core"
             assert not reads[0]["external_dispatch"].get("delegated")
-            assert reads[0]["target"] == "files/files"
+            assert reads[0]["target"] == "files/filesystem"
             assert reads[0]["arguments"] == {"path": "sample.txt"}
             assert marker in str(parent.get("result")), details
         else:
@@ -426,7 +387,7 @@ def verify_published_program(ra, model, url, token, dependency, first, second):
         return request(
             url + "/api/v1/exec",
             {
-                "service": "programs",
+                "instance_ref": local_ref("executor", "code-mode"),
                 "action": action,
                 "expected_source": {
                     "channel": "executor",
@@ -443,12 +404,12 @@ def verify_published_program(ra, model, url, token, dependency, first, second):
             (
                 s
                 for s in ra.api("GET", "catalog/toolsets", token="admin-token")
-                if s.get("service") == "programs" and s.get("ready")
+                if s.get("instance_ref") == local_ref("executor", "code-mode") and s.get("ready")
             ),
             None,
         )
 
-    service = eventually(directory)
+    programs = eventually(directory)
     draft = {
         "id": "read_pair",
         "description": "Read two local files",
@@ -472,35 +433,27 @@ def verify_published_program(ra, model, url, token, dependency, first, second):
     )
     assert len(dry_run["children"]) == 2
     assert all(c["status"] == "mocked" for c in dry_run["children"])
-    key = service["id"] + ".read_pair"
-    assert key not in service["members"]
+    key = programs["id"] + ".read_pair"
+    assert key not in programs["members"]
     registered = author("publish_program", {"id": "read_pair", "revision": revision})
     assert registered["registration"]["published"]
 
     def sync():
         ra.api(
             "POST",
-            "plugins/" + service["id"].rsplit(".", 1)[0] + "/refresh",
+            "plugins/" + programs["id"].rsplit(".", 1)[0] + "/refresh",
             {},
             token="admin-token",
         )
         return key in (directory() or {}).get("members", [])
 
     eventually(sync)
-    ra.api(
-        "POST",
-        "agents",
-        {
-            "id": "pair-reader",
-            "tools": [{"tool": key}],
-            "grants": {"tools": [key]},
-            "default_services": [],
-        },
-        token="admin-token",
-    )
-    sid = ra.api(
-        "POST", "sessions", {"agent_id": "pair-reader", "services": [service["id"]]}
-    )["id"]
+    ra.api("POST", "agents", {"id": "pair-reader"}, token="admin-token")
+    candidates = ra.api("GET", "agents/pair-reader/capabilities?all=true", token="admin-token")
+    chosen = next(row for row in candidates if row["instance_ref"] == programs["instance_ref"])
+    selected = [{"ref": chosen["ref"], "actions": ["read_pair"]}]
+    ra.api("PATCH", "agents/pair-reader", {"allowed_selection": selected}, token="admin-token")
+    sid = ra.api("POST", "sessions", {"agent_id": "pair-reader", "selection": selected})["id"]
     model.program = True
     rid = ra.send(sid, "read published pair")["run_id"]
     run = ra.wait(rid, timeout=50)

@@ -1,6 +1,6 @@
 # 接入 OIS、管理工作区与装配会话工具
 
-> **目标契约，待实现。** 按 [OI 实例发布](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/service.md#instance-publication)发现能力。RA 用[同一选择](#app-selection)生成本轮 Env，去掉 Service。下文按此目标说明装配流程。现有部署仍依赖 Service，差异及存量字段见[上线版核对](#service-baseline)。
+> **实例目录协议。** 按 [OI 实例发布](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/service.md#instance-publication)发现能力。RA 用[同一选择](#app-selection)生成本轮 Env，去掉 Service。下文按此目标说明装配流程。现有部署仍依赖 Service，差异及存量字段见[上线版核对](#service-baseline)。
 
 对 `per_subject` 目录，Workspace 插件将用户和 Agent 映射到通用的 `actor1.<owner>.<actor>`，双方使用同一版本的身份契约。RA 从已绑定的 Run 取得用户、Agent 和会话，生成 Core 的 `invocation.caller` 与并列的 `session_id`。会话作用域与 Agent 身份分开。模型输入、Code Mode 子调用均不能指定调用者。提交重试仍逐项比较原始命令。跨版本要排空受影响的请求、同时更新 RA 和 OIS，再恢复工作区流量。签发域和编码见 [OI 目录身份契约](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/workspace-directories.md)。该约定适用于工作区，管理 SDK 和其他应用的调用身份需分开核验。
 
@@ -32,7 +32,7 @@
 
 变更后立即刷新这个连接的共享目录，等待登记和发布传播。返回 `refresh` 为 `ready` 表示已在所选 Agent 的可用能力中核对实例，`synced` 表示目录已同步，`pending` 表示设备操作已提交但尚未核实目录，后续沿用周期同步。列表中的 `agent_available` 只反映当前 Agent 可选范围。新会话按默认选择装配，显式限定的会话不自动扩权。已运行的回合保留快照，旧授权撤销后拒绝调用。
 
-升级已有站点时先更新 OIS 及带 Registry 接入清单的 Windows 客户端分发包，更新 RA 配置的下载摘要。新增资源改变了官方 WebUI 清单，按[发布与就绪检查](../goals/webui.md#webui-release)显式切换插件到 `1.16.0`，保留原启用状态与访问范围。
+升级已有站点时先更新 OIS 及带 Registry 接入清单的 Windows 客户端分发包，更新 RA 配置的下载摘要。新增资源改变了官方 WebUI 清单，按[发布与就绪检查](../goals/webui.md#webui-release)显式切换插件到 `1.17.0`，保留原启用状态与访问范围。
 
 [Windows 联验脚本](../../../tests/device_apps_windows.py)使用临时目录、回环 HTTPS/WSS、本机 RA、OIS、Registry 和独立 OIC 配置。传入 `--bin`（含三个可执行文件）、`--registry`（Registry 的 app.yaml）、`--publisher`、两个 `--catalog`（含 manifest.json 和对应发行包）、`--browser`。需要 Node、Playwright 和 Chromium。另用 `node tests/device_apps_browser.cjs` 验证切换、过期响应和非管理员视图。
 
@@ -48,7 +48,7 @@
 
 <a id="catalog"></a>
 
-## 两个插件共用一份实例目录（目标，待实现）
+## 两个插件共用一份实例目录
 
 `internal-tools` 负责按受信连接同步实例、成员签名、来源、资源范围、授权和修订，处理鉴权与调用适配。`workspace` 在这份目录中解释工作区契约，仅向获准的管理入口查询项目详情。两个插件都不在 RA 建立第二份发布对象。OI 单独运行也可以恢复实例、自动发布和核验授权。
 
@@ -102,7 +102,14 @@
 <a id="app-selection"></a>
 <a id="selection"></a>
 
-## Agent 和 Session 共用一份选择语义（目标，待实现）
+## Agent 和 Session 共用一份选择语义
+
+### 选择接口
+
+1. 读 `GET /api/agents/{id}/capabilities`。管理员编辑允许范围时用 `?all=true` 读取上游已授予的候选。列表把工作区项目和普通实例分成 `kind=workspace` 与 `kind=app`。切换分组无需再发现或保存。
+2. 将每行的 `ref` 和所选 `actions[].id` 原样提交。整项写作 `{"ref":"…"}`，逐项写作 `{"ref":"…","actions":["…"]}`。不要用名称、Host 或 `target` 拼接 ID。`whole=false` 表示仅能选指定成员。
+3. 编辑 Agent 的 `allowed_selection` 与 `default_selection`。编辑 Session 只提交 `selection` 与并发校验字段。对指定会话用 `POST /api/agents/{id}/tools/preview` 和 `session_id` 检查可用工具。没有单独的 Env 配置和 Service 名单。
+4. 设备管理员选择启动单包实例时，预览中的 `grant` 由独立勾选决定，默认关闭。受托安装工具按已核验的设备及包授权请求使用权。模型和网页都不能改写受托主体。
 
 ### 用户选择什么
 
@@ -299,11 +306,13 @@ OI 可独立运行。RA 发行层可通过脚本手动部署，也可用 Docker 
 
 ## 早期单选版本的历史记录
 
+以下是历史资料，不能用于本分支的新部署或脚本。
+
 下文仅供核对早期单选到多选时的历史行为。迁往实例目录以[一次性切换](#service-baseline)为准。[Run 的选择与来源快照](../../../src/catalog/run_selection.rs)
 
 ### 旧部署的自动发现
 
-当前连接按 `auto_workspaces` 和 `workspace_owner` 更新账号候选，新建连接默认每 5 秒同步。旧目录含 `workspaces` 固定项目时，[目录适配器](../../../src/catalog/oi_workspace.rs)仍有显式识别分支。旧记录可能出现按 Host 聚合的 Service、`workspace_ref` 和 `{host}_{action}`，不可据此推断新版工作区、管理权或服务归属。
+当前连接按 `auto_workspaces` 和 `workspace_owner` 更新账号候选，新建连接默认每 5 秒同步。旧记录可能出现按 Host 聚合的 Service、`workspace_ref` 和 `{host}_{action}`，不可据此推断新版工作区、管理权或服务归属。
 
 [现行本机安装方式](../../../deploy/local-workspace/README.md)以 `LOOM_OI_LOCAL_URL`、`LOOM_OI_LOCAL_INSTANCE_ID`、`LOOM_OI_LOCAL_WORKSPACE_TOKEN` 连接回环 OIS，多管理员环境使用 `LOOM_OI_LOCAL_OWNER` 确定账号。令牌保留在服务端。
 
@@ -336,5 +345,7 @@ OI 可独立运行。RA 发行层可通过脚本手动部署，也可用 Docker 
 - 在途 Run、已保存的 ModelCall、ToolCall 和 OI 回执保留原来源与名称，旧绑定失效时不能重放到新实例。历史项目 Skill 引用若只包含 `root_id/包名` 且无法验证项目归属，要求从目标项目重新列举。
 
 ## 验收
+
+[双 Host 端到端测试](../../../tests/environment_targets_e2e.py)以两个隔离 OIC、同名 `loom` 项目和两个真实 Browser 实例验收。参考脚本头部准备本分支重新构建的 Worker。加 `--ui` 在[网页选择器](../../../tests/capability_picker_live.cjs)中按应用和按设备分别设置允许范围、整项和单项默认值，再新建、编辑会话。加 `--live` 运行真实模型。双向交换读文件设备与浏览设备，核对真实派发来源、随机文件编号、独立网页请求和标题。两项目都可用且用户没有指定设备时，必须先澄清。缺失目标、错误目标、撤权、越权和空选择另经确定性断言检验。
 
 [实例与项目选择](../goals/oi-http-workspaces.md#app-selection) · [双 Host 同名工作区与 Browser](../goals/oi-http-workspaces.md#environment-targets) · [Windows 安装 Browser 与同一 Run 验证](../goals/oi-http-workspaces.md#windows-bundle) · [MAC-WS-01 与跨仓补充检查](../goals/oi-http-workspaces.md#mac-ws-01)覆盖真实 macOS Host 的双项目交错读写、同名 Skill、单会话多选、同源去重、授权变更和恢复。验收分别记录目录快照、对模型实际暴露的工具、ToolCall、OI 调用号、实例与实际目录。历史单选用例保留为回归基线。

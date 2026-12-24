@@ -49,9 +49,9 @@ fn prepare_choices(
         .as_str()
         .or_else(|| previous.and_then(|s| s["agent_id"].as_str()));
     let Some(id) = agent_id else {
-        if ["workspace", "workspaces", "services"]
+        if ["selection", "workspace", "workspaces", "services"]
             .iter()
-            .any(|k| !body[*k].is_null())
+            .any(|k| body.get(*k).is_some())
         {
             return Err(bad("selecting resources requires a Session Agent"));
         }
@@ -385,24 +385,19 @@ async fn route(
             .catalog
             .tool_options(o, who.admin, id)
             .map_err(catalog_err),
-        ("GET", ["agents", id, "tools"]) => match (q.get("instance"), q.get("workspace_ref")) {
-            (None, None) => app.catalog.tools(o, who.admin, id).map_err(catalog_err),
-            (Some(instance), Some(reference)) => {
-                let selection = json!({"instance":instance,"workspace_ref":reference});
-                crate::catalog::validate_workspace_selector(&selection).map_err(catalog_err)?;
-                app.catalog
-                    .tools_for_workspace(o, who.admin, id, &selection)
-                    .map_err(catalog_err)
+        ("GET", ["agents", id, "tools"]) => {
+            if !q.is_empty() {
+                return Err(bad("use POST tools/preview with selection to preview a Session"));
             }
-            _ => Err(bad("supply instance and workspace_ref together")),
-        },
+            app.catalog.tools(o, who.admin, id).map_err(catalog_err)
+        }
         ("GET", ["agents", id, "workspaces"]) => app
             .catalog
             .workspaces_for(o, who.admin, id, q.get("all").is_some_and(|s| s == "true"))
             .map_err(catalog_err),
-        ("GET", ["agents", id, "oi-services"]) => app
+        ("GET", ["agents", id, "capabilities"]) => app
             .catalog
-            .services_for(o, who.admin, id)
+            .capabilities_for(o, who.admin, id, q.get("all").is_some_and(|s| s == "true"))
             .map_err(catalog_err),
         ("POST", ["agents", id, "tools", "preview"]) => {
             let agent = app
@@ -434,17 +429,17 @@ async fn route(
                 .workspace_managers(o, &db.list(o, "session", None)?)
                 .map_err(catalog_err)
         }
-        ("POST", ["workspace-managers", instance, service, action]) => {
+        ("POST", ["workspace-managers", instance, instance_ref, action]) => {
             if !who.admin {
                 return Err(deny());
             }
             let mut result = app
                 .catalog
-                .manager_action(o, instance, service, action, body, key)
+                .manager_action(o, instance, instance_ref, action, body, key)
                 .await
                 .map_err(catalog_err)?;
             if *action == "list_workspaces" {
-                // Stopped projects have no execution Service. The Host still
+                // Stopped projects have no execution instance. The Host still
                 // lists them, and deletion must show affected local Sessions.
                 crate::catalog::Catalog::link_sessions(
                     instance,
@@ -470,11 +465,14 @@ async fn route(
                     && b.keys().all(|k| {
                         matches!(
                             k.as_str(),
-                            "workspace" | "workspaces" | "services" | "title" | "expected_revision"
+                            "selection" | "title" | "expected_revision"
                         )
                     })
             }) {
-                return Err(bad("Session PATCH expects title, workspaces or services"));
+                return Err(bad("Session PATCH expects title or selection"));
+            }
+            if body.get("selection").is_some() && !body["expected_revision"].is_string() {
+                return Err(bad("Session selection requires expected_revision"));
             }
             prepare_choices(app, o, Some(&session), &mut body)?;
             Ok(crate::store::native::session_doc(
@@ -622,11 +620,6 @@ async fn route(
             if p[0] == "sessions" {
                 item = crate::store::native::session_doc(&item);
                 item["version"] = json!(db.history(o, id)?.as_array().map(Vec::len));
-                // A missing/offline catalog must not make history unreadable.
-                item["unselected_toolsets"] = app
-                    .catalog
-                    .unselected_toolsets(o, &item)
-                    .unwrap_or(Value::Null);
             }
             Ok(item)
         }
@@ -680,12 +673,17 @@ async fn route(
         ("GET", ["runs", r, "steps"]) => Ok(db.run_steps(o, r)?),
         ("GET", ["runs", r, "tools"]) => {
             let run = db.get(o, "run", r)?;
-            if run["context_branch"].is_object() {
-                return Ok(json!(db.run_tool_directory(o,r)?.unwrap_or_default()))
+            let first = db.run_tool_directory(o,r)?;
+            if run["context_branch"].is_object() || (first.is_some() && !run["refresh_base_call_id"].is_string()) {
+                return Ok(json!(first.unwrap_or_default()))
             }
-            app.catalog
-                .tools(o, false, run["agent_id"].as_str().unwrap_or(""))
-                .map_err(catalog_err)
+            let (mut tools,_) = app.catalog.run_tools(o,false,run["agent_id"].as_str().unwrap_or(""),&run)
+                .map_err(catalog_err)?;
+            if let (Some(first),Some(list)) = (first,tools.as_array_mut()) {
+                list.retain(|t| t["source"] == "oi");
+                list.extend(first.into_iter().filter(|t| t["source"] != "oi"));
+            }
+            Ok(tools)
         }
         ("GET", ["events", e, "deliveries"]) => {
             db.get(o, "event", e)?;
