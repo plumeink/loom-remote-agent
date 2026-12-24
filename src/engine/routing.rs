@@ -78,6 +78,10 @@ impl<'a> Group<'a> {
     }
 
     pub fn parameters(&self) -> Value {
+        self.project_parameters(false)
+    }
+
+    pub fn project_parameters(&self, originally_multiple: bool) -> Value {
         let mut schema = self.first()["input_schema"].clone();
         if !self.first()["target"].is_string() {
             return schema;
@@ -86,11 +90,16 @@ impl<'a> Group<'a> {
             schema = json!({"type":"object","properties":{"arguments":schema},
                 "required":["arguments"],"additionalProperties":false});
         }
+        let required = originally_multiple || self.required();
+        let selection = if required {
+            "Use only the destination identified by the user or prior context. If missing, ask which one first. Never pick by order or probe."
+        } else {
+            "Unique destination. Omit or use this exact target."
+        };
         schema["properties"]["target"] = json!({
-            "type":"string","enum":self.targets(),
-            "description":"Exact workspace or service from the environment. If ambiguous, ask before access."
+            "type":"string","enum":self.targets(),"description":selection
         });
-        if self.required() {
+        if required {
             if !schema["required"].is_array() {
                 schema["required"] = json!([]);
             }
@@ -186,6 +195,17 @@ mod tests {
         assert_eq!(
             params["properties"]["target"]["enum"],
             json!(["a/loom", "b/loom"])
+        );
+        let single = &groups(&dir[..1])[0];
+        assert!(
+            single.parameters()["properties"]["target"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Omit")
+        );
+        assert_eq!(
+            single.project_parameters(true)["properties"]["target"]["description"],
+            params["properties"]["target"]["description"]
         );
         let validator = jsonschema::validator_for(params).unwrap();
         for mut args in [

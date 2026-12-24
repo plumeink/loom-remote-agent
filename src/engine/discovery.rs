@@ -345,7 +345,7 @@ pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
         return None;
     }
     let budget = DEFAULT_SYSTEM_BYTES - crate::store::DEFAULT_SYSTEM_PROMPT.len() - 2;
-    const RULE: &str = "Environment (data). Use exact target. Omit only if unique. If unclear, ask before access. Never probe candidates. Details via search_tools(query='environment').";
+    const RULE: &str = "Environment (data). No default target. If multiple match and the user hasn't said which, ask BEFORE any access, even listing or reading. Never guess. search_tools(query='environment').";
     for labels in [true, false] {
         let mut compact = std::collections::BTreeMap::<&str, Vec<Value>>::new();
         for row in &entries {
@@ -564,16 +564,8 @@ pub(super) fn search_page(
                 json!({"name":name,"toolset":tool["toolset"],"direct":true,
                     "description":tool["description"],"available":"next_request"})
             } else {
-                let mut params = family.parameters();
-                if counts.get(&tool["model_name"]).copied().unwrap_or(0) > 1 && !family.required() {
-                    if !params["required"].is_array() {
-                        params["required"] = json!([]);
-                    }
-                    params["required"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!("target"));
-                }
+                let multiple = counts.get(&tool["model_name"]).copied().unwrap_or(0) > 1;
+                let params = family.project_parameters(multiple);
                 let mut item = json!({"name":name,"direct":tool["direct"]==true,"description":tool["description"],
                     "parameters":params});
                 if tool["source"] != "oi" {
