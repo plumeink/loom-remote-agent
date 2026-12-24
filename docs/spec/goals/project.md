@@ -4,15 +4,17 @@ Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下�
 
 ## Agent 如何参与管理
 
-每个 Agent 都能认识自己。所有者按字段开放自我修改后，Agent 通过内置 `loom.self` 维护自己的工作方法和已获准的选择。管理其他 Agent、会话、运行和共享插件时，按需要选用 RA 经 OI 发布的 `remote-agent` Service。两者共用 RA 的资源管理能力。模板只提供初始配置，接入不需要另建特殊身份或挂载工作区。[接入方式与验收](agent-management.md) · [权限、修订与迁移](../reference/agent-management.md)
+每个 Agent 都能认识自己。所有者按字段开放自我修改后，Agent 通过内置 `loom.self` 维护自己的工作方法和已获准的选择。管理其他 Agent、会话、运行和共享插件时，按需要选用 RA 经 OI 发布的 `remote-agent` 实例及其操作。两者共用 RA 的资源管理能力。模板只提供初始配置，接入不需要另建特殊身份或挂载工作区。[接入方式与验收](agent-management.md) · [权限、修订与迁移](../reference/agent-management.md)
 
 ## 为什么聚焦 Agent 与上下文
 
 **让 Agent 能从上一次的进展继续。** 用户点「继续运行」时，Remote Agent 要知道用户原来要求什么、哪些工具已经执行、哪些结果已经回来、还有什么待核实。即使历史经过压缩，它也要把这些事实带进下一轮模型输入。缺少一条回执，模型就可能重复执行已经完成的操作。即使 Agent 只有一个工具，可靠地接续对话和工作也已经是一项完整的产品职责。
 
-**让 Agent 的经历可以跨设备延续。** 在 Mac 上查到的线索、向用户作出的承诺，都应当能在换到 Windows 后从原 Session 找回。以读文件为例，Remote Agent 负责把授权范围内的工具交给模型，并把读到的内容关联回这次调用。一个 Session 可同时选择多个工作区和普通 Service。Agent 从[当前环境](../reference/oi-http-workspaces.md#environment)辨认设备和项目，使用同一个 `read_file`，按需用 `target` 选定具体位置。RA 按每次模型请求采用的目录修订固定工具来源，OI 校验授权并用绑定的执行身份打开文件。用户切换设备或项目后，主动刷新或开启新 Run 即可采用新选择，仍能回看原来的工作。
+**让 Agent 的经历可以跨设备延续。** 在 Mac 上查到的线索、向用户作出的承诺，都应当能在换到 Windows 后从原 Session 找回。以读文件为例，Remote Agent 负责把授权范围内的工具交给模型，并把读到的内容关联回这次调用。一个 Session 可跨 Host 选多个项目、独立 App 实例或其中的操作。Agent 从[当前环境](../reference/oi-http-workspaces.md#environment)辨认设备和项目，使用同一个 `read_file`，按需用 `target` 选定具体位置。RA 按每次模型请求采用的目录修订固定工具来源，OI 校验授权并用绑定的执行身份打开文件。用户切换设备或项目后，主动刷新或开启新 Run 即可采用新选择，仍能回看原来的工作。
 
 **让新能力可以独立生长。** Agent 可以利用 OI 已有的文件操作能力编写并发布新的 OIApp，把摸索出来的操作封装成 Action。同一能力随后可供其他获授权的 Agent 使用，发布它也无需为 Remote Agent 增加专用适配。微信改版导致读消息失败，应在微信 OIApp 修复；读到的消息在压缩后丢失，应在 Remote Agent 修复。两类问题各有明确的维护位置和验收依据。
+
+**能力目录目标，待实现。** 移除 Service 这一独立发布对象。OI 按实例自动发布，消费权限另行核定。RA 的[应用和设备视图](webui.md#capability-picker)共用一份选择。每次运行从有效的 OI 工具目录生成 Env，不为 Env 分配身份或维护独立配置。[目标与验收](oi-http-workspaces.md#app-selection) · [装配契约](../reference/oi-http-workspaces.md#app-selection)
 
 ## RA、OI 与 Core 各自负责什么
 
@@ -20,8 +22,8 @@ Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下�
 | --- | --- |
 | 模型这一轮看到什么？ | Remote Agent 管理 Agent 定义、Session、Run、系统指令、消息、事件和压缩记录。它将内置入口与从 OI 取得的工具契约合并，结合 Agent 的可用范围与 Session 选择装配 Toolset，将工具描述和已有结果编入模型输入。 |
 | 模型请求调用工具后怎么办？ | Remote Agent 登记 ToolCall，保存工具身份、参数、授权范围与调用标识。内置工具按宿主权限处理，外部调用通过 OI 提交。它按回执推进、等待或结束 Run，并负责把结果或结果引用放回正确的对话。恢复外部调用时沿原请求向 OI 核对已知状态。 |
-| 操作实际在哪里、怎么执行？ | OI 通过 Service 发布 Action，在自身或获授权的受控端执行，也可接入第三方工具。OIS 核验通用授权、登记与绑定。Workspace OIApp 管理项目和实例映射，RA 插件按契约装配工具。凭据、文件系统、进程、命令、沙箱和执行侧恢复由执行端管理。Agent 可另获授权[远程装包](../reference/oi-http-workspaces.md#package-manager)，RA 不承担安装分发。 |
-| 外部应用如何管理或交办？ | RA 通过内嵌 OIC SDK 登记获准开放的 Action。OIS 按授权发布 Service。RA 复核操作和目标，处理资源变更或可靠收件。`call_agent` 交给目标选会话，`send_message` 指向获准的已有会话。 |
+| 操作实际在哪里、怎么执行？ | OI 按已就绪、登记获准的实例声明发布 Action 与 Event，在自身或获授权的受控端执行，也可接入第三方工具。OIS 核验通用授权、登记与绑定。Workspace OIApp 管理项目和实例映射，RA 插件按契约装配工具。凭据、文件系统、进程、命令、沙箱和执行侧恢复由执行端管理。Agent 可另获授权[远程装包](../reference/oi-http-workspaces.md#package-manager)，RA 不承担安装分发。 |
+| 外部应用如何管理或交办？ | RA 通过内嵌 OIC SDK 登记获准开放的 Action。OIS 按授权向调用方提供相应的实例操作。RA 复核操作和目标，处理资源变更或可靠收件。`call_agent` 交给目标选会话，`send_message` 指向获准的已有会话。 |
 | 谁实际发起调用，能代表谁？ | [目标设计](../architecture/oi-integration.md#actor-identity)采用 Core 的主体引用。RA 核实实际行为主体、资源归属和当前委托，按具体操作授权。允许代理发言不授予对方的工具、会话或管理权限。 |
 | 怎样可靠通信和运行插件？ | RA 嵌入 Loom Core，使用其事件与插件机制。OIC SDK 按 OIS 协议完成双向接入，复用同一份 Core 实例。订阅、归属与重投由 Core 管理，完成条件由宿主解释。 |
 | 谁保存运行与投递状态？ | RA 维护业务表，Core 维护内部表和迁移。嵌入时沿用 RA 的本地事务，业务变更和相应投递记录一起提交或回滚。[存储与部署条件](../architecture/oi-integration.md#storage) |
@@ -35,7 +37,7 @@ Loom Remote Agent 管理 Agent、它正在进行的对话与推理，以及下�
 
 ### 从临时调用到可复用工具
 
-模型先用 `code_exec` 组合当轮获准工具。反复使用的操作可以通过官方 `code-mode` OIApp 保存、测试并发布指定修订，再由 OIS 对获准调用者开放对应 Service 成员。另一个 Session 可以直接使用该成员，无需取回原对话或重新生成程序。RA 不另建代码库，也不为每个程序增加内置工具。[临时委托与程序身份](../architecture/oi-integration.md#code-mode)
+模型先用 `code_exec` 组合当轮获准工具。反复使用的操作可以通过官方 `code-mode` OIApp 保存、测试并发布指定修订，再由 OIS 对获准调用者开放对应的实例 Action。另一个 Session 可以直接使用该成员，无需取回原对话或重新生成程序。RA 不另建代码库，也不为每个程序增加内置工具。[临时委托与程序身份](../architecture/oi-integration.md#code-mode)
 
 <a id="deployment-tests"></a>
 
@@ -226,8 +228,8 @@ Agent 应能根据新回执修正判断，在有限轮数内留下可核对的�
 | 查询一组签名总量超过单页上限的操作，再用 Lua 筛选一份超过存储阈值且在读取预算内的结构化结果。 | 按 `next_offset` 取全获准的签名，无重复或遗漏。Lua 可直接处理当前子调用的结构化字段，模型只接收筛选结果。跨会话或更换子调用引用不能取得正文。超预算时仍可按原引用分页或检索。 |
 | 执行器在 A 域，程序并行读取 A、B 两域的文件。A 满足本域委托条件，B 要求审批。重复投递 B 的子请求。 | A 的读取由本域 OIS 核验并派发。B 的读取交回原 Run 审批，获批后只执行一次。两个子调用可追溯，只有一份外层结果进入模型上下文，没有新建 Run 或 Agent 收件。若 B 禁止将结果交给 A，则该次跨域读取在派发前被拒绝。 |
 | 子调用已发出写入，回执丢失，停止 Run 后再收到迟到回执。 | 停止新增子调用，核对原写入。未确认时保留未知状态，不重跑程序。迟到结果可审计，不恢复已停止的 Run。 |
-| 保存、测试并发布程序修订 1。另一个 Session 已有获准的 Code Mode 执行器，业务成员仅授予发布后的程序。原 Session 结束后再调用，期间换到修订 2，随后撤权。 | 仅保存或仅登记实例 Action、尚无相应 Service 发布时，新成员不会出现在模型目录。获准后能搜索调用，无权改源码。已受理的调用仍对应修订 1，核准新来源后可主动刷新或在下一 Run 发现修订 2。失效的旧绑定不能偷偷换版本，撤权后不再派发新调用。 |
+| 保存、测试并发布程序修订 1。另一个 Session 已有获准的 Code Mode 执行器，业务成员仅授予发布后的程序。原 Session 结束后再调用，期间换到修订 2，随后撤权。 | 只保存程序、实例尚未就绪或调用方尚未获授时，新成员不会出现在模型可用目录。登记并自动发布后，获准且已选用的会话能搜索调用，无权改源码。已受理的调用仍对应修订 1，核准新来源后可主动刷新或在下一 Run 发现修订 2。失效的旧绑定不能偷偷换版本，撤权后不再派发新调用。 |
 
 ## 实现与历史配置
 
-[自我管理](../../../src/catalog/management.rs)、[管理 Service](../../../src/store/native/management.rs) 和[逻辑文件视图](../../../src/catalog/home.rs)共用 RA 的[资源修订](../../../src/catalog/store.rs)。三种入口的选择见[最小接入](agent-management.md)。默认构建拒绝[直连 MCP](../../../src/catalog/mcp.rs)，不会在缺少执行器时[本机运行模型程序](../../../src/engine/tools/delegation.rs)。历史调试夹具不能作为生产接入方案。已有 OI 的 HTTP 调用和原生接入由[连接绑定](../reference/oi-http-workspaces.md#oi-events)区分，不能通过重试切换来源。
+[自我管理](../../../src/catalog/management.rs)、[现行管理 Service](../../../src/store/native/management.rs) 和[逻辑文件视图](../../../src/catalog/home.rs)共用 RA 的[资源修订](../../../src/catalog/store.rs)。三种入口的选择见[最小接入](agent-management.md)。默认构建拒绝[直连 MCP](../../../src/catalog/mcp.rs)，不会在缺少执行器时[本机运行模型程序](../../../src/engine/tools/delegation.rs)。历史调试夹具不能作为生产接入方案。已有 OI 的 HTTP 调用和原生接入由[连接绑定](../reference/oi-http-workspaces.md#oi-events)区分，不能通过重试切换来源。

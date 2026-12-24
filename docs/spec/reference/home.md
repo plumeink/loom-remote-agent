@@ -13,7 +13,7 @@
 | `packages/<plugin-id>/<version>/` | 发布者提供的不可变包版本，包含声明、Lua 入口，可随包提供 schema、Agent 模板、提示模板和文档。相同版本可供多个实例使用。 |
 | `plugins/<instance-id>/` | 部署者选择的包版本、启用状态、实例设置及该插件解释的具名资源，例如工具管理实例的 Toolset。 |
 | `agents/<agent-id>/agent.yaml` | 可独立寻址的 Agent 定义，持有角色指令、模型、工具绑定及按消费插件实例区分的扩展配置。可以直接编写或[从模板创建](#agent-templates)。 |
-| `tools/<local-id>/` | 部署者添加的独立 Tool，含 `tool.yaml` 与其引用的处理函数。包自带 Tool 位于相应包版本中，外部 Service 成员按 OI 授权目录发现。 |
+| `tools/<local-id>/` | 部署者添加的独立 Tool，含 `tool.yaml` 与其引用的处理函数。包自带 Tool 位于相应包版本中，外部操作按 [OI 实例目录目标](oi-http-workspaces.md#app-selection)发现。 |
 | `dispatches/<dispatch-id>/` | 一份投递安排的 `dispatch.yaml` 和可选的 `rule.lua`。触发方式、目标和规则属于该安排。 |
 | `state/` | 宿主管理的运行与应用状态。单机部署可在这里打开或创建 `loom.db`。 |
 | `artifacts/` | 保存本地附件、二进制结果等产物。`notes/<session-id>/<note-id>.md` 保存所属 Session 的文本 Note。宿主按来源及调用者权限解析引用。 |
@@ -26,12 +26,12 @@
 
 **维护入口。** [现有逻辑文件视图](../../../src/catalog/home.rs)支持在授权范围内列举、读取和按修订写入 `agents/<agent-id>/agent.yaml`。下图为统一校验的目标。项目 Workspace 下的同名文件只是项目内容。默认接入 Agent 时无需选择 `ra-home`，模型修改自身使用 [`loom.self`](agent-management.md#self)，管理 RA 使用 [`remote-agent` 成员](agent-management.md#actions)。
 
-需要用文件工具维护 RA 定义时，RA 通过内嵌 OIC SDK 登记受限的 Filesystem 契约，OIS 按发布授权将它作为 Service 提供给获准的调用者。图中以修改一份 Agent 定义为例。发起调用和处理文件请求可以落在不同的 RA Pod。
+需要用文件工具维护 RA 定义时，RA 通过内嵌 OIC SDK 登记受限的 Filesystem 契约，由 OIS 核对实际成员，按授权提供给调用者。图中以修改一份 Agent 定义为例。发起调用和处理文件请求可以落在不同的 RA Pod。
 
 ```mermaid
 flowchart LR
-    A["维护脚本"] -->|获准的文件调用| O["OIS · 核验 Service 成员与调用权"]
-    G["管理调用方"] -->|Service 成员| O
+    A["维护脚本"] -->|获准的文件调用| O["OIS · 核验实例成员与调用权"]
+    G["管理调用方"] -->|管理 Action| O
     O --> M["remote-agent · 管理操作"]
     O -->|固定来源| F["Filesystem · RA HOME<br/>RA 通过内嵌 OIC SDK 提供"]
     U["WebUI"] --> H["RA API · 任一就绪 Pod"]
@@ -68,7 +68,7 @@ line_count: 1
 
 ## Agent、独立 Tool 与投递安排
 
-发布 Agent 可以按稳定 ID 引用单个 Tool 或整个 Toolset。下面示例只绑定本地标签格式检查，CI 报告由交办方提供。需要主动向 CI 查报告时，通过 [OI 授权和选择](oi-http-workspaces.md#selection)装配相应 Service。模型可见范围和实际派发均受当前授权约束。
+发布 Agent 可以按稳定 ID 引用单个 Tool 或整个 Toolset。下面示例只绑定本地标签格式检查，CI 报告由交办方提供。需要主动向 CI 查报告时，通过 [OI 授权和选择](oi-http-workspaces.md#selection)装配对应实例的操作。模型可见范围和实际派发均受当前授权约束。
 
 普通交办和 Goal 默认均可执行任意轮推理。要为一个 Agent 设定每个 Run 最多调用主模型的轮数，可在 `agent.yaml` 顶层设置 `max_rounds: 80`，或向 `PATCH /api/agents/{id}` 提交 `{"max_rounds":80}`。提交 `{"max_rounds":null}` 可清除该 Agent 的设置。服务级上限由正整数环境变量 `LOOM_MAX_ROUNDS` 配置，移除该变量并重启服务即可清除。一次 Goal 还可以通过交办的 `goal.max_rounds` 指定上限。创建 Run 时取各项已设置上限中的最小值，上限包含最后一轮收尾。后续修改配置从下一个 Run 生效。
 
@@ -144,7 +144,7 @@ spec:
     - toolset: loom.self
 ```
 
-模板可预填模型及备选、单个工具绑定和插件声明的 Agent 级字段。`loom.self` 提供[当前 Agent 的操作](agent-management.md#self)，默认只读。模板不能赋予自改权、插件管理权或任何 Service 授权。旧版 `system_prompt` 和绑定的处理见[迁移规则](agent-management.md#migration)。
+模板可预填模型及备选、单个工具绑定和插件声明的 Agent 级字段。`loom.self` 提供[当前 Agent 的操作](agent-management.md#self)，默认只读。模板不能赋予自改权、插件管理权或任何 OI 授权。旧版 `system_prompt` 和绑定的处理见[迁移规则](agent-management.md#migration)。
 
 **插件声明可读的配置。** 提供模板和消费配置可以由不同插件承担。消费方在自己的 manifest 声明 `agent_config_schema`。模板的 `spec.extensions` 按目标插件**实例 ID** 分组；创建时，宿主用对应包版本的 schema 校验，作为生成的 Agent 修订中的 `extensions` 保存。下面是历史查询插件及选用它的模板片段，`history-main` 是该部署启用的实例 ID。
 
@@ -176,7 +176,7 @@ spec:
 | 配置目标 | 维护入口 | 校验依据 |
 | --- | --- | --- |
 | RA 自身资源、上下文和运行 | [内置工具](contracts.md#builtin-tools)与 [Agent 管理](agent-management.md) | 当前身份、获准操作、资源修订与审计记录 |
-| 外部工作区、Skill 和普通 Service | [OI 目录与会话选择](oi-http-workspaces.md) | OIS 当前授权、Agent 范围、Session 选择和来源修订 |
+| 外部工作区、Skill 和其他 App | [OI 目录与会话选择](oi-http-workspaces.md) | OIS 当前授权、Agent 范围、Session 选择和来源修订 |
 | 运行模型提交的 Lua 程序 | [Code Mode 执行器](../architecture/oi-integration.md#code-mode) | 执行器授权与子调用委托分别复核 |
 
 首轮候选分包和 MCP 实例示例仅用于[历史追溯](../../design-review.md#packages)。

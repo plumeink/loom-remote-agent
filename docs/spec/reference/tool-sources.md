@@ -2,7 +2,7 @@
 
 RA 的[内置工具](contracts.md#builtin-tools)处理宿主自身资源。外部能力通过 [OI 原生接入](../architecture/oi-integration.md)发布和执行。下文的 MCP 配置、发现及混合 Toolset 仅供 `legacy-fixtures` 调试回归，生产迁移见[项目边界](../goals/project.md)。
 
-Agent 可以绑定单个 Tool 或跨来源的 Toolset。每次 ToolCall 固定一个执行者，可查回当时采用的来源、配置、参数和结果。[HOME 资源规范](home.md) · [OI Service 与工作区目标](../goals/oi-http-workspaces.md) · [早期接入设计](../../goal-shaping/archive/loom-agent/2026-11-24-tool-sources/design.md)
+Agent 可以绑定单个 Tool 或跨来源的 Toolset。每次 ToolCall 固定一个执行者，可查回当时采用的来源、配置、参数和结果。[HOME 资源规范](home.md) · [OI 实例与工作区目标](../goals/oi-http-workspaces.md) · [早期接入设计](../../goal-shaping/archive/loom-agent/2026-11-24-tool-sources/design.md)
 
 ## 工具身份与注册
 
@@ -11,11 +11,11 @@ Agent 可以绑定单个 Tool 或跨来源的 Toolset。每次 ToolCall 固定�
 | HOME 独立 Lua 工具 | 工具管理插件装载 `tools/<local-id>/tool.yaml` 及其同目录处理函数。`home` 是保留的来源命名空间，例如 `home.check_release_tag`。 | 工具定义、处理函数及其共同的代码修订。 |
 | 插件自带 Lua 工具 | 插件入口登记工具，身份包含插件实例和本地名，例如 `release-tools.report`。包的多个实例可以分别装配。 | 所属实例、包版本、处理函数及实例配置修订。 |
 | MCP 工具（历史夹具） | MCP 插件按连接发现并转换。身份包含插件实例、连接和区分大小写的远端原名，例如 `mcp.ci.get_report`。 | 来源内部身份、连接修订、实例配置版本、远端原名和发现时的签名。 |
-| OI Service 成员 | 逻辑 ID 由实例、Service 和发布成员定位，例如 `oi-office.workbench.capture_a`。若 App 为 `computer-use` 且发布名为 `capture_a`，用 `search_tools` 发现 `computer_use_capture_a`。同名操作按 `target` 选择目标。 | 固定来源、签名及调用时的远端绑定。HTTP 负责发现和配对，原生调用走 Core。[OI 工具命名与装配](oi-http-workspaces.md#tool-exposure) |
+| OI 实例操作（目标） | 内部 ID 对应获授权的真实实例成员和执行范围，模型按操作名和 `target` 选择。例如两台 Host 共用 `browser_navigate` 签名，实例绑定各自独立。 | 固定逻辑 OIS、Host、通道、实例、操作、资源范围、签名与修订。HTTP 负责发现和配对，原生调用走 Core。[目标选择](oi-http-workspaces.md#app-selection) · [上线版差异](oi-http-workspaces.md#service-baseline) |
 
 宿主保存标识的原始分量，可读 ID 的编码须能区分分量内的点号等分隔符。不同服务都叫 `search` 时，注册表可按各自的实例和连接定位。MCP 的展示标题变化不改变工具身份，远端原名变化则撤下旧名并登记新名。删除并以同名重建连接产生新的来源身份，历史调用仍指向原来源。每次 ModelCall 固定公开名称、目标和内部 ID 的映射。名称按小写 ASCII 字母和数字组成，分隔符归一为单个下划线，例如 `home_check_release_tag`。归一后重名须核对来源和契约，不能靠反向拆分名称还原绑定。[MCP 工具命名](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#tool-names)
 
-每个 Tool 登记描述、输入 schema、可选的输出 schema、调用入口及版本化执行绑定。Toolset 可以登记简介、成员 Tool ID 及共用 section。包作者可通过插件入口登记 Tool 和 Toolset，各来源共用注册机制，`register_tool` 与 `register_toolset` 为候选名称。集合只持有成员引用，撤下集合只影响通过它建立的绑定和说明。
+每个 Tool 登记描述、输入 schema、可选的输出 schema、调用入口及版本化执行绑定。Toolset 可以登记简介、成员 Tool ID 及共用 section。包作者可通过插件入口登记 Tool 和 Toolset，各来源共用注册机制，`register_tool` 与 `register_toolset` 为候选名称。集合只持有成员引用，撤下集合只影响通过它建立的绑定和说明。引用外部工具仍须满足 OI 当前授权、Agent 允许范围和 Session 选择。不得用 Toolset 绕开实例授权或另建一层对外发布目录。
 
 一次包启用、一次独立工具应用或一批 MCP 发现结果按来源提交。宿主校验所有者、标识冲突、schema 与执行绑定后，原子发布该来源的完整修订。并发刷新须核对来源配置修订和刷新顺序。过时结果、未完成的分页及相互矛盾的候选条目不能替换已生效目录。只在有效目录实际变化时更新目录版本，订阅者可据通知刷新视图。
 

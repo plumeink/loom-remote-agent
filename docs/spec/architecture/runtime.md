@@ -38,7 +38,7 @@ worker 可在并发额度内同时处理多个 Run。等待 CI 最终报告或�
 | 数据与登录 | [数据库适配](../../../src/database.rs)按部署选择 SQLite 或 PostgreSQL，供[运行库](../../../src/store.rs)、[资源目录](../../../src/catalog/store.rs)与[配对存储](../../../src/api/oi_connect/state.rs)使用。多副本设置相同的 `LOOM_DATABASE_URL` 与 `LOOM_NAMESPACE`，按一致的账号、权限和配置版本校验[浏览器会话](../../../src/api/webui_session.rs)。 |
 | 消息和执行权 | 同一 Session 的并发变更需要按版本或事务排定顺序。领取 Run、回复任务及定时触发必须支持多写者竞争。数据库提交时校验有效租约，停止、接管和迟到写入有明确先后。一次外部调用沿原标识核对，不能仅凭租约失效判断未执行。 |
 | 实时输出 | 保留 [Run 输出记录](../../../src/store/stream.rs) 和 [SSE 游标](../../../src/api/stream.rs)。按 Run 与执行尝试识别文本，游标只推进到连续可见的位置。通知用于唤醒读取，遗漏通知后仍能从库中补读。模型请求中断时按尝试和已提交结果恢复，不能承诺续接原生成连接。 |
-| 资源文件 | 定义、插件包、设置和脚本按部署写入 PostgreSQL，副本按修订读取。内置自我管理、WebUI/API、授权的管理 Service 和按需发布的 [RA HOME 维护入口](../reference/home.md#ra-home)共用资源服务，均核对权限与期望修订。其他副本也能以原引用按权限取回图片和 Note。 |
+| 资源文件 | 定义、插件包、设置和脚本按部署写入 PostgreSQL，副本按修订读取。内置自我管理、WebUI/API、获准的管理 App 操作和按需发布的 [RA HOME 维护入口](../reference/home.md#ra-home)共用资源服务，均核对权限与期望修订。其他副本也能以原引用按权限取回图片和 Note。 |
 | 副本生命周期 | 接流量前核验存储版本、必要配置和 WebUI 资源。滚动退出时停止领取新任务，允许连接重建和未完成工作接管。后台 OIS 同步及首次引导按逻辑连接协调，不能将各 Pod 的回环地址当成同一台工作区主机。 |
 
 ## 从收到消息到发起推理
@@ -195,7 +195,7 @@ Run 要保存已处理的输入、下一步获准执行的动作和等待的对�
 
 刷新[工具目录](../reference/oi-http-workspaces.md#refresh-tools)时，宿主按当前 Session 已批准使用的范围重新核对来源与授权，将刷新结果、目录修订和 ToolCall 回执一起持久保存。另一个 Pod 接手时能确定下一次 ModelCall 应取哪一版。刷新不创建 Run，也不授予新的访问权。
 
-例如 ModelCall 1 请求刷新时，已选 Service 新发布了一项普通 Action。刷新成功后，原 Run 的 ModelCall 2 可用 `search_tools` 查到它，再通过 Code Mode 调用。若一次刷新为 `read_file` 增加了第二个目标，ModelCall 2 的原生签名和委托目录同步要求 `target`，原先省略目标的调用不能直接改投另一处。与刷新同一批提交的其他调用仍用 ModelCall 1 的目录。已登记的模型重试、待审批请求、在途 ToolCall 和已开始的脚本及其子调用均沿用原绑定。撤权立即阻止相关新派发，旧批准、缓存和旧目录都不能绕过复核。
+例如 ModelCall 1 请求刷新时，已整项选中的实例新登记了一项获准跟随的 Action。刷新成功后，原 Run 的 ModelCall 2 可用 `search_tools` 查到它，再通过 Code Mode 调用。若一次刷新为 `read_file` 增加了第二个目标，ModelCall 2 的原生签名和委托目录同步要求 `target`，原先省略目标的调用不能直接改投另一处。与刷新同一批提交的其他调用仍用 ModelCall 1 的目录。已登记的模型重试、待审批请求、在途 ToolCall 和已开始的脚本及其子调用均沿用原绑定。撤权立即阻止相关新派发，旧批准、缓存和旧目录都不能绕过复核。
 
 <a id="evidence-loop"></a>
 
@@ -326,7 +326,7 @@ Run 要保存已处理的输入、下一步获准执行的动作和等待的对�
 
 1. **确定要改什么。** 工作 Session 先查当前目录与适用的 Skill。改变跟随目标只改本次意图。现有方法会跟错人，才考虑改辨认或操作程序。接入方可从记忆提供样本引用和适用条件。模型按[媒体范围](#multimodal)取实际获准片段，不能把检索命中、预测或设备受理写成现场成功。
 2. **分开授权。** 承办者可自行编写，也可交给另一 Session 的编程模型。只带必要的问题、方法版本、正反例引用与检查标准。作者按自己的身份取证，经 [Code Mode](oi-integration.md#code-mode) 保存、测试并交回修订和缺口。作者不需要键鼠权。只读观察程序不能借回执启动操作。每帧观察不会启动一次推理或产生一次远程 ToolCall。
-3. **选用与执行。** 要跨 Agent 调用时，先发布到 OI、核对实际 Service 和授权。需要本 Run 新成员时调用 `refresh_context({"scopes":["tools"]})`，下一次 ModelCall 用更新的目录查找。发布、刷新均不会接管现场。[获准的 Code Mode 实例](oi-integration.md#execution-placement)按固定修订执行局部跟踪和 Utility AI 取舍。computer-use 在目标设备复核每次输入并负责及时松键。
+3. **选用与执行。** 要跨 Agent 调用时，先发布到 OI、核对实际实例、Action 和授权。需要本 Run 新成员时调用 `refresh_context({"scopes":["tools"]})`，下一次 ModelCall 用更新的目录查找。发布、刷新均不会接管现场。[获准的 Code Mode 实例](oi-integration.md#execution-placement)按固定修订执行局部跟踪和 Utility AI 取舍。computer-use 在目标设备复核每次输入并负责及时松键。
 
 <a id="continuous-program"></a>
 
@@ -364,6 +364,6 @@ Rust 宿主通过[插件适配](../../../src/catalog/lua.rs)接入 Core 的受�
 | 插件加载器 | 在 Rust worker 内用 Core 的 `plugin::vm`、`builder` 和 `initialize` 建立受限环境，RA 适配登记、配置和类型转换。 |
 | 扩展与默认实现 | 插件可消费事件、参与上下文组装和模型调用、提供工具或工具来源、维护 section，并声明 Settings 与对外 REST 路由。宿主提供默认执行路径。 |
 | 一次插件调用 | 宿主把调用相关身份、作用域、已生效的插件配置及获准使用的接口交给 `ctx`。模型或外部调用方提供业务参数。 |
-| 工具调用 | Code Mode 可调用当轮获准的业务工具。`direct` 为同一工具增加模型原生入口。两条路径按同一工具名和目标解析逻辑 Tool ID，共用宿主授权、执行者绑定和回执处理，每次调用各有独立 ToolCall。第三方 MCP 工具须从 OI Service 接入。 |
+| 工具调用 | Code Mode 可调用当轮获准的业务工具。`direct` 为同一工具增加模型原生入口。两条路径按同一工具名和目标解析逻辑 Tool ID，共用宿主授权、执行者绑定和回执处理，每次调用各有独立 ToolCall。第三方 MCP 工具须从 OI 接入。外部工具按[实例目录目标](oi-integration.md#instance-catalog)装配。 |
 
 自我管理、跨 Agent 管理与插件开发分别授权。当前 Agent 通过内置工具维护自己的定义，通过 [OI 管理入口](oi-integration.md#ra-management)操作其他获准目标。插件开发按版本核对指南并通过真实调用验证。Run 内按需开启、文档注册的具体接口、工具命名和订阅映射仍可在实现时细化。[Agent 操作契约](../reference/contracts.md#agent-操作-harness)

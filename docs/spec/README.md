@@ -6,6 +6,7 @@
 
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
+| 去掉 Service 后，Agent 和 Session 怎样按应用或设备选择能力？ | [实例选择与验收](goals/oi-http-workspaces.md#app-selection) · [选择器](goals/webui.md#capability-picker) · [领域概念](concepts/domain.md#external-capabilities) · [插件与数据流](architecture/oi-integration.md#instance-catalog) · [选择、Env 和迁移契约](reference/oi-http-workspaces.md#app-selection)。已确认的目标，待实现。 |
 | 两台电脑都有同名项目和 Browser，怎样确认操作落在哪一台？ | [环境目录](reference/oi-http-workspaces.md#environment) · [工具名与目标参数](reference/oi-http-workspaces.md#tool-exposure) · [双 Host 交叉验收](goals/oi-http-workspaces.md#environment-targets) |
 | 从网页给 Agent 添加一台 Windows 电脑 | [目标](goals/oi-http-workspaces.md#device-join) · [插件边界](architecture/oi-integration.md#device-join) · [接口与权限](reference/oi-http-workspaces.md#device-join) |
 | 工具返回后如何带入相关旧经历、核对材料送达，并为答复留出一轮？ | [验收目标](goals/project.md#evidence-tests) · [批次与收尾](architecture/runtime.md#evidence-loop) · [宿主回执协议](reference/contracts.md#host-context) · [无效终答](reference/contracts.md#模型与交付) |
@@ -19,8 +20,8 @@
 | RA 如何调用 OI，外部应用又怎样交办给 Agent？ | [目标架构与 OIC SDK 分工](architecture/oi-integration.md) · [存储与事务](architecture/oi-integration.md#storage) · [工具回执](architecture/oi-integration.md#outbound) · [Agent 入口收件](architecture/oi-integration.md#inbound) · [跨仓验收](goals/project.md#oi-interop) |
 | 如何辨认实际调用者、被代表方与最初发起者？ | [ActorRef 与 InvocationContext 目标契约](architecture/oi-integration.md#actor-identity) · [跨副本与撤权验收](goals/project.md#actor-tests) |
 | 谁执行 `code_exec`，组合跨 OIS 工具时由谁审批？怎样让另一个 Session 复用程序？ | [Code Mode 委托与程序发布](architecture/oi-integration.md#code-mode) · [联验](goals/project.md#code-mode-acceptance) |
-| 怎样在多个 OIS 上管理工作区、用同一个包运行多个项目？ | [当前设计](../goal-shaping/current/oi-workspace-tools/design.md) · [Windows 工作区](goals/oi-http-workspaces.md#windows-workspace) · [Mac 双项目验收](goals/oi-http-workspaces.md#mac-ws-01) · [远程装包](reference/oi-http-workspaces.md#package-manager) · [工作区管理](reference/oi-http-workspaces.md#management) · [现有部署与迁移](reference/oi-http-workspaces.md#legacy-selection) |
-| Service 如何自动发现和去重？Agent、Session 怎样同时选用多个项目和普通 Service？ | [目录与插件](reference/oi-http-workspaces.md#catalog) · [多选、默认与撤权](reference/oi-http-workspaces.md#selection) · [感知和核对环境入口](reference/oi-http-workspaces.md#environment) · [工具命名、搜索与 Code Mode](reference/oi-http-workspaces.md#tool-exposure) |
+| 怎样在多个 OIS 上管理工作区、用同一个包运行多个项目？ | [接入设计](../goal-shaping/current/oi-workspace-tools/design.md) · [Windows 工作区](goals/oi-http-workspaces.md#windows-workspace) · [Mac 双项目验收](goals/oi-http-workspaces.md#mac-ws-01) · [远程装包](reference/oi-http-workspaces.md#package-manager) · [工作区管理](reference/oi-http-workspaces.md#management) · [现有部署与迁移](reference/oi-http-workspaces.md#service-baseline) |
+| 如何核对上线版的 Service 与项目选择？ | [现行字段与一次性切换](reference/oi-http-workspaces.md#service-baseline) · [现行会话管理](reference/agent-management.md#service-baseline) |
 | 同一项目怎样共享文件或按身份分配目录？如何找回成果、归档与交付？ | [目录绑定与 Agent 体验](reference/oi-http-workspaces.md#directory-binding) · [跨会话验收](goals/oi-http-workspaces.md#directory-tests)。目标设计，待联验。 |
 | 完整 WebUI 覆盖哪些管理操作？如何核对界面、聊天和真实运行操作的是同一份资源？ | [WebUI 目标与验收](goals/webui.md) · [工作台入口与运行说明](../../README.md#浏览器工作台)。 |
 | 工作区 Skill 索引如何刷新、读取与隔离？ | [工作区 Skill](reference/oi-http-workspaces.md#session-skills) · [当前 Run 采用的索引与正文](reference/agent-management.md#refresh-context) |
