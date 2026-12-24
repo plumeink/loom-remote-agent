@@ -18,6 +18,11 @@ async function run() {
   const shot = async name => {
     if (artifacts) await page.screenshot({animations:'disabled',path:path.join(artifacts,name+'.png')});
   };
+  const grants = async agent => {
+    const r = await page.request.get(base+'/api/agents/'+agent+'/oi-services',{headers:{Authorization:'Bearer '+token}});
+    assert.equal(r.ok(),true);
+    return (await r.json()).filter(x=>x.host===host&&x.kind==='device-app'&&x.device_instance==='code-mode');
+  };
   let selected = host;
   const submit = async (name,action) => {
     const pending = page.waitForResponse(r=>r.url().endsWith('/'+selected+'/'+action) && r.request().method()==='POST');
@@ -49,6 +54,20 @@ async function run() {
     await shot('install');
     const installed = await submit('确认安装','install_app');
     assert.equal(installed.version,versions[0]);
+    assert.equal(installed.refresh,'ready');
+    const published=await grants('assistant');
+    assert.equal(published.length,1);
+    assert.ok(published[0].members.length);
+    for (const explicit of [false,true]) {
+      const response=await page.request.post(base+'/api/sessions',{
+        headers:{Authorization:'Bearer '+token},
+        data:{agent_id:'assistant',workspaces:[],...(explicit ? {services:[]} : {})}
+      });
+      assert.equal(response.ok(),true);
+      const session=await response.json();
+      assert.equal(session.services.includes(published[0].id),!explicit);
+    }
+    assert.equal((await grants('other')).length,0);
     await page.locator('#desk-nav [data-section=devices]').click();
     await button(card,'升级').click();
     await dialog.getByText(/升级会暂停/).waitFor();
@@ -56,6 +75,8 @@ async function run() {
     const upgraded = await submit('确认升级','upgrade_app');
     assert.equal(upgraded.version,versions.at(-1));
     assert.ok(upgraded.restarted.includes('code-mode'));
+    assert.equal(upgraded.refresh,'ready');
+    assert.equal((await grants('assistant'))[0].id,published[0].id);
     await button(card,'卸载').click();
     assert.ok(await button(dialog,'确认卸载').isDisabled());
     await button(dialog,'取消').click();
@@ -64,10 +85,12 @@ async function run() {
       if (op==='stop') await shot('devices');
       await button(card,action).click();
       await submit('确认'+action+'实例',op+'_instance');
+      assert.equal((await grants('assistant')).length,op==='start'?1:0);
     }
     await button(card,'卸载').click();
     await submit('确认卸载','uninstall_app');
     await card.waitFor({state:'detached'});
+    assert.equal((await grants('assistant')).length,0);
     selected=other;
     await page.locator('#desk-nav [data-section=discover]').click();
     await panel.getByLabel('目标设备',{exact:true}).selectOption(other);

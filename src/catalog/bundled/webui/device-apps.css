@@ -146,6 +146,7 @@
   word-break: break-all;
 }
 .da-review-content .desk-facts { background: var(--canvas); padding: 14px; gap: 8px 16px; }
+.da-run[hidden] { display: none; }
 .da-run { cursor: pointer; margin-top: 15px; gap: 8px; }
 .da-receipt { overflow-wrap: anywhere; }
 .da-receipt p { margin: 14px 0; }

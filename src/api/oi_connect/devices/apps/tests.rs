@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn publish_is_part_of_an_instance_plan_and_never_a_separate_grant() {
+    let mut body =
+        json!({"version":"1","sha256":"4".repeat(64),"source":"app/lab/editor","publish":true});
+    assert!(route("POST", &["pc", "plan_install"], &body).is_err());
+    body["instance"] = json!({"name":"editor"});
+    assert!(route("POST", &["pc", "plan_install"], &body).is_ok());
+    assert!(route("POST", &["pc", "install_app"], &body).is_err());
+    assert!(changing("upgrade_app", &body));
+    assert!(!changing("upgrade_app", &json!({"dry_run":true})));
+    let services = json!([{"kind":"device-app","instance":"oi","host":"pc","service":"doc","device_instance":"editor","members":["open"]}]);
+    let item = json!({"service":{"name":"doc","private":"no"},"ready":true,"instance_id":"editor"});
+    assert!(visible_to_agent(&services, "oi", "pc", &item));
+    assert!(!visible_to_agent(&services, "oi", "other", &item));
+    assert!(!visible_to_agent(&services, "different", "pc", &item));
+    assert!(!visible_to_agent(&json!([]), "oi", "pc", &item));
+    let projected = project_result(&item).unwrap_or_else(|e| panic!("{}", e.1));
+    assert_eq!(projected["service"], json!({"name":"doc"}));
+}
+
+#[test]
 fn operator_only_routes_pin_release_and_connection() {
     let digest = "7".repeat(64);
     assert!(route("GET", &[], &json!({})).is_ok());

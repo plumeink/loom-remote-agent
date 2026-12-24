@@ -60,7 +60,7 @@ async function serve(route) {
     const [kind,publisher,name] = body.source.split('/');
     plan = {...body,version:body.version,plan_id:'p-' + requests.length,name,publisher,kind,
       packages:[{name,version:body.version,actions:['run']}],
-      instances:body.instance ? [{name,package:name}] : []};
+      instances:body.instance ? [{name,package:name,service:body.publish?{name:'tool-local',actions:['run']}:null}] : []};
     return send({...plan,sha256:corruptPreview ? 'c'.repeat(64) : body.sha256});
   }
   if (action === 'install_app') {
@@ -151,6 +151,14 @@ async function test(page) {
   await click(card('code-mode'),'安装');
   await dialog.getByLabel('安装后启动实例').check();
   await dialog.getByText('创建实例 · code-mode').waitFor();
+  const grant = dialog.getByLabel(/发布 Service 并授权/);
+  assert.equal(await grant.isChecked(),true);
+  assert.equal(plan.publish,true);
+  await grant.uncheck();
+  await dialog.getByText('创建实例 · code-mode').waitFor();
+  assert.equal(plan.publish,undefined);
+  await grant.check();
+  await dialog.getByText('tool-local · 授权 1 个操作').waitFor();
   await screenshot('plan');
   await submit('确认安装');
   assert.deepEqual(requests.find(r=>r.action==='install_app').body,{plan_id:plan.plan_id});

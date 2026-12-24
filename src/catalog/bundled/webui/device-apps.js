@@ -450,7 +450,7 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
     const copy = node('div','da-identity');
     const status = i.ready ? '已就绪' : i.autostart ? '尚未就绪' : '已停止';
     copy.append(node('strong','',i.instance_id),
-      node('span','da-caption',[status,i.registered && '已登记',i.published && '已发布',i.error].filter(Boolean).join(' · ')));
+      node('span','da-caption',[status,i.registered && '已登记',(i.published || i.agent_available) && '已发布',i.agent_available && (context.agentName + ' 可用'),i.error].filter(Boolean).join(' · ')));
     const buttons = controls();
     const add = (action,label,impact) => {
       if (!i.manageable || !actions.has(action)) return;
@@ -501,6 +501,8 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
       const result = await context.call(action,body);
       if (!context.currentView()) return;
       if (result.retained_packages?.length) message += '。保留 ' + result.retained_packages.join('、');
+      if (result.refresh === 'ready') message += '。' + context.agentName + ' 已获授权，工具目录已刷新。已有会话保留原选择。';
+      else if (result.refresh === 'pending') message += '。设备操作已完成，等待服务目录同步，请稍后刷新。';
       await context.loadDevice(message);
     } catch (error) {
       throw Error(readable(error));
@@ -536,25 +538,31 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
     const receipt = node('div','da-receipt');
     receipt.setAttribute('role','status');
     const run = node('input');
+    const grant = node('input');
+    const authorize = node('label','da-run');
     run.type = 'checkbox';
     if (!pkg && row.kind === 'app') {
       const label = node('label','da-run');
       label.append(run,node('span','','安装后启动实例'));
-      details.append(label);
+      grant.type = 'checkbox';
+      grant.checked = true;
+      authorize.hidden = true;
+      authorize.append(grant,node('span','', '发布 Service 并授权给 ' + context.agentName + ' 使用以下操作'));
+      details.append(label,authorize);
     }
     details.append(receipt);
     let generation = 0, plan;
     const valid = () => !!plan && context.currentView();
     const save = edit(verb + ' ' + description,[reviewField('请核对设备和版本', details)],async () => {
       if (!valid()) throw Error('请重新读取操作计划。');
-      run.disabled = true;
+      run.disabled = grant.disabled = true;
       const payload = pkg ? {name:key,...release} : {plan_id:plan.plan_id};
       if (pkg && plan.requires_stop?.length) payload.restart = true;
       try {
         await commit(context,pkg ? 'upgrade_app' : 'install_app',payload,
           description + ' 已' + verb + ' · ' + row.version + (pkg || inputs || run.checked ? '' : ' · 未启动实例'));
       } finally {
-        run.disabled = false;
+        run.disabled = grant.disabled = false;
       }
     },'确认' + verb, valid);
     async function preview() {
@@ -564,7 +572,11 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
       save.disabled = true;
       receipt.replaceChildren(node('p','da-loading','正在向设备核对安装包、权限和实例…'));
       const body = pkg ? {name:key,...release,dry_run:true} : {source:row.source,...release,inputs};
-      if (run.checked) body.instance = {name:row.name,config:{}};
+      if (run.checked) {
+        body.instance = {name:row.name,config:{}};
+        if (grant.checked) body.publish = true;
+      }
+      authorize.hidden = !run.checked;
       try {
         const result = await context.call(pkg ? 'upgrade_app' : 'plan_install',body);
         if (!active()) return;
@@ -572,11 +584,20 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
             !result.packages?.length || (!pkg && !result.plan_id))
           throw Error('计划与所选版本或摘要不一致，请刷新目录后重试。');
         receipt.replaceChildren();
+        if (body.publish && !result.instances?.some(i=>i.service?.name && i.service.actions?.length))
+          throw Error('设备没有返回授权范围。请更新 OIC，或取消授权后仅在本机启动。');
         const names = result.instances?.map(i => i.instance_id || i.name).filter(Boolean) || [];
         if (result.requires_stop?.length) receipt.append(node('p','da-restart',
           '升级会暂停并重启 ' + result.requires_stop.join('、') + '，正在执行的操作可能中断。'));
         else if (names.length) receipt.append(node('p','',(pkg ? '关联实例' : '创建实例') + ' · ' + names.join('、')));
         else if (!pkg) receipt.append(node('p','','仅安装应用包，不会启动实例。'));
+        for (const i of result.instances || []) {
+          if (!i.service?.actions?.length) continue;
+          const actions = node('details','da-package');
+          actions.append(node('summary','',i.service.name + ' · 授权 ' + i.service.actions.length + ' 个操作'),
+            node('p','',i.service.actions.join('、')));
+          receipt.append(actions);
+        }
         for (const p of result.packages) {
           const line = node('details','da-package');
           const count = p.actions?.length || 0;
@@ -594,7 +615,7 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
         if (active()) receipt.replaceChildren(node('p','desk-form-error',readable(error)),button('重新预览',preview));
       }
     }
-    run.onchange = preview;
+    run.onchange = grant.onchange = preview;
     preview();
   }
   return {discover:view(true), devices:view(false)};

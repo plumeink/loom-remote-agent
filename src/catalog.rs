@@ -190,9 +190,13 @@ fn builtin(name: &str) -> Value {
         .collect();
     let description = match name {
         "sessions.history" => "Recover earlier messages missing from the current session context.",
-        "events.search" => "List events delivered to this agent's inbox. Requires scope='current_agent_inbox'.",
+        "events.search" => {
+            "List events delivered to this agent's inbox. Requires scope='current_agent_inbox'."
+        }
         "write_note" => "Save a session Note for later reference. Provide description and body.",
-        "search_notes" => "Find session Note references by description. keyword matches literal, case-sensitive text.",
+        "search_notes" => {
+            "Find session Note references by description. keyword matches literal, case-sensitive text."
+        }
         _ => name,
     };
     json!({"id":name,"description":description,"input_schema":{"type":"object","properties":props},"direct":false,"source":"builtin","requires_approval":false,"revision":"1"})
@@ -498,6 +502,7 @@ impl Catalog {
         let mut sets = Toolsets::new();
         let mut automatic = BTreeSet::new();
         let mut managed_access = BTreeMap::new();
+        let mut device_access = BTreeMap::new();
         let grants = &a["grants"];
         let workspace_enabled = !matches!(scope, OiScope::Exclude) && self.workspace_enabled();
         // A wakeup may start a billable Run after this one ends. Daily tools
@@ -585,6 +590,23 @@ impl Catalog {
                 && (!workspace_enabled || !self.management_allowed(string(&src, "instance")?, a)?)
             {
                 continue;
+            }
+            // An operator-approved application is an ordinary selectable Service,
+            // with a hard ceiling on its recipient. A toolset grant cannot bypass
+            // the enrollment, even after an Agent or a connection is changed.
+            if src["source"] == "oi" && src["binding"]["device_app"].is_object() {
+                let instance = string(&src, "instance")?;
+                let expected = device_access
+                    .entry(instance.to_owned())
+                    .or_insert_with(|| self.device_app_subject(a, instance));
+                if !expected
+                    .as_ref()
+                    .is_some_and(|subject| src["binding"]["device_app"]["subject"] == *subject)
+                {
+                    continue;
+                }
+                automatic.insert(name.to_owned());
+                permitted = true;
             }
             if src["source"] == "oi" && src["binding"]["managed"].is_object() {
                 // A managed member is never an ordinary Service tool, even when

@@ -1067,6 +1067,11 @@ window.createLoomDesk = function createLoomDesk(client) {
         cards.append(card);
         continue;
       }
+      if (service.kind === 'device-app') {
+        card.append(node('p', 'oi-notice', '设备应用仅供获授权的 Agent 使用，请在「我的设备」管理。'));
+        cards.append(card);
+        continue;
+      }
       if (service.kind && service.kind !== 'ordinary') {
         card.append(node('p', 'oi-notice', '此服务的用途声明无法识别，已暂停使用。'));
         cards.append(card);

@@ -39,7 +39,8 @@ window.LoomWorkspaces = (() => {
     const matches = projects.filter(p => p.instance + '.' + p.service === set && p.actions?.includes(member));
     return matches.length === 1 && matches[0].alias ? matches[0].alias + ' · ' + member : member;
   }
-  const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
+  const defaultServices = services => services.filter(s => s.kind === 'ordinary' || s.kind === 'device-app').map(s => s.id);
+  const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.kind === 'device-app' && '设备应用', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
 
   // Only accept an unambiguous alias announced by the same OIS. In particular,
   // a display name, directory, Host or new project using an old name isn't an alias.
@@ -56,13 +57,13 @@ window.LoomWorkspaces = (() => {
   function defaults(agent, services, projects) {
     return {
       workspaces: resolved(agent.default_workspaces ?? (agent.default_workspace ? [agent.default_workspace] : []), projects),
-      services: agent.default_services ?? services.filter(s => s.kind === 'ordinary').map(s => s.id),
+      services: agent.default_services ?? defaultServices(services),
     };
   }
   function selected(session, services, projects) {
     return {
       workspaces: resolved(session.workspaces ?? (session.workspace ? [session.workspace] : []), projects),
-      services: session.services ?? services.filter(s => s.kind === 'ordinary').map(s => s.id),
+      services: session.services ?? defaultServices(services),
     };
   }
   function changes(a, b) {
@@ -330,7 +331,8 @@ window.LoomWorkspaces = (() => {
       const wasAllowed = byId.has(s.id) || !!bound;
       const partial = !bound && byId.has(s.id);
       const individual = (agent.tools || []).some(b => s.members?.includes(b?.tool || b));
-      const note = partial ? '部分工具已单独授权，请在「工具管理」中调整' :
+      const note = s.kind === 'device-app' ? '已通过「我的设备」授权，可在此调整新会话的默认选择' :
+        partial ? '部分工具已单独授权，请在「工具管理」中调整' :
         individual ? '另有单独绑定的工具，取消整组授权后可能仍可用' : '';
       const row = permission(manager ? managers : ordinary, serviceLabel(s), [serviceNote(s), note].filter(Boolean).join(' · '), wasAllowed,
         !manager && preferred.services.includes(s.id), s.ready !== false, !manager);
@@ -344,8 +346,8 @@ window.LoomWorkspaces = (() => {
         row.copy.append(details);
       }
       // Whole-service access must not be inferred from a single-member grant.
-      if (partial) row.allow.disabled = true;
-      if (!manager) hostFilter(s, row);
+      if (partial || s.kind === 'device-app') row.allow.disabled = true;
+      if (!manager && s.kind !== 'device-app') hostFilter(s, row);
       return {id:s.id, wasAllowed, manager, ...row};
     });
     if (!ordinary.querySelector('input')) ordinary.append(node('p', 'ws-explain', '暂无可用的普通服务。'));

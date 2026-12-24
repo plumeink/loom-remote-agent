@@ -47,6 +47,16 @@ fn route(method: &str, rest: &[&str], body: &Value) -> Result<(String, bool), Ap
             {
                 return Err(bad("不能改写当前设备、连接或授权对象。"));
             }
+            if let Some(publish) = body.get("publish")
+                && (*action != "plan_install"
+                    || publish != true
+                    || !body["instance"].is_object()
+                    || !body["source"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("app/")))
+            {
+                return Err(bad("请在安装预览中选择要启动并授权的应用实例。"));
+            }
             // A modification must refer to a release the operator actually saw.
             // OIS validates the argument schema and OIC binds an install to its plan.
             if matches!(*action, "plan_install" | "upgrade_app")
@@ -152,6 +162,7 @@ fn project_result(value: &Value) -> ApiResult {
             "next_cursor",
         ],
     );
+    project_instance(value, &mut result);
     for field in ["items", "apps", "packages", "bundles", "instances"] {
         if let Some(rows) = value[field].as_array() {
             result[field] = Value::Array(
@@ -186,6 +197,9 @@ fn project_result(value: &Value) -> ApiResult {
                                 "revision",
                             ],
                         );
+                        if field == "instances" {
+                            project_instance(row, &mut item);
+                        }
                         if row["registry"].is_object() {
                             item["registry"] = projection(
                                 &row["registry"],
@@ -199,6 +213,120 @@ fn project_result(value: &Value) -> ApiResult {
         }
     }
     Ok(result)
+}
+
+// A process being registered says nothing about whether this Agent can call
+// it. Match the local projection against the selected Agent's *live* grants.
+fn visible_to_agent(services: &Value, connection: &str, channel: &str, instance: &Value) -> bool {
+    let Some(name) = instance["service"]["name"].as_str() else {
+        return false;
+    };
+    let Some(id) = instance["instance_id"].as_str() else {
+        return false;
+    };
+    instance["ready"] == true
+        && services.as_array().is_some_and(|rows| {
+            rows.iter().any(|s| {
+                s["kind"] == "device-app"
+                    && s["instance"] == connection
+                    && s["host"] == channel
+                    && s["service"] == name
+                    && s["device_instance"] == id
+                    && s["members"].as_array().is_some_and(|m| !m.is_empty())
+            })
+        })
+}
+
+fn project_instance(row: &Value, item: &mut Value) {
+    if row["service"]["name"].is_string() {
+        item["service"] = projection(&row["service"], &["name", "actions"]);
+        if row["device_service"] == true {
+            item["device_service"] = json!(true);
+        }
+    }
+}
+
+fn changing(action: &str, body: &Value) -> bool {
+    matches!(
+        action,
+        "install_app" | "start_instance" | "stop_instance" | "remove_instance" | "uninstall_app"
+    ) || action == "upgrade_app" && body["dry_run"] != true
+}
+
+async fn reconcile_device(
+    app: &App,
+    who: &Identity,
+    agent: &str,
+    connection: &str,
+    rest: &[&str],
+    body: &Value,
+    out: &mut Value,
+) {
+    let [channel, action] = rest else { return };
+    let changed = changing(action, body);
+    if !changed && *action != "list_instances" {
+        return;
+    }
+    let until = tokio::time::Instant::now() + Duration::from_secs(6);
+    // The installation is already committed. A delayed OIS publication must
+    // neither replay the device action nor claim success on a stale catalog.
+    for wait_ms in [0, 120, 300, 650, 1200, 1800] {
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        if changed {
+            out["refresh"] = json!("pending");
+            let Ok(Ok(status)) =
+                tokio::time::timeout_at(until, app.catalog.refresh_oi(connection)).await
+            else {
+                continue;
+            };
+            if status["stale"] == true || status["error"].is_string() {
+                continue;
+            }
+        }
+        let Ok(services) = app.catalog.services_for(&who.owner, false, agent) else {
+            if changed { continue } else { return }
+        };
+        let mut published = false;
+        let mut pending = false;
+        let mut check = |row: &mut Value| {
+            if row["device_service"] != true {
+                return;
+            }
+            let granted = visible_to_agent(&services, connection, channel, row);
+            row["agent_available"] = json!(granted);
+            if row["ready"] == true && row["bundle"].as_str().is_none_or(str::is_empty) {
+                published |= granted;
+                pending |= !granted;
+            }
+        };
+        if *action == "start_instance" {
+            check(out);
+        }
+        if let Some(instances) = out["instances"].as_array_mut() {
+            for row in instances {
+                check(row);
+            }
+        }
+        if !changed {
+            return;
+        }
+        if matches!(*action, "stop_instance" | "remove_instance") {
+            pending = services.as_array().is_some_and(|rows| {
+                rows.iter().any(|s| {
+                    s["kind"] == "device-app"
+                        && s["instance"] == connection
+                        && s["host"] == *channel
+                        && s["device_instance"] == body["instance_id"]
+                })
+            });
+        }
+        if !pending {
+            out["refresh"] = json!(if published { "ready" } else { "synced" });
+            return;
+        }
+    }
 }
 
 async fn response(rsp: Response) -> ApiResult {
@@ -271,7 +399,7 @@ pub(crate) async fn handle(
         internal,
         identity,
         subject,
-        ..
+        connection,
     } = site(app, who, agent).await?;
     let http = &app.catalog.oi_http;
     let issuer = setting("LOOM_OI_DEVICE_ISSUER")?;
@@ -300,5 +428,7 @@ pub(crate) async fn handle(
             .zip(archive.as_ref().map(|(_, sha)| sha.as_str()));
         return device_list(&v, &identity, installer);
     }
-    project_result(&v["result"])
+    let mut result = project_result(&v["result"])?;
+    reconcile_device(app, who, agent, &connection, rest, body, &mut result).await;
+    Ok(result)
 }
