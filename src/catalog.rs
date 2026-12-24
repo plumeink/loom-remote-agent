@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod agent_selection_tests;
 mod bundled;
+mod device_apps;
 mod home;
 pub(crate) mod host_tools;
 mod management;
@@ -116,6 +117,7 @@ fn builtin_limits() -> R<BTreeMap<String, BTreeSet<String>>> {
         if owner.trim().is_empty()
             || names.iter().any(|id| {
                 id != "set_wakeup"
+                    && id != device_apps::NAME
                     && ![DAILY, AUTHOR, SELF, SETTINGS, crate::store::matter::NAMES]
                         .iter()
                         .any(|set| set.contains(&id.as_str()))
@@ -451,6 +453,7 @@ impl Catalog {
         if a.get("refresh_context").is_some() || a.get("context_refresh").is_some() {
             return Err("invalid: refresh_context is a PATCH option, not an Agent field".into());
         }
+        device_apps::validate(&a["grants"])?;
         if let Some(hosts) = a["grants"].get("service_hosts") {
             for (set, names) in hosts
                 .as_object()
@@ -542,7 +545,8 @@ impl Catalog {
             sets.insert(set.to_owned(), members);
         }
         for src in self.all("tool")? {
-            if src["id"] == "set_wakeup"
+            if src["id"] == device_apps::NAME
+                || src["id"] == "set_wakeup"
                 || src["id"]
                     .as_str()
                     .is_some_and(|n| crate::store::matter::NAMES.contains(&n))
@@ -673,6 +677,10 @@ impl Catalog {
             }
         }
         self.host_tools.add_authorized(a, &mut tools)?;
+        if let Some(tool) = device_apps::descriptor(&a["grants"]) {
+            tools.insert(device_apps::NAME.into(), tool);
+            automatic.insert(device_apps::NAME.into());
+        }
         // This is a per-owner ceiling, never an additive grant. Apply it to
         // discovery, implicit self tools, toolsets and live reauthorization.
         if let Some(limit) = a["owner"].as_str().and_then(|o| self.builtin_limits.get(o)) {

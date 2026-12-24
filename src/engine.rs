@@ -686,7 +686,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     if !progress && let Some(pending) = run["pending_batch"].as_array() {
         for pair in pending {
             let call = app.db.get(owner, "tool_call", s(pair, "id")?)?;
-            resumed_refresh |= call["entry"] == "refresh";
+            resumed_refresh |= call["entry"] == "refresh" || call["tool_id"] == "device_apps";
             let result = tools::resume(app, w, &call).await?;
             if let Some(wait) = result.get("waiting_for") {
                 app.db.finish(w, "waiting", json!({"waiting_for":wait}))?;

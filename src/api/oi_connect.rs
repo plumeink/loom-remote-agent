@@ -1,5 +1,6 @@
 //! Administrator-driven OIS onboarding. Only the browser receives a short approval code.
 pub(super) mod devices;
+pub(crate) use devices::apps::{agent_device_action, agent_devices};
 mod state;
 
 use super::{ApiError, ApiResult, App, Identity, StatusCode, bad, catalog_err};

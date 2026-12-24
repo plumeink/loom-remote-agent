@@ -1,5 +1,5 @@
 /* OI's device catalog is queried only when an administrator opens one of these pages.
- * Authorization and lifecycle state live on the device. Never copy them into Agent grants. */
+ * Device delegation is a ceiling. Only an explicit operator edit can grant Agent installs. */
 'use strict';
 window.createLoomDeviceApps = function createLoomDeviceApps({
   client, node, button, open, link, edit, field, controls, facts, editor, getActor,
@@ -160,6 +160,110 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
     return more;
   }
 
+  function agentInstallPanel(agentId, device, catalog, signal, currentView) {
+    const path = 'agents/' + id(agentId);
+    const panel = node('details','da-grant da-install');
+    const summary = node('summary','','允许 Agent 安装应用');
+    const status = node('div','da-note');
+    status.setAttribute('role','status');
+    const form = node('fieldset','da-access');
+    form.hidden = true;
+    panel.append(summary,form,status);
+    // OIC marks approved publishers in this device's catalog. Never infer a
+    // publisher from the device label, current connection or installed apps.
+    const publishers = new Set(catalog.map(group => group[0])
+      .filter(row => row.kind === 'app' && row.publisher_allowed === true).map(row => row.publisher));
+    function report(message, error = false) {
+      status.textContent = message;
+      status.classList.toggle('error',error);
+    }
+    function render(agent) {
+      if (agent.id !== agentId || !agent.revision) throw Error('请刷新后核对 Agent 和当前修订。');
+      const grants = agent.grants || {};
+      const devices = {__proto__:null,...grants.device_apps};
+      const grant = devices[device.channel];
+      summary.textContent = '允许 Agent 安装应用 · ' + (grant ? '已开启' : '未开启');
+      const toggle = node('label','da-run');
+      const enabled = node('input');
+      enabled.type = 'checkbox';
+      enabled.checked = !!grant;
+      enabled.disabled = !grant && !publishers.size;
+      toggle.append(enabled,node('strong','','允许 Agent 安装应用'));
+      const publisher = select('发布者');
+      for (const name of publishers) publisher.add(new Option(name,name,false,name === grant?.publisher));
+      if (grant && !publishers.has(grant.publisher)) {
+        const previous = new Option(grant.publisher + '（当前不可用）',grant.publisher,false,true);
+        previous.disabled = true;
+        publisher.add(previous);
+      }
+      const packages = node('input');
+      packages.spellcheck = false;
+      packages.disabled = publisher.disabled = !publishers.size;
+      packages.value = grant ? grant.packages.join(', ') : '';
+      packages.placeholder = '留空时每次安装都要管理员批准';
+      publisher.onchange = () => { packages.value = ''; };
+      const fields = node('div','da-install-fields');
+      fields.append(labeled('发布者',publisher),labeled('免确认应用包名',packages));
+      const body = node('div');
+      body.append(toggle,node('p','', '仅允许「' + (agent.name || agent.id) + '」在「' + labelOf(device) +
+        '」查找和安装所选发布者的应用。不能升级或卸载，也不会扩大本机授权。'));
+      if (!publishers.size) body.append(node('p','','请检查设备连接和本机授权。当前仅可撤销已有授权。'));
+      const help = node('p','','用英文逗号分隔包名，不填发布者前缀。该发布者的其他应用需管理员批准，留空则每次都要批准。');
+      const save = button('保存授权',async () => {
+        if (!currentView()) return;
+        const next = {__proto__:null,...devices};
+        if (enabled.checked) {
+          if (!publishers.has(publisher.value)) return report('请选择已获本机授权的发布者。',true);
+          const names = packages.value.trim() ? packages.value.split(',').map(s => s.trim()) : [];
+          if (names.some(name => !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name)))
+            return report('请用英文逗号分隔单个应用包名，不支持发布者前缀、Bundle 或通配符。',true);
+          if (names.some(name => /^oic$/i.test(name))) return report('不能授权安装设备管理程序。',true);
+          next[device.channel] = {publisher:publisher.value,packages:[...new Set(names)]};
+        } else delete next[device.channel];
+        form.disabled = true;
+        report('正在保存…');
+        try {
+          const saved = await client.request(path,{method:'PATCH',signal,
+            body:{expected_revision:agent.revision,grants:{...grants,device_apps:next}}});
+          if (!currentView()) return;
+          render(saved);
+          report(enabled.checked ? '已保存安装授权。' : '已撤销此设备的安装授权。');
+          await client.reloadAgents(saved);
+        } catch (e) {
+          if (currentView()) report('请重新读取授权后核对。' + readable(e),true);
+        } finally { form.disabled = false; }
+      },'desk-button primary');
+      enabled.onchange = () => {
+        fields.hidden = help.hidden = !enabled.checked;
+        save.hidden = enabled.checked ? !publishers.size : !grant;
+        save.textContent = enabled.checked ? '保存授权' : '撤销授权';
+        report('');
+      };
+      enabled.onchange();
+      body.append(fields,help,controls(save,button('重新读取授权',load)));
+      form.replaceChildren(body);
+      form.hidden = false;
+    }
+    async function load() {
+      if (!currentView()) return;
+      form.disabled = true;
+      report('正在读取授权…');
+      try {
+        const agent = await client.request(path,{signal});
+        if (currentView()) render(agent);
+      } catch (e) {
+        if (currentView()) {
+          report('读取授权失败。' + readable(e),true);
+          status.append(button('重试',load));
+        }
+      } finally { form.disabled = false; }
+    }
+    panel.ontoggle = () => {
+      if (panel.open && form.hidden && !form.disabled) load();
+    };
+    return panel;
+  }
+
   function view(discover) {
     return async (_, refreshing, {agentId, signal}) => {
       const actor = getActor();
@@ -246,8 +350,18 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
         const online = node('span','da-status' + (device.online ? ' ok' : ''), device.online ? '在线' : '离线');
         meta.append(online,node('span','',device.host || device.channel));
         area.append(meta);
+        const showGrant = (catalog = []) => {
+          if (discover || !actor.admin) return;
+          // A disconnected Host no longer reports delegation. Keep revocation available.
+          const listed = client.listAgents().find(a => a.id === agent.value);
+          const delegated = device.online && device.managed && device.host === device.channel &&
+            ['search_packages','plan_install','install_app'].every(action => actions.has(action));
+          if (delegated || Object.hasOwn(listed?.grants?.device_apps || {},device.channel))
+            area.append(agentInstallPanel(agent.value,device,delegated ? catalog : [],current,currentView));
+        };
         if (!device.online || !device.managed) {
           notify('');
+          showGrant();
           area.append(!device.online ? blank('设备离线','请在 ' + title + ' 上启动 OIC，然后重新检查。',button('重新检查',loadHosts)) :
             accessPanel(device,loadHosts));
           return;
@@ -265,6 +379,7 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
             actions.has('list_instances') ? call('list_instances') : {instances:[]},
           ]);
           if (!currentView()) return;
+          showGrant(catalog.value);
           if (discover && catalog.status === 'rejected') throw catalog.reason;
           if (!discover && packages.status === 'rejected') throw packages.reason;
           const errors = [catalog,packages,instances].filter(e => e.status === 'rejected');
@@ -275,6 +390,7 @@ window.createLoomDeviceApps = function createLoomDeviceApps({
           area.append(directory(context));
         } catch (e) {
           if (!currentView()) return;
+          if (!area.querySelector('.da-install')) showGrant();
           notify([result,'读取应用失败。' + readable(e)].filter(Boolean).join(' '),true);
           area.append(button('重新检查', loadHosts));
         }

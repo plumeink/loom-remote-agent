@@ -1,5 +1,6 @@
 use super::delivery::{clear_lease, terminal};
 use super::*;
+mod device_install;
 
 pub(super) fn run_for_lease(c: &Connection, work: &Work) -> Result<Value> {
     let rid = field(&work.run, "id")?;
@@ -173,6 +174,50 @@ pub(super) fn apply_runtime_event(c: &Connection, eid: &str) -> Result<()> {
     Ok(())
 }
 
+// Both explicit refresh and a verified device install may advance the active
+// directory. Existing tool calls always retain the version they started with.
+fn refresh_tools(
+    c: &Connection,
+    run: &mut Value,
+    cid: &str,
+    selection: &Value,
+    receipt: &mut Value,
+) -> Result<bool> {
+    let current_agent: Option<String> = c
+        .query_row(
+            "SELECT rev FROM catalog_current WHERE kind='agent' AND id=?",
+            [field(run, "agent_id")?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current_agent.as_deref() != Some(field(selection, "agent_revision")?) {
+        return Err(StoreError::Conflict(
+            "agent scope changed during refresh".into(),
+        ));
+    }
+    let changed = run["oi_bindings"] != selection["oi_bindings"];
+    let next = run["tool_directory_revision"].as_u64().unwrap_or(0) + u64::from(changed);
+    receipt["revision"] = json!(next);
+    if changed {
+        if !run["refresh_base_call_id"].is_string() {
+            run["refresh_base_call_id"] = json!(cid);
+        }
+        run["tool_directory_revision"] = json!(next);
+        run["reserved_oi_names"] = selection["reserved_oi_names"].clone();
+        run["oi_bindings"] = selection["oi_bindings"].clone();
+        run["workspace_diagnostic"] = selection["workspace_diagnostic"].clone();
+    }
+    Ok(changed)
+}
+
+fn complete_refresh(c: &Connection, run: &Value, mut call: Value, receipt: Value) -> Result<Value> {
+    call["status"] = json!("completed");
+    call["result"] = receipt;
+    save(c, "tool_call", &call)?;
+    tool_history(c, field(run, "owner")?, run, &call, &call["result"])?;
+    Ok(call)
+}
+
 impl Store {
     pub fn claim(&self, worker: &str, lease_secs: i64) -> Result<Option<Work>> {
         if worker.is_empty() || lease_secs <= 0 {
@@ -333,7 +378,7 @@ impl Store {
         self.tx(|c| {
             let mut run = run_for_lease(c, work)?;
             let owner = field(&work.run, "owner")?;
-            let mut call = load(c, owner, "tool_call", cid)?;
+            let call = load(c, owner, "tool_call", cid)?;
             if call["run_id"] != run["id"] || call["entry"] != "refresh" {
                 return Err(StoreError::NotFound);
             }
@@ -354,31 +399,7 @@ impl Store {
             }
             let mut dirty = false;
             if let Some(selection) = selection {
-                let current_agent: Option<String> = c
-                    .query_row(
-                        "SELECT rev FROM catalog_current WHERE kind='agent' AND id=?",
-                        [field(&run, "agent_id")?],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if current_agent.as_deref() != selection["agent_revision"].as_str() {
-                    return Err(StoreError::Conflict(
-                        "agent scope changed during refresh".into(),
-                    ));
-                }
-                let changed = run["oi_bindings"] != selection["oi_bindings"];
-                let next = revision + u64::from(changed);
-                receipt["revision"] = json!(next);
-                if changed {
-                    if !run["refresh_base_call_id"].is_string() {
-                        run["refresh_base_call_id"] = json!(cid);
-                    }
-                    run["tool_directory_revision"] = json!(next);
-                    run["reserved_oi_names"] = selection["reserved_oi_names"].clone();
-                    run["oi_bindings"] = selection["oi_bindings"].clone();
-                    run["workspace_diagnostic"] = selection["workspace_diagnostic"].clone();
-                    dirty = true;
-                }
+                dirty = refresh_tools(c, &mut run, cid, selection, &mut receipt)?;
             }
             if let Some(index) = receipt["skills"].get("index")
                 && run["skill_index"] != *index
@@ -395,11 +416,7 @@ impl Store {
             {
                 receipt["instructions"] = super::refresh::refresh_instructions(c, &run)?;
             }
-            call["status"] = json!("completed");
-            call["result"] = receipt;
-            save(c, "tool_call", &call)?;
-            tool_history(c, owner, &run, &call, &call["result"])?;
-            Ok(call)
+            complete_refresh(c, &run, call, receipt)
         })
     }
 

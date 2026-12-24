@@ -1,6 +1,9 @@
-//! Operator-owned device management. No model tool, session or OI plugin
-//! credential is minted here, and nothing from a device is added to a prompt.
+//! Shared transport for operator device management and scoped Agent installs.
+//! Device issuer credentials stay inside the server-side transport.
 use super::*;
+
+mod agent;
+pub(crate) use agent::{agent_device_action, agent_devices};
 
 #[cfg(test)]
 mod tests;
@@ -255,7 +258,7 @@ fn changing(action: &str, body: &Value) -> bool {
 
 async fn reconcile_device(
     app: &App,
-    who: &Identity,
+    owner: &str,
     agent: &str,
     connection: &str,
     rest: &[&str],
@@ -285,7 +288,7 @@ async fn reconcile_device(
                 continue;
             }
         }
-        let Ok(services) = app.catalog.services_for(&who.owner, false, agent) else {
+        let Ok(services) = app.catalog.services_for(owner, false, agent) else {
             if changed { continue } else { return }
         };
         let mut published = false;
@@ -386,6 +389,29 @@ async fn response(rsp: Response) -> ApiResult {
     ))
 }
 
+async fn device_request(app: &App, site: &Site, path: &str, list: bool, body: &Value) -> ApiResult {
+    let http = &app.catalog.oi_http;
+    let issuer = setting("LOOM_OI_DEVICE_ISSUER")?;
+    verify_identity(http, &site.internal, &site.identity)
+        .await
+        .map_err(|_| upstream("OIS 身份校验失败。"))?;
+    let payload = if list {
+        json!({"subject": site.subject})
+    } else {
+        json!({"subject":site.subject,"arguments":body})
+    };
+    let req = http
+        .post(site.internal.join(path).unwrap())
+        .header("Loom-Expected-Instance", &site.identity)
+        .bearer_auth(issuer)
+        .json(&payload);
+    let v = response(send(req, Duration::from_secs(100)).await?).await?;
+    if v["instance_id"] != site.identity {
+        return Err(upstream("设备响应来自其他 OIS。"));
+    }
+    Ok(v)
+}
+
 pub(crate) async fn handle(
     app: &App,
     who: &Identity,
@@ -395,40 +421,26 @@ pub(crate) async fn handle(
     body: &Value,
 ) -> ApiResult {
     let (path, list) = route(method, rest, body)?;
-    let Site {
-        internal,
-        identity,
-        subject,
-        connection,
-    } = site(app, who, agent).await?;
-    let http = &app.catalog.oi_http;
-    let issuer = setting("LOOM_OI_DEVICE_ISSUER")?;
-    verify_identity(http, &internal, &identity)
-        .await
-        .map_err(|_| upstream("OIS 身份校验失败。"))?;
-    let payload = if list {
-        json!({"subject": subject})
-    } else {
-        json!({"subject":subject,"arguments":body})
-    };
-    let req = http
-        .post(internal.join(&path).unwrap())
-        .header("Loom-Expected-Instance", &identity)
-        .bearer_auth(issuer)
-        .json(&payload);
-    let v = response(send(req, Duration::from_secs(100)).await?).await?;
-    if v["instance_id"] != identity {
-        return Err(upstream("设备响应来自其他 OIS。"));
-    }
+    let site = site(app, who, agent).await?;
+    let v = device_request(app, &site, &path, list, body).await?;
     if list {
         let web = endpoint("LOOM_RA_PUBLIC_URL").ok();
         let archive = distribution().ok();
         let installer = web
             .as_ref()
             .zip(archive.as_ref().map(|(_, sha)| sha.as_str()));
-        return device_list(&v, &identity, installer);
+        return device_list(&v, &site.identity, installer);
     }
     let mut result = project_result(&v["result"])?;
-    reconcile_device(app, who, agent, &connection, rest, body, &mut result).await;
+    reconcile_device(
+        app,
+        &who.owner,
+        agent,
+        &site.connection,
+        rest,
+        body,
+        &mut result,
+    )
+    .await;
     Ok(result)
 }

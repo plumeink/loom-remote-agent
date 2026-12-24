@@ -8,12 +8,16 @@ const {assertFitsHorizontally} = require('./browser_layout.cjs');
 const assets = path.join(__dirname, '../src/catalog/bundled/webui');
 const base = 'http://127.0.0.1:7360/webui/';
 const agents = [{id:'desk',owner:'qa',name:'小风风'}, {id:'other',owner:'qa',name:'开发助手'}];
+const originalGrants = {tools:['clock'],device_apps:{offline:{publisher:'test-lab',packages:['Clock']}}};
+let agent = {...agents[0],revision:'r1',grants:originalGrants};
+const patches = [];
 const actions = ['search_packages','list_apps','list_instances','get_host','plan_install','install_app',
   'upgrade_app','uninstall_app','start_instance','stop_instance','remove_instance'];
-const device = {host:'host-12345',channel:'windows',name:'Polaris-B Windows',online:true,managed:true,
+const device = {host:'windows',channel:'windows',name:'Polaris-B Windows',online:true,managed:true,
   platform:'windows',arch:'amd64',actions};
-const devices = [device,{...device,host:'host-2222',channel:'desktop',name:'书房电脑',managed:false,
-  actions:[],enable_command:'oic local approval'}, {...device,host:'host-3333',channel:'offline',name:'笔记本',online:false}];
+const devices = [device,{...device,host:'desktop',channel:'desktop',name:'书房电脑',managed:false,
+  actions:[],enable_command:'oic local approval'},
+  {...device,host:'offline',channel:'offline',name:'笔记本',online:false,managed:false,actions:[]}];
 const app = (name, version='2026.1223.1001', extra={}) => ({
   kind:'app',name,version,platform:'windows',arch:'amd64',publisher:'polaris-b',publisher_allowed:true,size_bytes:1048576,
   sha256:(version.endsWith('.9') ? 'a' : 'b').repeat(64),...extra,
@@ -44,7 +48,16 @@ async function serve(route) {
   if (dest === 'webui/session') return send({session:'qa'});
   if (dest === 'identity') return send({owner:'qa',admin});
   if (dest === 'openapi.json') return send({paths:{}});
-  if (dest === 'agents') return send(agents);
+  if (dest === 'agents') return send([agent,agents[1]]);
+  if (dest === 'agents/desk') {
+    if (request.method() === 'PATCH') {
+      if (body.expected_revision !== agent.revision)
+        return route.fulfill({status:409,json:{error:'revision changed'}});
+      patches.push(body);
+      agent = {...agent,grants:body.grants,revision:'r' + (patches.length + 1)};
+    }
+    return send(agent);
+  }
   if (dest === 'agents/desk/device-apps') return send({items:devices});
   if (dest === 'agents/other/device-apps') return send({items:[]});
   if (!dest.includes('/device-apps/')) return send([]);
@@ -103,12 +116,14 @@ async function test(page) {
   };
   const target = page.locator('.da-panel').getByLabel('目标设备',{exact:true});
   const scope = page.locator('.da-panel').getByLabel('Agent',{exact:true});
+  const access = page.locator('.da-install');
   await page.route('**/*',serve);
   await page.goto(base + '#view=workspaces');
   await page.locator('#desk-panel:not([hidden])').waitFor();
   assert.deepEqual(requests,[]);
   await navigate('discover');
   await card('code-mode').waitFor();
+  assert.equal(await access.count(),0);
   assert.deepEqual(await card('code-mode').locator('select option').evaluateAll(options=>options.map(o=>o.value)),['2026.1223.10','2026.1223.9']);
   assert.equal(await card('unknown').locator('b').count(),0);
   assert.match(await card('unknown').innerText(), /发布者未获本机授权/);
@@ -166,6 +181,62 @@ async function test(page) {
   await navigate('devices');
   await card('code-mode').waitFor();
   assert.equal(await card('registry').locator('button').count(),0);
+  await target.selectOption('desktop');
+  await page.getByText('在这台设备上允许应用管理').waitFor();
+  assert.equal(await access.count(),0);
+  await target.selectOption('windows');
+  await access.locator('summary').click();
+  const enable = access.getByRole('checkbox',{name:'允许 Agent 安装应用'});
+  const names = access.getByLabel('免确认应用包名');
+  await enable.waitFor();
+  assert.equal(await enable.isChecked(),false);
+  assert.match(await access.innerText(),/小风风.*Polaris-B Windows.*查找和安装.*不能升级或卸载.*不会扩大本机授权/);
+  await enable.check();
+  assert.deepEqual(await access.locator('select option').evaluateAll(options=>options.map(o=>o.value)),['polaris-b']);
+  await page.setViewportSize({width:375,height:810});
+  await assertFitsHorizontally(page,'#desk-panel','.da-panel','.da-install','.da-install-fields');
+  await screenshot('agent-install-mobile');
+  await page.setViewportSize({width:1350,height:890});
+  for (const bad of ['*','bundle:workspace','polaris-b/browser','shell，browser']) {
+    await names.fill(bad);
+    await click(access,'保存授权');
+    await access.getByText(/不支持发布者前缀/).waitFor();
+  }
+  assert.deepEqual(patches,[]);
+  const saveGrant = async (text,expected) => {
+    const revision = agent.revision;
+    await names.fill(text);
+    await click(access,'保存授权');
+    await access.getByText('已保存安装授权。').waitFor();
+    assert.deepEqual(patches.at(-1),{expected_revision:revision,grants:{...originalGrants,
+      device_apps:{...originalGrants.device_apps,windows:{publisher:'polaris-b',packages:expected}}}});
+  };
+  await saveGrant('',[]);
+  await saveGrant(' browser, Test-App, browser ',['browser','Test-App']);
+  await target.selectOption('offline');
+  await access.locator('summary').click();
+  assert.equal(await names.inputValue(),'Clock');
+  assert.ok(await names.isDisabled());
+  await enable.uncheck();
+  await access.getByRole('button',{name:'撤销授权'}).waitFor();
+  await target.selectOption('windows');
+  await access.locator('summary').click();
+  assert.equal(await names.inputValue(),'browser, Test-App');
+  await screenshot('agent-install');
+  // Another administrator edited the Agent. A stale form must not overwrite it.
+  agent = {...agent,revision:'r-other'};
+  await enable.uncheck();
+  await click(access,'撤销授权');
+  await access.getByText(/HTTP 409/).waitFor();
+  assert.equal(patches.length,2);
+  await click(access,'重新读取授权');
+  await access.locator('input[type=checkbox]:checked').waitFor();
+  await enable.uncheck();
+  await click(access,'撤销授权');
+  await access.getByText('已撤销此设备的安装授权。').waitFor();
+  assert.deepEqual(patches.at(-1),{expected_revision:'r-other',grants:originalGrants});
+  assert.equal(await enable.isChecked(),false);
+  await access.locator('summary').click();
   await click(card('code-mode'),'升级');
   await dialog.getByText(/升级会暂停/).waitFor();
   await submit('确认升级');
@@ -233,6 +304,6 @@ async function test(page) {
     page.on('pageerror',e=>errors.push(e.message));
     page.setDefaultTimeout(5000);
     await test(page);
-    console.log('PASS device switch, Registry filtering, pinned approvals, upgrade, instances and uninstall');
+    console.log('PASS device switch, scoped Agent install grants and revocation, Registry filtering, pinned approvals, upgrade, instances and uninstall');
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e,errors);process.exitCode=1;});

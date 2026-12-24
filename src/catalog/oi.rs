@@ -82,6 +82,21 @@ impl Catalog {
             .ok()
     }
 
+    pub(crate) fn device_connection_subject(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        key: &str,
+    ) -> R<String> {
+        let settings = self.get("settings", key)?;
+        if settings["transport"] != "oi-http" || self.oi_instance(key)?["oi_setup_pending"] == true
+        {
+            return Err("forbidden: device connection not active".into());
+        }
+        self.device_app_subject(&self.get_agent(owner, false, agent_id)?, key)
+            .ok_or_else(|| "forbidden: unverified device connection".into())
+    }
+
     fn oi_instance(&self, key: &str) -> R<Value> {
         let inst = self.get("plugin", id(key)?)?;
         if inst["package"] != PACKAGE || inst["version"] != "1.0.0" {

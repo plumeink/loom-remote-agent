@@ -2,6 +2,7 @@
 Needs OpenSSL, Windows ois.exe / oic.exe / loom-harness.exe in --bin, a built
 Registry app.yaml and two trusted Windows release catalogs with different
 Code Mode versions. No system trust installation or external service changes.
+--agent tests scoped auto-install and reviewed installation through live Runs.
 """
 
 from contextlib import ExitStack
@@ -309,17 +310,23 @@ def start(root, stack, args):
         LOOM_OI_WINDOWS_SHA256=hashlib.sha256(archive.read_bytes()).hexdigest(),
         LOOM_OI_LOCAL_WORKSPACE_TOKEN=auth["OI_ACCESS"],
     )
+    if args.agent:
+        import device_apps_agent
+
+        model = device_apps_agent.configure(stack, ra_env)
     deploy.start(stack, [args.bin / "loom-harness.exe"], ra_env)
     deploy.wait(lambda: deploy.api(base, "/health"), "RA", timeout=15)
 
-    def api(path, body=None, bearer=token):
+    def api(path, body=None, bearer=token, *, method=None, key=None):
         req = Request(
             base + "/api/" + path,
             headers={
                 "Authorization": "Bearer " + bearer,
                 "Content-Type": "application/json",
+                **({"Idempotency-Key": key} if key else {}),
             },
             data=None if body is None else json.dumps(body).encode(),
+            method=method,
         )
         try:
             with urlopen(req, timeout=100) as rsp:
@@ -419,6 +426,10 @@ def start(root, stack, args):
         and listing["bundles"][0]["name"] == "bundle:workspace"
     )
     print("PASS grant on existing Windows profile, versions", versions, flush=True)
+    if args.agent:
+        device_apps_agent.exercise(
+            model, api, deploy.wait, host, args.publisher, versions, endpoint, viewer
+        )
     if args.browser:
         # A second Windows profile pairs without installing any package, then
         # explicitly authorizes one existing directory on its own filesystem.
@@ -588,6 +599,7 @@ if __name__ == "__main__":
     parser.add_argument("--catalog", type=Path, action="append", required=True)
     parser.add_argument("--publisher", required=True)
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--agent", action="store_true")
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
     assert os.name == "nt"

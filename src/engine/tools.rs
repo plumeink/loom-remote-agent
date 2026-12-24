@@ -1,5 +1,6 @@
 use super::*;
 mod delegation;
+mod device_apps;
 pub(super) mod errors;
 mod host;
 pub(crate) mod install;
@@ -495,6 +496,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             return Ok(pending(s(call,"id")?))
         }
         match id{
+            "device_apps" if tool["source"]=="builtin"=>device_apps::execute(app,w,call).await,
             "set_wakeup" if tool["source"]=="builtin"=>Ok(app.db.set_wakeup_tool(w,s(call,"id")?)?),
             name if tool["source"]=="builtin" && crate::store::matter::NAMES.contains(&name)=>Ok(app.db.matter_tool(w,s(call,"id")?,app.cfg.max_rounds)?),
             "ask_user"=>{
@@ -578,6 +580,14 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             }
         }
     }.await;
+    // A verified installation atomically selects and refreshes the Service.
+    if id == "device_apps"
+        && outcome
+            .as_ref()
+            .is_ok_and(|v| v["refresh"]["revision"].is_number())
+    {
+        return outcome;
+    }
     // These host operations commit their mutations and ToolCall receipt together.
     if (id == "set_wakeup" || crate::store::matter::NAMES.contains(&id)) && outcome.is_ok() {
         return outcome;

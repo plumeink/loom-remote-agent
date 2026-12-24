@@ -17,6 +17,8 @@
 
 操作前须在设备上单独同意应用管理。已接入工作区的设备无需重新配对，可在本机明确委托已有的同源应用。设备上线、安装软件、向 Agent 授权使用工具分别校验。对单个应用，管理员可在一次确认中选择安装、启动并将核对过的操作授权给当前 Agent。允许仅本机运行。授权只对这个站点、设备和 Agent 生效，不能通过安装取得设备管理权限。
 
+管理员还可在「我的设备」中把受限的 Registry 应用安装委托给对应 Agent。授权按设备、发布者和明确的免确认包名清单管理。默认关闭，清单外的同发布者应用安装前请管理员批准。受托 Agent 能在已有 Session 内完成查找、安装、启动、发布、选用、刷新和调用。只有发起安装的这一 Session 可以因该次操作自动增加选择。普通刷新不能申请权限或改变选择。
+
 验收时从网页将一个单独的应用安装到 Windows，例如 Browser。无需预填本机目录，当前 Agent 能在新会话发现、调用已授权的操作并读取真实网页。其他 Agent 不可见。升级后再次调用，停用、移除、卸载后验证目录和旧调用的授权确实消失。还要用不同包验证同一机制。
 
 验收覆盖现有 Windows 设备补授权、首次接入时选授权、另一个 Agent 无法跨范围管理、运行中升级 Code Mode、只读工作区 Bundle 安装和卸载、保留目录文件、离线和撤权。
@@ -60,15 +62,13 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 
 <a id="windows-bundle"></a>
 
-## 跨仓验收 · 在 canfuu-windows 安装 Browser 并打开 GitHub
+## 跨仓验收 · 已有 Session 在同一 Run 安装并使用设备应用
 
-1. **首次接入。** 分别以脚本接已有 OIS 和 Compose 组合启动验证。让 RA 接入 OIS，准备已获准的 Code Mode 执行器。Windows 安装独立 OIC，配对时确认该 Host 的管理范围。OIS 自动发布内置 `oic` 的获准成员。分别验证两种授权方式。第一种由管理员事先在 RA 指定受信设备范围和管理主体，第二种由有权者在接入时一并确认管理 Agent 与目标会话。另一个未授权的 Agent 看不到装包入口。全程不配置 Registry。
-2. **只用设备管理入口。** 在发起会话中核对获准的管理成员已自动选入，无需手动创建或再勾选 Service。若会话在设备接入前已开始运行，先由 Agent 调用 `refresh_context({"scopes":["tools"]})` 更新目录。仅允许设备上线的对照组应在这里停下。Windows 无需预装 Shell、Filesystem 或工作区。
-3. **按地址安装。** 在该 Session 要求 Agent 从给定的可信 HTTPS 发布地址装 Browser 并打开 `https://github.com/`。验收包包含 Windows 版 Chromium 和下述发布声明。安装计划按目标机已批准的配置为 `app_config.browser.state_dir` 准备服务账户可读写的专用绝对目录。通过 [Host 管理 Service](../reference/oi-http-workspaces.md#package-manager) 核对 Windows 主机和已有实例，用 `plan_install` 预览安装、实例、发布与使用范围，再用 `install_app` 执行获准的计划。分别验证预授权完整时无需再问，以及需补授权时有权者一次确认本次变更。
-4. **核准最小范围。** 验收包的 `service.actions` 仅列出 `create_session` 与 `open_tab`。OIC 代为申请，OIS 核实实际登记、发布及消费范围。RA 将这两个成员加入该 Agent 的允许范围，仅在发起 Session 自动选中，确认其他 Session、其他 Agent 和默认选择均未改变。用 `browser` 作为本例的 Service 别名。
-5. **原 Run 验证。** 调用 `refresh_context({"scopes":["tools"]})`。从下一次 ModelCall 起，`search_tools` 可找到 `browser_create_session` 和 `browser_open_tab`。经 `code_exec` 先创建临时浏览器会话，再将 Browser 返回的 `session_id` 和 `https://github.com/` 交给 `open_tab`。核对实际 Windows 实例、新标签标识、HTTP 状态、导航阶段及最终 URL，错误页不算成功。这里使用 Browser 的会话标识，与 RA Session 无关，验收无需桌面弹窗。全程不新建 Run，不改原生工具列表，不重复安装。
-
-另测只安装不请求使用、发布未完成、实际成员超出计划、无消费权和用户中途取消。不能擅自选入或调用。对已获准但暂未登记的成员，待原实例就绪后再刷新。重试不得启动第二个实例或重复打开标签。保留脱敏的计划、批准、调用、刷新前后修订及实际页面回执。
+1. Windows 的 OIC 已从受托邀请接入官方 OIS，允许本机指定发布者的应用管理。选择一个没有目标应用、没有选中该 Service 的已有 Session，记录设备、Agent、会话、初始选择和工作区。另保留同一 Agent 的第二个已有会话和一个未授权的 Agent。
+2. 管理员在「我的设备」只对目标设备、Agent 和本机认可的发布者开放安装。将目标包名加入免确认清单。清单外的同发布者应用另测一次管理员审批后接续，未批准前不得安装。只有工作区权限的 Agent 不应出现安装工具。
+3. 在原会话只发一次消息，请 Agent 在该 Windows 上安装 Browser 并打开百度。用同一个 Run 的工具记录核对实际设备、Registry 版本、摘要、安装计划、实例启动、Service 发布、授权、工具目录修订和导航。安装结果中只返回可用操作与修订，不返回管理凭据或内部计划。不得手动添加 Service、刷新、预装应用、补发第二条指令或使用另一个 Run 代做。
+4. 通过本次安装新增的工具打开临时浏览器会话，核对最终 URL、HTTP 状态和现场页面内容，释放临时浏览器会话。旧工具回执、搜索摘要或错误页均不能证明页面已打开。原工作区、其他已有会话的选择、Agent 的默认 Service 和其他 Agent 的权限不变。
+5. 用 Code Mode 等另一个独立应用复验。对同名设备、未委托发布者、同名不同摘要、权限变更、审批拒绝、发布滞后或目录冲突，确认不猜目标、不擅自扩大授权、不以新计划重试不确定的安装。网页仍可单独管理升级、停止、移除和卸载。
 
 <a id="windows-workspace"></a>
 
