@@ -2,7 +2,7 @@
 
 官方 `webui` 插件在 `/webui/` 默认打开云端 Agent 对话，左下角齿轮打开管理页。管理员可以通过页面发现 OI Service 并绑定给 Agent，普通用户可以选择会话工作区，从对话展开一次工具执行，核对回执、目标 Host 与 OI 调用号。[复现方法](../../../README.md#验证) · [当前目标](../../goal-shaping/current/webui/design.md) · [封板记录](../../goal-shaping/archive/webui/2026-11-24-product-scope/notes.md)
 
-[Agent 管理](agent-management.md)包括新建、设置、资源讨论和权限核验。工作区范围见[工作区管理与多选](oi-http-workspaces.md)。
+[Agent 管理](agent-management.md)包括新建、设置、资源讨论和权限核验。在 Loom OI 分组的[发现应用和我的设备](../reference/oi-http-workspaces.md#device-apps)管理获准设备的软件。工作区范围见[工作区管理与多选](oi-http-workspaces.md)。
 
 <a id="webui-release"></a>
 ## WebUI 发布与就绪检查

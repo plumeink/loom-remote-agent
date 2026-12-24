@@ -14,6 +14,22 @@
 
 [部署条件和手工验收](../../../deploy/README.md) · [Windows 隔离验收](../../../tests/device_join_windows.py) · [网页操作断言](../../../tests/device_join_windows.cjs)
 
+<a id="device-apps"></a>
+## 发现应用和我的设备
+
+管理员通过左下角齿轮进入 **Loom OI** 分组。两个页面沿用设备邀请的官方 OIS 连接、所有者、Agent 和自动接入策略。这里仅显示该 Agent 经受托邀请接入的设备。一个普通工作区的可见性不代表其 Host 同意管理。整个流程无需创建 Session 或让模型调用工具。
+
+1. **我的设备**（`/webui/#view=devices`）选择 Agent 和目标设备。新设备在 Registry 接入命令中可选应用管理。现有 Windows 设备可复制网页命令，在设备上核对 OIS 和设备身份，确认发布者、需要委托的本地包完整列表（如 `bundle:workspace,code-mode`）及可选只读目录。命令下载并核验站点发布的 Windows 安装包，重启 OIC。重新检查后生效。未授权、已离线、没有已登记设备分别提示下一步。
+2. **发现应用**（`/webui/#view=discover`）从所选设备的自动 Registry 分页读取可见版本，按设备平台、架构和发布状态筛选。不同类型或发布者的同名包各自展示。未经本机允许的发布者只能浏览。选定版本后预览下载摘要、应用、操作和实例。单包可只安装，或选择安装后启动。工作区 Bundle 须填写本机已批准的准确目录，只授权文件读取。
+3. **我的设备**核对安装版本、实例就绪与登记状态。升级在确认前列出要暂停和重启的实例。先停止、移除引用实例再卸载，涉及管理实例时逐个列出会一并移除的子实例，确认的修订不匹配则重新核对。移除保留工作区文件，卸载 Bundle 后列出保留的成员包。使用新工具仍须按 OIS 发布和 Agent 范围单独授权。
+4. 修改或撤销委托在设备上完成，见 [OIC 本机命令](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/cli.md#app-management)。本机未同意的权限扩大、其他来源的包或其他所有者的实例不能通过该网页操作。
+
+`GET /api/agents/{id}/device-apps` 读取设备清单。操作使用 `POST /api/agents/{id}/device-apps/{channel}/{action}`，正文为操作参数。只接受查询、安装计划与提交、升级、卸载、启动、停止、移除这组操作。RA 依据认证身份生成受托对象并核对 OIS 实例。网页不能提交 OIS 地址、连接、凭据或受托对象。RA 只投影展示所需的返回字段。安装及升级预览均指定版本和 SHA-256，安装按原计划提交。切换设备会丢弃旧响应，不自动重放变更请求。
+
+升级已有站点时先更新 OIS 及带 Registry 接入清单的 Windows 客户端分发包，更新 RA 配置的下载摘要。新增资源改变了官方 WebUI 清单，按[发布与就绪检查](../goals/webui.md#webui-release)显式切换插件到 `1.16.0`，保留原启用状态与访问范围。
+
+[Windows 联验脚本](../../../tests/device_apps_windows.py)使用临时目录、回环 HTTPS/WSS、本机 RA、OIS、Registry 和独立 OIC 配置。传入 `--bin`（含三个可执行文件）、`--registry`（Registry 的 app.yaml）、`--publisher`、两个 `--catalog`（含 manifest.json 和对应发行包）、`--browser`。需要 Node、Playwright 和 Chromium。另用 `node tests/device_apps_browser.cjs` 验证切换、过期响应和非管理员视图。
+
 <a id="connection"></a>
 
 ## 首次接入与多个 OIS

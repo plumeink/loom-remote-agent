@@ -804,7 +804,9 @@ window.LoomWorkspaces = (() => {
     async function manage(_, refreshing, {agentId = client.currentAgent(), signal}) {
       const directory = node('div', 'oi-workspace');
       const head = node('div', 'oi-connection');
-      head.append(node('h3', '', '工作区'), link('OI 连接与授权', 'oi'));
+      head.append(node('h3', '', '工作区'), controls(
+        link('发现应用', 'discover'), link('我的设备', 'devices'), link('OI 连接与授权', 'oi'),
+      ));
       let revision = 0;
       async function refresh(joined) {
         const turn = ++revision;
