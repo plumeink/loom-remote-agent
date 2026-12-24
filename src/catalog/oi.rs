@@ -61,6 +61,42 @@ impl Catalog {
         Ok(oi_workspace::enrollment_subject(&agent))
     }
 
+    // Only the official connection used for enrollment can assert a device
+    // grant. A catalog with the same subject on another OIS is unrelated.
+    pub(super) fn device_app_subject(&self, agent: &Value, instance: &str) -> Option<String> {
+        let settings = self.get("settings", instance).ok()?;
+        let origin = |s: &str| {
+            reqwest::Url::parse(s)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+        };
+        let site = origin(&std::env::var("LOOM_OI_LOCAL_URL").ok()?)?;
+        let identity = std::env::var("LOOM_OI_LOCAL_INSTANCE_ID").ok()?;
+        if identity.is_empty()
+            || settings["ois_instance_id"] != identity
+            || origin(settings["base_url"].as_str()?)? != site
+        {
+            return None;
+        }
+        self.device_recipient(agent["owner"].as_str()?, agent["id"].as_str()?, instance)
+            .ok()
+    }
+
+    pub(crate) fn device_connection_subject(
+        &self,
+        owner: &str,
+        agent_id: &str,
+        key: &str,
+    ) -> R<String> {
+        let settings = self.get("settings", key)?;
+        if settings["transport"] != "oi-http" || self.oi_instance(key)?["oi_setup_pending"] == true
+        {
+            return Err("forbidden: device connection not active".into());
+        }
+        self.device_app_subject(&self.get_agent(owner, false, agent_id)?, key)
+            .ok_or_else(|| "forbidden: unverified device connection".into())
+    }
+
     fn oi_instance(&self, key: &str) -> R<Value> {
         let inst = self.get("plugin", id(key)?)?;
         if inst["package"] != PACKAGE || inst["version"] != "1.0.0" {
@@ -95,6 +131,11 @@ impl Catalog {
         service_peer: Option<&String>,
     ) -> R<Vec<Value>> {
         let native = settings["transport"] == "oi-http";
+        if !native && oi_workspace::service_kind(service) == "device-app" {
+            return Err(
+                "forbidden: device publication requires an authenticated OIS connection".into(),
+            );
+        }
         if native && service["ready"] == false {
             return Err(service["error"]
                 .as_str()

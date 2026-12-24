@@ -1,7 +1,6 @@
 //! Refresh only the visible Workspace skill summaries. Listing is an ordinary
 //! audited ToolCall, including its approval and asynchronous Core lifecycle.
 use super::*;
-use sha2::{Digest, Sha256};
 
 const MAX_PROJECTS: usize = 8;
 const MAX_ITEMS: usize = 24;
@@ -44,8 +43,10 @@ async fn listing(app: &App, child: &Value) -> Result<Value> {
         return Ok(serde_json::from_str(text)?);
     }
     let session = s(child, "session_id")?.to_owned();
-    let digest = Sha256::digest(s(child, "id")?.as_bytes());
-    let reference = format!("note:{session}:tool-{digest:x}-0");
+    let reference = format!(
+        "note:{session}:{}",
+        context::tool_note_id(s(child, "id")?, 0)
+    );
     if result["note_ref"] != reference {
         bail!("missing skill index")
     }

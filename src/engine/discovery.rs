@@ -204,7 +204,7 @@ pub(super) fn host_schema(directory: &[Value]) -> Value {
     let mut f = schema();
     let provider = &mut f["function"];
     let mut description = format!(
-        "需要的操作尚未显示时，按组名、关键词或操作名搜索。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。结果只表示可用性，无需重复查同一页。可用组 {}",
+        "顶层工具，按组名、关键词或单个操作名搜索，空格表示同时匹配。翻页用 next_offset。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。结果只表示可用性，无需重复查同一页。可用组 {}",
         json!(groups)
     );
     if directory.iter().any(|t| t["source"] == "oi") {
@@ -336,7 +336,7 @@ pub(super) fn refresh_schema() -> Value {
 pub(super) fn schema() -> Value {
     function(
         "search_tools",
-        "Look up a needed operation or signature missing from the visible tools. Query by name, keyword, workspace, host, alias or workspace_ref, or supply an exact toolset ID. Call visible functions by name. Other operations require code_exec when available.",
+        "Call directly outside Lua. Search one operation at a time by name, keyword, workspace, host, alias or workspace_ref, or use an exact toolset ID. All query words must match. Use next_offset for the next page. Call non-direct results via code_exec when available.",
         json!({
             "type":"object",
             "properties":{
@@ -368,7 +368,18 @@ fn default_limit() -> usize {
     DEFAULT_LIMIT
 }
 
-pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Result<Value> {
+#[cfg(test)]
+fn search(directory: &[Value], current: &[Value], args: &Value) -> Result<Value> {
+    search_page(directory, current, args, usize::MAX, usize::MAX)
+}
+
+pub(super) fn search_page(
+    directory: &[Value],
+    current: &[Value],
+    args: &Value,
+    max_bytes: usize,
+    wire_budget: usize,
+) -> Result<Value> {
     let mut search: Search = serde_json::from_value(args.clone())?;
     let query = search.query.trim().to_lowercase();
     let toolset = search.toolset.trim();
@@ -474,9 +485,8 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
         }
     }
     matches.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    let next = search.offset.saturating_add(search.limit);
-    let has_more = matches.len() > next;
-    let items: Vec<_> = matches
+    let total = matches.len();
+    let candidates = matches
         .into_iter()
         .skip(search.offset)
         .take(search.limit)
@@ -493,9 +503,32 @@ pub(super) fn search(directory: &[Value], current: &[Value], args: &Value) -> Re
                 item["workspace"] = workspace;
             }
             item
-        })
-        .collect();
-    Ok(json!({"items":items, "has_more":has_more, "next_offset":has_more.then_some(next)}))
+        });
+    // Stop at a complete signature, never halfway through a schema. A single
+    // oversized item still advances by one and is available in full as a Note.
+    let mut items = Vec::new();
+    let mut raw = 0;
+    let mut wire = 0;
+    for item in candidates {
+        let next = search.offset + items.len() + 1;
+        let more = next < total;
+        let envelope =
+            json!({"items":[],"has_more":more,"next_offset":more.then_some(next)}).to_string();
+        let text = item.to_string();
+        let comma = usize::from(!items.is_empty());
+        raw += text.len() + comma;
+        wire += Value::String(text).to_string().len() - 2 + comma;
+        if !items.is_empty()
+            && (raw + envelope.len() > max_bytes
+                || wire + Value::String(envelope).to_string().len() > wire_budget)
+        {
+            break;
+        }
+        items.push(item);
+    }
+    let next = search.offset + items.len();
+    let more = next < total;
+    Ok(json!({"items":items,"has_more":more,"next_offset":more.then_some(next)}))
 }
 
 #[cfg(test)]
@@ -801,6 +834,51 @@ mod tests {
             search(&directory, &live, &json!({"query":"prj-other"})).unwrap()["items"],
             json!([])
         );
+    }
+
+    #[test]
+    fn discovery_pages_follow_signature_bytes_without_skipping_or_splitting() {
+        let dir: Vec<_> = (0..18)
+            .map(|i| {
+                let mut t = tool(
+                    &format!("office.docs.op{i:02}"),
+                    &format!("docs_op{i:02}"),
+                    false,
+                );
+                t["description"] = json!("查询".repeat(380));
+                t
+            })
+            .collect();
+        let mut seen = vec![];
+        let mut offset = 0;
+        loop {
+            let page = search_page(
+                &dir,
+                &dir,
+                &json!({"query":"docs","limit":20,"offset":offset}),
+                8192,
+                7400,
+            )
+            .unwrap();
+            assert!(page.to_string().len() <= 8192);
+            assert!(Value::String(page.to_string()).to_string().len() <= 7400);
+            let items = page["items"].as_array().unwrap();
+            assert!(!items.is_empty());
+            seen.extend(items.iter().map(|item| item["id"].clone()));
+            if page["has_more"] == false {
+                assert!(page["next_offset"].is_null());
+                break;
+            }
+            offset += items.len();
+            assert_eq!(page["next_offset"], offset);
+        }
+        assert_eq!(
+            seen,
+            dir.iter().map(|t| t["id"].clone()).collect::<Vec<_>>()
+        );
+        let huge = search_page(&dir, &dir, &json!({"query":"docs"}), 1, 1).unwrap();
+        assert_eq!(huge["next_offset"], 1);
+        assert_eq!(huge["items"][0]["parameters"], dir[0]["input_schema"]);
     }
 
     #[test]

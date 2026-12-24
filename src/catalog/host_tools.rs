@@ -108,6 +108,7 @@ impl HostTools {
                     || matches!(
                         name,
                         "set_wakeup"
+                            | "device_apps"
                             | "code_exec"
                             | "goal_complete"
                             | "refresh_context"

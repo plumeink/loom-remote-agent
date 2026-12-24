@@ -76,6 +76,21 @@ pub(super) fn service_kind(service: &Value) -> &'static str {
             }
         }
     }
+    let meta = &service["metadata"];
+    if meta.get("device_app").is_some() {
+        return if meta["device_app"] == true
+            && purpose.is_none()
+            && service.get("workspaces").is_none()
+            && meta["enrollment_subject"].is_string()
+        {
+            "device-app"
+        } else {
+            "invalid"
+        };
+    }
+    if meta.get("enrollment_subject").is_some() && purpose != Some("workspace") {
+        return "invalid";
+    }
     match (purpose, service.get("workspaces").is_some()) {
         (Some("manager" | "host-manager"), true) => "invalid",
         (Some(kind), _) => kind,
@@ -98,6 +113,7 @@ pub(super) fn bind_source(
     // publication revision. Other clients can treat them as ordinary Services.
     if let Some(revision) = service["revision"].as_str().filter(|r| !r.is_empty())
         && (kind == "ordinary"
+            || kind == "device-app"
             || kind == "host-manager"
             || service["metadata"]["workspace_id"].is_string()
             || (kind == "manager" && service["host_id"].is_string()))
@@ -115,6 +131,26 @@ pub(super) fn bind_source(
         && on_action != on_service
     {
         return Err("invalid: inconsistent publication Host".into());
+    }
+    if kind == "device-app" {
+        let m = &service["metadata"];
+        let host = id(string(service, "host_id")?)?;
+        let instance = id(string(m, "instance")?)?;
+        let subject = string(m, "enrollment_subject")?;
+        if subject.len() != 64
+            || !subject.bytes().all(|c| c.is_ascii_hexdigit())
+            || service["channel"] != host
+            || binding["source"]["channel"] != host
+            || binding["source"]["app"] != instance
+            || instance == "oic"
+            || binding["source"]["action"] != binding["member"]
+            || !binding["expected_revision"].is_string()
+            || action.get("workspace_id").is_some_and(|w| !w.is_null())
+        {
+            return Err("invalid: inconsistent enrolled device publication".into());
+        }
+        binding["device_app"] = json!({"subject":subject,"instance":instance,
+            "package":id(string(m,"package")?)?, "publisher":id(string(m,"publisher")?)?});
     }
     if kind == "host-manager" {
         let source = &binding["source"];
@@ -908,14 +944,21 @@ impl Catalog {
             }
             let set = self.get("toolset", &key)?;
             let service = &t["binding"]["service"];
-            let kind = if t["binding"]["host_manager"] == true {
+            let kind = if t["binding"]["device_app"].is_object() {
+                "device-app"
+            } else if t["binding"]["host_manager"] == true {
                 "host-manager"
             } else if t["binding"]["manager"] == true {
                 "manager"
             } else {
                 "ordinary"
             };
-            rows.insert(key.clone(),json!({"id":key,"instance":t["instance"],"service":service,"kind":kind,"name":service,"host":set["host"],"hosts":set["hosts"],"members":[t["id"]]}));
+            let mut row = json!({"id":key,"instance":t["instance"],"service":service,"kind":kind,"name":service,"host":set["host"],"hosts":set["hosts"],"members":[t["id"]]});
+            if kind == "device-app" {
+                row["device_instance"] = t["binding"]["device_app"]["instance"].clone();
+                row["name"] = row["device_instance"].clone();
+            }
+            rows.insert(key.clone(), row);
         }
         Ok(json!(rows.into_values().collect::<Vec<_>>()))
     }
@@ -1320,6 +1363,28 @@ mod tests {
             "revision":"v1", "members":members
         }]});
         (service, tools)
+    }
+
+    #[test]
+    fn device_app_contract_is_bound_to_one_host_and_cannot_claim_management() {
+        let mut service = json!({"channel":"pc","host_id":"pc","revision":"r","metadata":{
+            "device_app":true,"enrollment_subject":enrollment_subject(&json!({"id":"a","owner":"u"})),
+            "package":"editor","instance":"docs","publisher":"lab"}});
+        let mut b = json!({"member":"open","source":{"channel":"pc","app":"docs","action":"open"}});
+        assert_eq!(service_kind(&service), "device-app");
+        bind_source(&mut b, &json!({}), &service, &json!({})).unwrap();
+        assert_eq!(
+            b["device_app"]["subject"],
+            service["metadata"]["enrollment_subject"]
+        );
+        assert!(b.get("managed").is_none());
+        b["source"]["app"] = json!("another");
+        assert!(bind_source(&mut b, &json!({}), &service, &json!({})).is_err());
+        service["metadata"]["capabilities"] = json!(["loom.oic.v1"]);
+        assert_eq!(service_kind(&service), "invalid");
+        service["metadata"]["capabilities"] = json!([]);
+        service["metadata"]["enrollment_subject"] = Value::Null;
+        assert_eq!(service_kind(&service), "invalid");
     }
 
     #[test]

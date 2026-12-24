@@ -276,6 +276,7 @@ fn externalize(app: &App, call: &Value, part: usize, text: &str) -> Result<Value
         text,
     )?;
     let mut val = json!(meta);
+    val["size_bytes"] = json!(text.len());
     val["preview"] = json!(text.chars().take(180).collect::<String>());
     Ok(val)
 }
@@ -335,6 +336,10 @@ pub fn store_parts(app: &App, call: &Value, mut value: Value) -> Result<Value> {
     let data = value.to_string();
     if data.len() > threshold {
         let mut reference = externalize(app, call, 0, &data)?;
+        if value.get("structuredContent").is_some_and(Value::is_object) && value["isError"] != true
+        {
+            reference["has_structured_content"] = json!(true);
+        }
         if value["isError"] == true {
             reference["isError"] = json!(true);
             reference["preview"] =
@@ -431,7 +436,7 @@ fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Valu
                     tool["description"].as_str().unwrap_or(""),
                     tool["input_schema"].clone(),
                 ));
-                if tool["source"] != "oi" {
+                if tool["source"] != "oi" && !crate::catalog::Catalog::direct_only(tool) {
                     members.push(json!({"id":id,"native":name}));
                 }
             }
@@ -449,9 +454,14 @@ fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Valu
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
-        let mut description = "Run Lua for computation, tool composition or operations without a direct function. Return the needed result. Example: return tools.call('name', {key='value'}). Use Lua key=value syntax and the same parameters as the tool. Exact IDs take precedence over function names. tools.parallel takes one array of 1-16 calls, e.g. return tools.parallel({{id='a',args={}}, {id='b',args={}}}). Results follow input order. Check each for error.".to_owned();
-        if discoverable {
-            description.push_str(" search_tools can supply missing signatures.");
+        let mut description = "Run Lua. Inspect delegated tools with tools.search('keyword') or tools.describe('name'). Call by exact ID or name (ID wins): return tools.call('name', {key='value'}). Batch 1-16 calls in one array: return tools.parallel({{id='a',args={}}, {id='b',args={}}}). Check ordered results for errors. Guard optional fields with type(v)=='string' or type(v)=='table' before use. No pcall or JSON library.".to_owned();
+        if catalog.iter().any(|t| t["source"] == "oi") {
+            description.push_str(" Return only needed fields of r.structuredContent. For large text pass r.note_ref unchanged to read_note with grep if authorized.");
+        }
+        if discoverable || progressive {
+            description.push_str(
+                " Call search_tools separately at top level when offered, never via tools.call.",
+            );
         }
         if !members.is_empty() {
             description.push_str(&format!(" Available operations: {}", json!(members)));
@@ -464,6 +474,37 @@ fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Valu
     }
     tools
 }
+
+#[cfg(test)]
+#[test]
+fn lua_guidance_matches_the_advertised_call_boundary() {
+    let mut dir = vec![
+        json!({"id":"device_apps","source":"builtin","direct":true}),
+        json!({"id":"read_note","source":"builtin","direct":false}),
+    ];
+    for discovery in [false, true] {
+        if discovery {
+            dir.push(json!({"id":"app.check","source":"oi","direct":false}));
+        }
+        let functions = schemas(&dir, false);
+        let desc = functions
+            .iter()
+            .find(|t| t["function"]["name"] == "code_exec")
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            functions
+                .iter()
+                .any(|t| t["function"]["name"] == "device_uapps")
+        );
+        assert!(!desc.contains("device_apps") && !desc.contains("device_uapps"));
+        assert!(desc.contains("read_note") && desc.contains("tools.describe"));
+        assert!(desc.contains("tools.search") && desc.contains("type(v)"));
+        assert_eq!(desc.contains("search_tools"), discovery);
+    }
+}
+
 // If an executor is unavailable the model can still call host-native tools.
 // Do not broaden the OI directory or silently change an OI member's mode.
 fn executable_schemas(
@@ -686,7 +727,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     if !progress && let Some(pending) = run["pending_batch"].as_array() {
         for pair in pending {
             let call = app.db.get(owner, "tool_call", s(pair, "id")?)?;
-            resumed_refresh |= call["entry"] == "refresh";
+            resumed_refresh |= call["entry"] == "refresh" || call["tool_id"] == "device_apps";
             let result = tools::resume(app, w, &call).await?;
             if let Some(wait) = result.get("waiting_for") {
                 app.db.finish(w, "waiting", json!({"waiting_for":wait}))?;

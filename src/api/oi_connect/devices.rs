@@ -1,6 +1,7 @@
 //! Operator-only HTTP adapter. Invitations and their lifetime belong to OIS.
 //! The installer is public, immutable, and separate from short-lived invitations.
 use super::*;
+pub(crate) mod apps;
 use axum::response::{IntoResponse, Response as WebResponse};
 use std::{env, path::PathBuf};
 
@@ -74,14 +75,17 @@ fn windows_command(web: &Url, digest: &str, invite: &Value) -> String {
     )
 }
 
-pub(crate) async fn handle(
-    app: &App,
-    who: &Identity,
-    method: &str,
-    agent: &str,
-    rest: &[&str],
-    body: &Value,
-) -> ApiResult {
+struct Site {
+    internal: Url,
+    identity: String,
+    connection: String,
+    subject: String,
+}
+
+// Both enrollment and subsequent management are tied to the exact same
+// instance, owner, Agent and official plugin settings. No browser endpoint,
+// connection override or caller-supplied enrollment subject is accepted.
+async fn site(app: &App, who: &Identity, agent: &str) -> Result<Site, ApiError> {
     let internal = endpoint("LOOM_OI_LOCAL_URL")?;
     let identity = setting("LOOM_OI_LOCAL_INSTANCE_ID")?;
     let bound = connections(app, who)
@@ -98,6 +102,28 @@ pub(crate) async fn handle(
         .catalog
         .device_recipient(&who.owner, agent, &bound.key)
         .map_err(catalog_err)?;
+    Ok(Site {
+        internal,
+        identity,
+        connection: bound.key,
+        subject,
+    })
+}
+
+pub(crate) async fn handle(
+    app: &App,
+    who: &Identity,
+    method: &str,
+    agent: &str,
+    rest: &[&str],
+    body: &Value,
+) -> ApiResult {
+    let Site {
+        internal,
+        identity,
+        connection,
+        subject,
+    } = site(app, who, agent).await?;
     match (method, rest) {
         ("GET", [host]) => {
             let projects = app
@@ -105,9 +131,9 @@ pub(crate) async fn handle(
                 .workspaces_for(&who.owner, false, agent, false)
                 .map_err(catalog_err)?;
             for w in projects.as_array().into_iter().flatten() {
-                if w["instance"] == bound.key && w["host"] == *host {
+                if w["instance"] == connection && w["host"] == *host {
                     let selection =
-                        json!({"instance":bound.key,"workspace_ref":w["workspace_ref"]});
+                        json!({"instance":connection,"workspace_ref":w["workspace_ref"]});
                     let tools = app
                         .catalog
                         .tools_for_workspace(&who.owner, false, agent, &selection)
@@ -115,7 +141,7 @@ pub(crate) async fn handle(
                     if tools.as_array().is_some_and(|tools| {
                         tools.iter().any(|tool| {
                             let managed = &tool["binding"]["managed"];
-                            tool["instance"] == bound.key
+                            tool["instance"] == connection
                                 && managed["host"] == *host
                                 && managed["enrollment_subject"] == subject
                                 && managed["workspace_ref"] == w["workspace_ref"]

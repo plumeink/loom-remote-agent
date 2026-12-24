@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod agent_selection_tests;
 mod bundled;
+mod device_apps;
 mod home;
 pub(crate) mod host_tools;
 mod management;
@@ -116,6 +117,7 @@ fn builtin_limits() -> R<BTreeMap<String, BTreeSet<String>>> {
         if owner.trim().is_empty()
             || names.iter().any(|id| {
                 id != "set_wakeup"
+                    && id != device_apps::NAME
                     && ![DAILY, AUTHOR, SELF, SETTINGS, crate::store::matter::NAMES]
                         .iter()
                         .any(|set| set.contains(&id.as_str()))
@@ -146,7 +148,7 @@ fn builtin(name: &str) -> Value {
     if name == "read_note" {
         return json!({
             "id":name, "source":"builtin", "direct":false, "requires_approval":false, "revision":"2",
-            "description":"Read a Note when its preview lacks needed details. Page (100 lines, 8 KiB), grep a literal (case-sensitive, 10 matches), or select lines through end_line inclusive. Continue with only note_ref and next_cursor as cursor. full=true requests the entire Note.",
+            "description":"Copy note_ref exactly. Default: body string (100 lines, 8 KiB). For large JSON prefer grep: literal matches[].snippet, not body. Continue with only note_ref and cursor=next_cursor. Use full=true alone or end_line with optional start_line. If over_budget, body is null: page or grep.",
             "input_schema":{"type":"object","required":["note_ref"],"additionalProperties":false,
                 "properties":{
                     "note_ref":{"type":"string"},
@@ -155,7 +157,7 @@ fn builtin(name: &str) -> Value {
                     "limit":{"type":"integer","minimum":1,"description":"Maximum lines or grep matches in a page."},
                     "grep":{"type":"string","minLength":1},
                     "cursor":{"type":"string","minLength":1},
-                    "full":{"type":"boolean"}
+                    "full":{"type":"boolean","description":"Use alone with note_ref. Omit for limit, grep, ranges or cursor."}
                 }}
         });
     }
@@ -190,9 +192,13 @@ fn builtin(name: &str) -> Value {
         .collect();
     let description = match name {
         "sessions.history" => "Recover earlier messages missing from the current session context.",
-        "events.search" => "List events delivered to this agent's inbox. Requires scope='current_agent_inbox'.",
+        "events.search" => {
+            "List events delivered to this agent's inbox. Requires scope='current_agent_inbox'."
+        }
         "write_note" => "Save a session Note for later reference. Provide description and body.",
-        "search_notes" => "Find session Note references by description. keyword matches literal, case-sensitive text.",
+        "search_notes" => {
+            "Find session Note references by description. keyword matches literal, case-sensitive text."
+        }
         _ => name,
     };
     json!({"id":name,"description":description,"input_schema":{"type":"object","properties":props},"direct":false,"source":"builtin","requires_approval":false,"revision":"1"})
@@ -447,6 +453,7 @@ impl Catalog {
         if a.get("refresh_context").is_some() || a.get("context_refresh").is_some() {
             return Err("invalid: refresh_context is a PATCH option, not an Agent field".into());
         }
+        device_apps::validate(&a["grants"])?;
         if let Some(hosts) = a["grants"].get("service_hosts") {
             for (set, names) in hosts
                 .as_object()
@@ -498,6 +505,7 @@ impl Catalog {
         let mut sets = Toolsets::new();
         let mut automatic = BTreeSet::new();
         let mut managed_access = BTreeMap::new();
+        let mut device_access = BTreeMap::new();
         let grants = &a["grants"];
         let workspace_enabled = !matches!(scope, OiScope::Exclude) && self.workspace_enabled();
         // A wakeup may start a billable Run after this one ends. Daily tools
@@ -537,7 +545,8 @@ impl Catalog {
             sets.insert(set.to_owned(), members);
         }
         for src in self.all("tool")? {
-            if src["id"] == "set_wakeup"
+            if src["id"] == device_apps::NAME
+                || src["id"] == "set_wakeup"
                 || src["id"]
                     .as_str()
                     .is_some_and(|n| crate::store::matter::NAMES.contains(&n))
@@ -585,6 +594,23 @@ impl Catalog {
                 && (!workspace_enabled || !self.management_allowed(string(&src, "instance")?, a)?)
             {
                 continue;
+            }
+            // An operator-approved application is an ordinary selectable Service,
+            // with a hard ceiling on its recipient. A toolset grant cannot bypass
+            // the enrollment, even after an Agent or a connection is changed.
+            if src["source"] == "oi" && src["binding"]["device_app"].is_object() {
+                let instance = string(&src, "instance")?;
+                let expected = device_access
+                    .entry(instance.to_owned())
+                    .or_insert_with(|| self.device_app_subject(a, instance));
+                if !expected
+                    .as_ref()
+                    .is_some_and(|subject| src["binding"]["device_app"]["subject"] == *subject)
+                {
+                    continue;
+                }
+                automatic.insert(name.to_owned());
+                permitted = true;
             }
             if src["source"] == "oi" && src["binding"]["managed"].is_object() {
                 // A managed member is never an ordinary Service tool, even when
@@ -651,6 +677,10 @@ impl Catalog {
             }
         }
         self.host_tools.add_authorized(a, &mut tools)?;
+        if let Some(tool) = device_apps::descriptor(&a["grants"]) {
+            tools.insert(device_apps::NAME.into(), tool);
+            automatic.insert(device_apps::NAME.into());
+        }
         // This is a per-owner ceiling, never an additive grant. Apply it to
         // discovery, implicit self tools, toolsets and live reauthorization.
         if let Some(limit) = a["owner"].as_str().and_then(|o| self.builtin_limits.get(o)) {

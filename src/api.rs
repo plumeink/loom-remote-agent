@@ -248,7 +248,7 @@ async fn handle(
             StatusCode::OK
         };
     let mut out = (status, Json(response)).into_response();
-    if let ["agents", _, "device-invitations", ..] = parts.as_slice() {
+    if let ["agents", _, "device-invitations" | "device-apps", ..] = parts.as_slice() {
         out.headers_mut()
             .insert("cache-control", "no-store".parse().unwrap());
     }
@@ -268,6 +268,12 @@ async fn route(
     // Another process sharing this HOME may have changed the routes since
     // the last request; agent and Run validation read the refreshed catalog.
     app.refresh_model_routes()?;
+    if let ["agents", agent, "device-apps", rest @ ..] = p {
+        if !who.admin {
+            return Err(deny());
+        }
+        return oi_connect::devices::apps::handle(app, who, method, agent, rest, &body).await;
+    }
     if let ["agents", agent, "device-invitations", rest @ ..] = p {
         if !who.admin {
             return Err(deny());

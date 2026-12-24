@@ -3,7 +3,7 @@ use loom_core::db::TransactionBehavior;
 
 const WEBUI_MANIFEST: &str = include_str!("bundled/webui/plugin.yaml");
 const WEBUI_ENTRYPOINT: &str = include_str!("bundled/webui/plugin.lua");
-const WEBUI_VERSION: &str = "1.15.0";
+const WEBUI_VERSION: &str = "1.16.0";
 
 enum WebuiState {
     Disabled,
@@ -69,6 +69,16 @@ const WEBUI_ASSETS: &[WebAsset] = &[
         "workspaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("bundled/webui/workspaces.js"),
+    ),
+    (
+        "device-apps.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("bundled/webui/device-apps.js"),
+    ),
+    (
+        "device-apps.css",
+        "text/css; charset=utf-8",
+        include_bytes!("bundled/webui/device-apps.css"),
     ),
     (
         "index.html",

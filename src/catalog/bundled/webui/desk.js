@@ -13,6 +13,8 @@ window.createLoomDesk = function createLoomDesk(client) {
     plugins: '插件',
     oi: 'OI 连接',
     routes: '模型路由',
+    discover: '发现应用',
+    devices: '我的设备',
     workspaces: '设备与工作区',
     tools: '工具目录',
     sets: '工具集',
@@ -28,7 +30,9 @@ window.createLoomDesk = function createLoomDesk(client) {
     reply: '回复',
     agentTool: 'Agent 工具',
   };
-  const adminSections = new Set(['plugins', 'oi', 'routes', 'workspaces', 'sets', 'connections']);
+  const adminSections = new Set([
+    'plugins', 'oi', 'routes', 'workspaces', 'discover', 'devices', 'sets', 'connections',
+  ]);
   const detailSections = new Set(['session', 'agentTool', 'modelcall', 'toolcall', 'eventDelivery', 'reply']);
   let identity = null;
   let paths = {};
@@ -203,7 +207,8 @@ window.createLoomDesk = function createLoomDesk(client) {
     const groups = [
       ['', ['overview', 'chat']],
       ['运行观察', ['runs', 'events', 'dispatches']],
-      ['资源管理', ['agents', 'workspaces', 'routes', 'tools', 'plugins', 'oi', 'host']],
+      ['资源管理', ['agents', 'routes', 'tools', 'plugins', 'host']],
+      ...(id?.admin ? [['Loom OI', ['discover', 'devices', 'workspaces', 'oi']]] : []),
     ];
     for (const [name, sections] of groups) {
       const group = node('div', 'console-nav-group');
@@ -1065,6 +1070,11 @@ window.createLoomDesk = function createLoomDesk(client) {
         cards.append(card);
         continue;
       }
+      if (service.kind === 'device-app') {
+        card.append(node('p', 'oi-notice', '设备应用仅供获授权的 Agent 使用，请在「我的设备」管理。'));
+        cards.append(card);
+        continue;
+      }
       if (service.kind && service.kind !== 'ordinary') {
         card.append(node('p', 'oi-notice', '此服务的用途声明无法识别，已暂停使用。'));
         cards.append(card);
@@ -1113,7 +1123,8 @@ window.createLoomDesk = function createLoomDesk(client) {
     scanResult.setAttribute('role', 'status');
     const legacy = node('details', 'oi-advanced');
     legacy.append(node('summary', '', '兼容旧版 OIS'), button('使用旧版目录连接', () => oiSettings()));
-    const connectionControls = controls(button('连接 Loom OI', oiSetup, 'desk-button primary'), scan);
+    const connectionControls = controls(button('连接 Loom OI', oiSetup, 'desk-button primary'), scan,
+      link('发现应用', 'discover'), link('我的设备', 'devices'));
     if (items.length === 1) {
       const instance = items[0];
       const [settings, discovery, agents] = await Promise.all([
@@ -2247,8 +2258,13 @@ window.createLoomDesk = function createLoomDesk(client) {
     client, activeRead, open, button, edit, field, link, controls, data,
     getActor: () => identity, requestFor, rev,
   });
+  const deviceApps = window.createLoomDeviceApps({
+    client, node, button, open, link, edit, field, controls, facts, editor, getActor: () => identity,
+  });
   const views = {
     overview: overviewView,
+    discover: deviceApps.discover,
+    devices: deviceApps.devices,
     sessions: sessionsView,
     oi: oiView,
     workspaces: workspaceViews.manage,

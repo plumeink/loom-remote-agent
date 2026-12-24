@@ -65,7 +65,7 @@ pub(in crate::engine) fn model_result(error: &Value) -> Value {
     };
     let hint = match code {
         "TOOL_NOT_IN_DIRECTORY" => {
-            "This tool is absent from the current directory. Check search_tools and the Session's unselected_toolsets. If needed, reselect the Session services and start a new Run.".into()
+            "Tool unavailable in this directory. In Lua use tools.search('keyword') or tools.describe('name'). Call search_tools only at top level if offered. Check the Session's unselected_toolsets if needed.".into()
         }
         "INVALID_ARGUMENT" | "INVALID_ARGUMENTS" => range(message).unwrap_or_else(|| {
             "Check parameter names, types and limits against the tool schema.".into()
@@ -80,7 +80,17 @@ pub(in crate::engine) fn model_result(error: &Value) -> Value {
             "FORBIDDEN. Verify the delegated tool name and permissions before retrying.".into()
         }
         "PROGRAM_ERROR" if message.contains("(global 'pcall')") => {
-            "pcall is unavailable. Use tools.parallel and check each result for an error.".into()
+            "pcall is unavailable. Check type(v) before indexing. Use tools.parallel for independent calls and inspect each result for errors.".into()
+        }
+        "PROGRAM_ERROR" if message.contains("(global 'json')") => {
+            "No Lua JSON library. Return structured values directly or search text with string.find(text, literal, 1, true).".into()
+        }
+        "PROGRAM_ERROR"
+            if ["nil value", "nil)", "userdata", "got nil", "got null"]
+                .iter()
+                .any(|kind| message.contains(*kind)) =>
+        {
+            "Check the tool result for error and inspect its fields. Use type(v)=='string' before string operations or type(v)=='table' before indexing. JSON null can be truthy.".into()
         }
         "PROGRAM_ERROR" => "Lua execution failed. Check the program and tool arguments.".into(),
         "BINDING_CHANGED" => "Refresh tools and verify the current name and parameters.".into(),
@@ -92,6 +102,31 @@ pub(in crate::engine) fn model_result(error: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lua_recovery_hints_describe_the_sandbox_without_exposing_values() {
+        for (message, hint) in [
+            ("attempt to index a nil value", "type(v)"),
+            ("attempt to index a userdata value", "type(v)"),
+            ("string expected, got nil", "type(v)"),
+            (
+                "attempt to call a nil value (global 'pcall')",
+                "pcall is unavailable",
+            ),
+            (
+                "attempt to index a nil value (global 'json')",
+                "No Lua JSON library",
+            ),
+            ("request failed: \"TOOL_NOT_IN_DIRECTORY\"", "tools.search"),
+        ] {
+            let value = model_result(&json!({
+                "code":"PROGRAM_ERROR","message":format!("{message}\nstack traceback: private")
+            }));
+            let guidance = value["error"]["message"].as_str().unwrap();
+            assert!(guidance.contains(hint));
+            assert!(!guidance.contains("private"));
+        }
+    }
 
     #[test]
     fn distinguishes_directory_misses_from_permission_failures() {
