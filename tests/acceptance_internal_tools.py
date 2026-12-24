@@ -250,7 +250,7 @@ class InternalTools(unittest.TestCase):
         peer, base, env = self.start_peer()
         actions = FILES + SHELL + SKILLS
         peer.instances = {ref: actions for ref in ("project-one", "project-two")}
-        peer.instances["docs"] = ["lookup"]
+        peer.instances["docs"] = ["lookup", "publish", "archive"]
         with Instance(env) as app:
             key, admin = self.connection(app)
             choices = self.choices(admin, "both")
@@ -301,6 +301,11 @@ class InternalTools(unittest.TestCase):
             found, = invoke(sessions[1], "search_tools", {"query":"docs_lookup"})
             self.assertEqual(found["result"]["items"][0]["name"], "docs_lookup")
             self.assertNotIn(key + ".docs.lookup", str(found["result"]))
+            batch, = invoke(sessions[1], "search_tools", {"query": "docs lookup publish archive"})
+            self.assertTrue(batch["result"]["related"])
+            self.assertEqual({i["name"] for i in batch["result"]["items"]},
+                             {"docs_lookup", "docs_publish", "docs_archive"})
+            self.assertTrue(all(not i["direct"] for i in batch["result"]["items"]))
             self.assertEqual(len(peer.calls), before)
             entered, release = threading.Event(), threading.Event()
             peer.model_gate = (entered, release)

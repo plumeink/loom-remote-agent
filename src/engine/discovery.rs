@@ -1,6 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+mod ranking;
 
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 20;
@@ -214,7 +215,7 @@ pub(super) fn host_schema(directory: &[Value]) -> Value {
     let mut f = schema();
     let provider = &mut f["function"];
     let mut description = format!(
-        "顶层工具，按组名、关键词或单个操作名搜索，空格表示同时匹配。翻页用 next_offset。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。结果只表示可用性，无需重复查同一页。可用组 {}",
+        "顶层工具。多步任务先用一个组名或 App 名查一次，避免并行改写同一查询。也可按操作名或关键词查。related=true 表示同组相关项，需核对签名。翻页用 next_offset。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。可用组 {}",
         json!(groups)
     );
     if directory.iter().any(|t| t["source"] == "oi") {
@@ -394,7 +395,7 @@ pub(super) fn refresh_schema() -> Value {
 pub(super) fn schema() -> Value {
     function(
         "search_tools",
-        "Call outside Lua. Query 'environment' for selected targets, or search by operation, keyword, host, workspace or target. All query words must match. Use next_offset for the next page. Call non-direct results via code_exec when available.",
+        "Call outside Lua. For multi-step tasks, search once by app or group name. Avoid parallel rephrasings. Or query an operation, keyword, host, workspace, target, or 'environment' for selected targets. Check signatures for related=true suggestions. Page with next_offset. Call non-direct results via code_exec when available.",
         json!({
             "type":"object",
             "properties":{
@@ -475,7 +476,6 @@ pub(super) fn search_page(
         .iter()
         .filter_map(|tool| Some((tool["id"].as_str()?, tool)))
         .collect();
-    let terms: Vec<_> = query.split_whitespace().collect();
     let available: Vec<_> = directory
         .iter()
         .filter(|tool| {
@@ -503,62 +503,18 @@ pub(super) fn search_page(
         })
         .collect();
     let mut hits = Vec::new();
+    let mut related = false;
     if query == "environment" {
-        for item in environment(available) {
-            hits.push(((false, false, false), item["target"].to_string(), item));
-        }
+        hits = environment(available);
     } else {
         let mut counts = HashMap::new();
         for t in directory.iter().filter(|t| t["target"].is_string()) {
             *counts.entry(&t["model_name"]).or_insert(0usize) += 1;
         }
-        for family in routing::groups(available) {
-            let mut best = None;
-            for tool in &family.members {
-                let mut fields = family.name.to_lowercase();
-                for f in [
-                    "id",
-                    "toolset",
-                    "description",
-                    "target",
-                    "host_name",
-                    "host_os",
-                ] {
-                    if let Some(v) = tool[f].as_str() {
-                        fields.push(' ');
-                        fields.push_str(&v.to_lowercase());
-                    }
-                }
-                if let Some(w) = workspace_entry(tool) {
-                    fields.push_str(" workspace ");
-                    fields.push_str(&w.to_string().to_lowercase());
-                }
-                if let Some(host) = tool["binding"]["host"].as_str() {
-                    fields.push(' ');
-                    fields.push_str(&host.to_lowercase());
-                }
-                let topic = tool["toolset_description"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if !terms
-                    .iter()
-                    .all(|t| fields.contains(t) || topic.contains(t))
-                {
-                    continue;
-                }
-                let score = (
-                    !family.name.eq_ignore_ascii_case(&query),
-                    !terms.iter().all(|term| fields.contains(term)),
-                    !(tool["binding"]["workspace"].is_object() && discovery_action(tool)),
-                );
-                if best.is_none_or(|(v, _)| score < v) {
-                    best = Some((score, *tool));
-                }
-            }
-            let Some((score, tool)) = best else {
-                continue;
-            };
+        let groups = routing::groups(available);
+        let (ranked, partial) = ranking::rank(&groups, &query, directory);
+        related = partial;
+        for (family, tool) in ranked {
             let name = &family.name;
             let item = if progressive && deferred(tool) {
                 json!({"name":name,"toolset":tool["toolset"],"direct":true,
@@ -577,16 +533,19 @@ pub(super) fn search_page(
                 }
                 item
             };
-            hits.push((score, name.clone(), item));
+            hits.push(item);
         }
     }
-    hits.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let total = hits.len();
-    let candidates = hits
-        .into_iter()
-        .skip(search.offset)
-        .take(search.limit)
-        .map(|(_, _, v)| v);
+    let candidates = hits.into_iter().skip(search.offset).take(search.limit);
+    let page = |items: Vec<Value>, next: usize| {
+        let more = next < total;
+        let mut result = json!({"items":items,"has_more":more,"next_offset":more.then_some(next)});
+        if related {
+            result["related"] = true.into();
+        }
+        result
+    };
     // Stop at a complete signature, never halfway through a schema. A single
     // oversized item still advances by one and is available in full as a Note.
     let mut items = Vec::new();
@@ -594,9 +553,7 @@ pub(super) fn search_page(
     let mut wire = 0;
     for item in candidates {
         let next = search.offset + items.len() + 1;
-        let more = next < total;
-        let envelope =
-            json!({"items":[],"has_more":more,"next_offset":more.then_some(next)}).to_string();
+        let envelope = page(vec![], next).to_string();
         let text = item.to_string();
         let comma = usize::from(!items.is_empty());
         raw += text.len() + comma;
@@ -610,13 +567,140 @@ pub(super) fn search_page(
         items.push(item);
     }
     let next = search.offset + items.len();
-    let more = next < total;
-    Ok(json!({"items":items,"has_more":more,"next_offset":more.then_some(next)}))
+    Ok(page(items, next))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_actions_stay_within_a_live_scope_and_preserve_all_routes() {
+        let action = |host: &str, operation: &str| {
+            let mut t = tool(
+                &format!("{host}.music.{operation}"),
+                &format!("music_{operation}"),
+                false,
+            );
+            t["host_name"] = json!(host);
+            t["target"] = json!(format!("{host}/music"));
+            t["toolset"] = json!(format!("{host}.music"));
+            t["binding"] = json!({"package":"music"});
+            t["description"] = json!(match operation {
+                "record" => "录制一段音频",
+                "export" => "导出为指定格式",
+                _ => "暂停",
+            });
+            t
+        };
+        let dir = vec![
+            action("desk", "record"),
+            action("desk", "export"),
+            action("desk", "pause"),
+            action("lab", "record"),
+        ];
+        let find = |live: &[Value], q: &str| search(&dir, live, &json!({"query":q})).unwrap();
+        let page = find(&dir, "music desk record export file");
+        assert_eq!(page["related"], true);
+        let names = |v: &Value| {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&page),
+            ["music_export", "music_record", "music_pause"]
+        );
+        let params = &page["items"][1]["parameters"];
+        assert_eq!(
+            params["properties"]["target"]["enum"],
+            json!(["desk/music", "lab/music"])
+        );
+        assert!(
+            params["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("target"))
+        );
+        assert_eq!(
+            find(&dir, "录制 导出 音频 文件")["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for q in [
+            "lab record export",
+            "lab/music record export",
+            "absent/music record export",
+            "music impossible",
+            "record record unknown",
+            "music missing export",
+        ] {
+            assert_eq!(find(&dir, q)["items"], json!([]), "{q}");
+        }
+        let narrowed = search(
+            &dir,
+            &dir,
+            &json!({"query":"record export","toolset":"lab.music"}),
+        )
+        .unwrap();
+        assert_eq!(narrowed["items"], json!([]));
+        assert_eq!(find(&dir[..3], "lab record export")["items"], json!([]));
+        let mut revoked = dir.clone();
+        revoked[0]["revision"] = json!("2");
+        assert_eq!(find(&revoked, "record export")["items"], json!([]));
+        assert_eq!(
+            find(&dir, "music export")["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(find(&dir, "music export").get("related").is_none());
+        let page2 = search_page(
+            &dir,
+            &dir,
+            &json!({"query":"music desk record export file","offset":1}),
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(page2["related"], true);
+        assert_eq!(page2["next_offset"], 2);
+        assert_eq!(page2["items"][0], page["items"][1]);
+    }
+
+    #[test]
+    fn related_host_operations_must_share_a_group() {
+        let mut dir: Vec<_> = ["reserve", "cancel", "list", "delete"]
+            .iter()
+            .map(|op| {
+                json!({
+                    "id":format!("calendar.{op}"), "toolset":"calendar", "deferred":true,
+                    "source":"host","direct":true,"description":"Manage reservations"
+                })
+            })
+            .collect();
+        dir[3]["toolset"] = json!("private");
+        let page = search(&dir, &dir, &json!({"query":"reserve cancel dates"})).unwrap();
+        assert_eq!(page["related"], true);
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert!(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["available"] == "next_request")
+        );
+        assert_eq!(
+            search(&dir, &dir, &json!({"query":"reserve delete"})).unwrap()["items"],
+            json!([])
+        );
+    }
 
     #[test]
     fn only_an_unchanged_still_visible_page_is_repeated() {

@@ -243,6 +243,12 @@ RA 解析目标时用 `TARGET_REQUIRED` 提示必填项缺失，用 `INVALID_TAR
 
 ### 查询工具
 
+多步任务优先用一个 App 名或工具组名查一次，避免同时提交多种改写。先查能同时匹配全部词的单项操作。若有匹配，翻页只在这些结果中进行。`environment` 保留独立的目标目录语义。
+
+若多词查询没有完整匹配，只在授权复核后的同一目标、同一工具组内寻找相关操作。明确的目标路径和可辨认的主机、系统、App 与组名用于限定范围。剩余关键词须在操作名和说明中至少命中两个不同词，且至少两个操作有命中。按组覆盖的词数、操作命中词数降序排列，同分按公开名称排序。明确点名 App 或组时，组内其他操作可排在后面。该页带 `related:true`，模型仍需读签名判断操作是否适用。例如查询 `calendar reserve cancel` 可以同时发现预订、取消两个操作。仅命中设备名不会产生候选。
+
+相关结果沿用同一套授权、目录、参数和分页预算。跨目标的同名操作仍给出完整获准的 `target` 枚举。搜索不代选目标，也不改变执行权限。
+
 `search_tools({query?, toolset?, limit?, offset?})` 至少提供 `query` 或 `toolset`。普通查询默认每页 5 项，最多 20 项，[宿主工具分组模式](contracts.md#host-tools)另有限制。按返回的 `next_offset` 继续翻页。用 `search_tools({"query":"read_file"})` 查询时，OI 结果按操作名分组，返回 `name`、`description`、`parameters` 和 `direct`。多个目标从 `parameters.properties.target.enum` 选取。单个工作区可另有 `workspace` 供复核。[环境查询](#environment)用于辨认目标，搜索本身不会执行业务操作。Lua 只看见本次委托范围内的工具，`tools.parallel` 中每项都要独立指定所需的目标并通过复核。
 
 在[目标架构](../architecture/oi-integration.md#code-mode)中，`code_exec` 保留模型原生入口。其绑定独立于工作区的 11 个标准成员，不能递归调用自身。执行器不可用时标明原因，保留可用的直接入口，不把仅限 Code Mode 的工具提升为 `direct`。另行获授的程序管理 Action 与其他实例操作一样按需搜索。发布后的程序同样适用来源去重和版本规则，比较执行范围时须包含程序身份、修订和依赖绑定。

@@ -45,7 +45,7 @@
 
 对低频工具可在定义中加 `"deferred":true,"toolset":"notes","toolset_description":"阅读与整理笔记"`。同一 Agent 获准的这类工具至多三项时直接展示全部签名。超过三项时，首轮默认展示常用工具和 `search_tools` 中的分组说明。分组模式下 `query` 必填。用 `{"query":"notes"}` 精确选择该组，或用 `{"query":"笔记"}` 跨组查找关键词，可用 `toolset` 限定搜索范围。默认及上限均为每页八项，使用 `offset` 翻页。普通 OI 未开启分组时默认每页五项。返回的宿主成员标明 `direct:true, available:"next_request"`，下一次模型请求即可按返回的 `name` 调用原函数。一个 Run 最多保留最近查出的八个延迟签名，下一 Run 重新开始。
 
-模型在顶层调用 `search_tools`，一次查询一个操作，多个词须同时命中。每页还受存储阈值和本批工具结果的传输预算限制。按返回的 `next_offset` 翻页，可避免跳过未交付的签名。单个签名已超限时仍完整保存为 Note。Lua 里用 `tools.search('关键词')`、`tools.describe('名称')` 查看获准的委派目录。目录不包含顶层搜索、刷新和设备安装入口。
+模型在顶层调用 `search_tools`。多步任务优先按 App 名或组名查询一次。若没有单个操作同时命中全部词，可返回[同组相关操作](oi-http-workspaces.md#查询工具)，标记为 `related:true`。模型应核对签名和调用目标。每页还受存储阈值和本批工具结果的传输预算限制。按返回的 `next_offset` 翻页，可避免跳过未交付的签名。单个签名已超限时仍完整保存为 Note。Lua 里用 `tools.search('关键词')`、`tools.describe('名称')` 查看获准的委派目录。目录不包含顶层搜索、刷新和设备安装入口。
 
 当用户明确写出一个工具 ID 时，宿主核对发言人、原话和工具用途后，可在事件的 `host_context.discovery_hint` 中填入该 ID。例如 One 只为本人点名的只读工具提名，用户写“用 obsidian.search_notes 查一次”，首轮即可带上该工具的签名。RA 只接受 Run 首轮单条 `source=user` 输入，要求 `content` 为不超过 16 KiB 的文本，若有对象型 `payload` 则其 `text` 须与原话相同。原话中须唯一完整命中本轮目录里的该 ID，且工具来自宿主、可直接调用、已设为延迟展示并通过当前授权复核。显式提到 `search_tools`、分支、转交、合流、进度或收尾请求均不走此路径。历史消息、工具回执与宿主补充材料不参与匹配。
 
