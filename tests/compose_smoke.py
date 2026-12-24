@@ -111,9 +111,11 @@ def check_both_hosts():
         )
         >= 2
     ), list(managers)
+    available = api("agents/assistant/workspaces")
+    targets = {p["alias"]: p["target"] for p in available}
     projects = {
         p["alias"]: {k: p[k] for k in ("instance", "workspace_ref")}
-        for p in api("agents/assistant/workspaces")
+        for p in available
     }
     assert {"local", "windows"} <= projects.keys(), list(projects)
     sid = api(
@@ -127,20 +129,21 @@ def check_both_hosts():
     filename = f"mixed-{proof}.txt"
     args = {"path": filename}
     steps = [
-        ("local_exec_command", {"cmd": f"printf linux-{proof} > {filename}"}),
+        ("exec_command", {"target": targets["local"], "cmd": f"printf linux-{proof} > {filename}"}),
         (
-            "windows_exec_command",
+            "exec_command",
             {
+                "target": targets["windows"],
                 "cmd": f"[IO.File]::WriteAllText((Join-Path $PWD '{filename}'), 'win-{proof}')"
             },
         ),
-        ("windows_read_file", args),
-        ("local_read_file", args),
-        ("search_tools", {"query": "windows_read_file"}),
+        ("read_file", {**args, "target": targets["windows"]}),
+        ("read_file", {**args, "target": targets["local"]}),
+        ("search_tools", {"query": "read_file"}),
         (
             "code_exec",
             {
-                "code": "return tools.call('windows_read_file',{path='"
+                "code": "return tools.call('read_file',{target=" + json.dumps(targets["windows"]) + ",path='"
                 + filename
                 + "'}).structuredContent.text"
             },
@@ -155,16 +158,16 @@ def check_both_hosts():
     )
     assert len({x["tool_id"] for x in reads}) == 2
     search = next(x for x in calls if x["tool_id"] == "search_tools")
-    assert "windows_read_file" in str(search["result"])
+    assert targets["windows"] in str(search["result"])
     code = next(x for x in calls if x["tool_id"] == "code_exec")
     assert "win-" + proof in str(code["result"])
     api("sessions/" + sid, {"workspaces": [projects["local"]]}, method="PATCH")
     current = invoke(
         sid,
         "steps",
-        [("search_tools", {"query": "windows_read_file"}), ("local_read_file", args)],
+        [("search_tools", {"query": "read_file"}), ("read_file", {**args, "target": targets["local"]})],
     )
-    assert "windows_read_file" not in str(
+    assert targets["windows"] not in str(
         next(x for x in current if x["tool_id"] == "search_tools")["result"]
     )
     assert "linux-" + proof in str(current)
@@ -199,16 +202,16 @@ if __name__ == "__main__":
         proof = uuid.uuid4().hex
         filename = f"compose-{proof}.txt"
         written = invoke(
-            sid, "local_exec_command", {"cmd": f"printf {proof} > {filename}"}
+            sid, "exec_command", {"cmd": f"printf {proof} > {filename}"}
         )
         assert written[-1]["result"]["structuredContent"]["exit_code"] == 0
-        direct = invoke(sid, "local_read_file", {"path": filename})
+        direct = invoke(sid, "read_file", {"path": filename})
         assert direct[-1]["result"]["structuredContent"]["text"] == proof
         delegated = invoke(
             sid,
             "code_exec",
             {
-                "code": "return tools.call('local_read_file',{path='"
+                "code": "return tools.call('read_file',{path='"
                 + filename
                 + "'}).structuredContent.text"
             },

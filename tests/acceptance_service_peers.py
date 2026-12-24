@@ -239,7 +239,7 @@ class ServicePeers(unittest.TestCase):
                 self.fail(self.ra.api("GET", "runs/" + run)["status"])
 
         # Check the durable commands before Redis delivery. No real Host needed.
-        dispatch("dev_read_file", {})
+        dispatch("read_file", {})
         dispatch("code_exec", {"code": "return true"})
         with closing(sqlite3.connect(self.ra.home / "state" / "loom.db")) as db:
             commands = {
@@ -254,6 +254,6 @@ class ServicePeers(unittest.TestCase):
                 if json.loads(raw)["payload"]["service"] == "executor"
             )
         names = {m["name"] for m in program["payload"]["tools"]}
-        self.assertIn("dev_read_file", names)
-        self.assertIn("notes_read_file", names)
-        self.assertNotIn("manage_read_file", names)
+        self.assertIn("read_file", names)
+        self.assertIn("reader_notes_read_file", names)
+        self.assertNotIn("manager_manage_read_file", names)

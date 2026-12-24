@@ -180,7 +180,7 @@ pub(super) async fn execute(
             issues.push(issue("INVALID_SKILL_DESCRIPTOR"));
         }
         let mut page = json!({"instance":project["instance"],"workspace_ref":project["workspace_ref"],
-            "list_tool":tool["model_name"],"items":rows});
+            "target":tool["target"],"list_tool":tool["model_name"],"items":rows});
         // Opaque references belong to the issuing Skills instance.
         if let Some(reader) = action(tools, project, "read_skill").filter(authorized)
             && reader["binding"]["service"] == tool["binding"]["service"]

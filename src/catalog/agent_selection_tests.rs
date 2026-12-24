@@ -95,7 +95,7 @@ fn oi_fixture() -> (tempfile::TempDir, Catalog) {
         for action in ["read", "write"] {
             let key = format!("{set}.{action}");
             let tool = json!({"source":"oi","id":key,"toolset":set,"instance":"office","settings_revision":settings["revision"],
-                "binding":{"service":service,"member":action,"manager":service=="manage"}});
+                "binding":{"service":service,"member":action,"source":{"action":action,"app":service,"channel":"desk"},"manager":service=="manage"}});
             c.save("tool", &key, tool, None, None).unwrap();
             members.push(key);
         }

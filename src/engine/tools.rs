@@ -12,69 +12,44 @@ use crate::context::NoteReadOptions;
 #[path = "../../tests/fixtures/old_executor.rs"]
 mod old_executor;
 
-pub fn wire_name(id: &str) -> String {
-    // Preserve ordinary function names. Escape dots and underscores separately to avoid collisions.
-    id.replace('_', "_u").replace('.', "_d").replace('-', "_h")
-}
-pub(crate) fn model_name(tool: &Value, id: &str) -> String {
-    if tool["source"] == "oi" {
-        let name = tool["model_name"].as_str().unwrap_or(id);
-        // Existing catalogs may predate the host control marker.
-        if name != "session_control" {
-            return name.to_string();
+pub(crate) fn wire_name(id: &str) -> String {
+    let mut name = String::with_capacity(id.len());
+    let mut boundary = false;
+    for c in id.bytes() {
+        if c.is_ascii_alphanumeric() {
+            if boundary && !name.is_empty() {
+                name.push('_');
+            }
+            name.push(c.to_ascii_lowercase() as char);
+            boundary = false;
+        } else {
+            boundary = true;
         }
+    }
+    name
+}
+
+pub(crate) fn model_name(tool: &Value, id: &str) -> String {
+    if tool["source"] == "oi"
+        && let Some(name) = tool["model_name"].as_str()
+    {
+        return name.to_owned();
     }
     wire_name(id)
 }
 
-fn native_tool_id<'a>(dir: &'a [Value], name: &str) -> Option<&'a str> {
-    dir.iter()
-        .filter(|tool| tool["direct"] == true)
-        .find_map(|tool| {
-            let id = tool["id"].as_str()?;
-            (model_name(tool, id) == name).then_some(id)
-        })
-}
-
-// Use the actual accepted request on both fresh execution and replay. The
-// full tool directory includes hidden tools and is not proof of disclosure.
+// Resolve only a spelling actually offered on this model turn.
 pub(super) struct Offer<'a> {
     pub directory: &'a [Value],
     pub schemas: &'a Value,
 }
 
-impl<'a> Offer<'a> {
+impl Offer<'_> {
     fn contains(&self, name: &str) -> bool {
         self.schemas
             .as_array()
             .is_some_and(|items| items.iter().any(|s| s["function"]["name"] == name))
     }
-
-    fn native_id(&self, name: &str) -> Option<&'a str> {
-        let id = native_tool_id(self.directory, name)?;
-        let hidden = self
-            .directory
-            .iter()
-            .any(|t| t["id"] == id && discovery::deferred(t));
-        (!hidden || self.contains(name)).then_some(id)
-    }
-}
-
-fn program_tool_id<'a>(dir: &'a [Value], name: &str) -> Option<&'a str> {
-    let members = dir
-        .iter()
-        .filter(|t| !crate::catalog::Catalog::direct_only(t));
-    members
-        .clone()
-        .find_map(|tool| tool["id"].as_str().filter(|id| *id == name))
-        .or_else(|| {
-            members
-                .filter(|tool| tool["direct"] == true || tool["source"] == "oi")
-                .find_map(|tool| {
-                    let id = tool["id"].as_str()?;
-                    (model_name(tool, id) == name).then_some(id)
-                })
-        })
 }
 
 fn result_of(call: &Value) -> Value {
@@ -184,34 +159,34 @@ pub(super) async fn top(
 ) -> Result<(String, Value)> {
     let dir = offer.directory;
     let discoverable = || w.run["refresh_base_call_id"].is_string() || discovery::enabled(dir);
+    let mut args = args;
+    let mut rejected = None;
     let (id, kind) = match name {
         "search_tools" if discoverable() && offer.contains(name) => (name, "discovery"),
-        "search_tools" => ("", "direct"),
-        "refresh_context"
-            if w.run["refresh_base_call_id"].is_string() || discovery::refreshable(dir) =>
-        {
-            (name, "refresh")
-        }
-        "code_exec" => ("code_exec", "code"),
-        _ => {
-            let native = offer.native_id(name).or_else(|| {
-                if matches!(
-                    app.db
-                        .executor(w.run["owner"].as_str()?, w.run["agent_id"].as_str()?),
-                    Ok(Some(_))
-                ) {
-                    return None;
+        "refresh_context" if offer.contains(name) => (name, "refresh"),
+        "code_exec" if offer.contains(name) => ("code_exec", "code"),
+        _ if offer.contains(name) => {
+            let native_builtins = !offer.contains("code_exec");
+            match routing::resolve(dir, name, &mut args, |t| {
+                t["direct"] == true || (native_builtins && t["source"] == "builtin")
+            }) {
+                Ok(id) => (id, "direct"),
+                Err(error) => {
+                    rejected = Some(error);
+                    ("", "direct")
                 }
-                dir.iter().find_map(|t| {
-                    let id = t["id"].as_str()?;
-                    (t["source"] == "builtin" && model_name(t, id) == name).then_some(id)
-                })
-            });
-            (native.unwrap_or(""), "direct")
+            }
         }
+        _ => ("", "direct"),
     };
     let mut request =
         json!({"call_key":key,"tool_id":id,"arguments":args,"entry":kind,"directory":dir});
+    if let Some(tool) = dir
+        .iter()
+        .find(|t| t["id"] == id && t["target"].is_string())
+    {
+        request["target"] = tool["target"].clone();
+    }
     if batch_size > 1 {
         request["batch_size"] = json!(batch_size);
     }
@@ -228,7 +203,12 @@ pub(super) async fn top(
     } else if id == "code_exec" {
         delegation::execute(app, w, &entry).await?
     } else if id.is_empty() {
-        settle(app, w, &entry, Err(anyhow!("unavailable native tool")))?
+        settle(
+            app,
+            w,
+            &entry,
+            Err(rejected.unwrap_or_else(|| anyhow!("unavailable native tool"))),
+        )?
     } else {
         invoke(app, w, dir, &entry).await?
     };
@@ -684,16 +664,23 @@ mod alias_tests {
     }
 
     #[test]
-    fn self_management_has_no_implicit_program_aliases() {
+    fn public_names_are_unambiguous_and_raw_ids_are_not_an_alternate_spelling() {
         let dir = [
             json!({"id":"self.get","direct":true}),
-            json!({"id":"self.update","direct":true}),
+            json!({"id":"device_apps","source":"builtin","direct":true}),
+            json!({"id":"office.docs.lookup","source":"oi","model_name":"documents_lookup","direct":false}),
         ];
-        for old in ["agents.get", "agents.update"] {
-            assert_eq!(program_tool_id(&dir, old), None);
+        let program = |name: &str| {
+            routing::resolve(&dir, name, &mut json!({}), |t| {
+                !crate::catalog::Catalog::direct_only(t)
+            })
+            .ok()
+        };
+        assert_eq!(program("self_get"), Some("self.get"));
+        assert_eq!(program("documents_lookup"), Some("office.docs.lookup"));
+        for old in ["self.get", "self_dget", "office.docs.lookup", "device_apps"] {
+            assert_eq!(program(old), None);
         }
-        assert_eq!(program_tool_id(&dir, "self.get"), Some("self.get"));
-        assert_eq!(program_tool_id(&dir, "self_dupdate"), Some("self.update"));
     }
 
     #[test]
@@ -714,42 +701,15 @@ mod alias_tests {
             directory: &dir,
             schemas: &initial,
         };
-        assert_eq!(
-            first.native_id("obsidian_dsearch_unotes"),
-            Some("obsidian.search_notes")
-        );
-        assert!(first.native_id("notes_dread").is_none());
+        assert!(first.contains("obsidian_search_notes"));
+        assert!(!first.contains("notes_read"));
         let next = json!(projected_schemas(&dir, false, &Value::Null));
-        let later = Offer {
-            directory: &dir,
-            schemas: &next,
-        };
-        assert!(later.native_id("obsidian_dsearch_unotes").is_none());
-    }
-
-    #[test]
-    fn deferred_alias_is_callable_only_from_programs() {
-        let dir = [
-            json!({"id":"office.work.read_file","source":"oi","model_name":"mac_read_file","direct":true}),
-            json!({"id":"office.docs.lookup","source":"oi","model_name":"documents_lookup","direct":false}),
-        ];
-        assert_eq!(
-            native_tool_id(&dir, "mac_read_file"),
-            Some("office.work.read_file")
+        assert!(
+            !Offer {
+                directory: &dir,
+                schemas: &next
+            }
+            .contains("obsidian_search_notes")
         );
-        assert_eq!(native_tool_id(&dir, "documents_lookup"), None);
-        assert_eq!(
-            program_tool_id(&dir, "documents_lookup"),
-            Some("office.docs.lookup")
-        );
-        assert_eq!(
-            program_tool_id(&dir, "office.docs.lookup"),
-            Some("office.docs.lookup")
-        );
-        assert_eq!(
-            program_tool_id(&dir, "mac_read_file"),
-            Some("office.work.read_file")
-        );
-        assert_eq!(program_tool_id(&dir, "another_service_lookup"), None);
     }
 }

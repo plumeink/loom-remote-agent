@@ -41,9 +41,9 @@ cargo run --locked
 
 点击 Agent 右侧的「+」，或在尚无会话时直接发送消息、点击「运行」，都会自动使用该 Agent 的默认项。默认项为空时可直接对话。只有已选项目不可用或读取失败时，才会提示重新选择或重试。
 
-点击聊天输入框下方的工作区与服务即可多选或全部清空。首条消息发出前保存的选择优先于默认项。已有会话的调整从下一次运行生效，不影响其他会话或 Agent 默认设置。在途 Run 仅刷新已选工具目录，原生声明保持稳定。可调用 [`refresh_context`](docs/spec/reference/agent-management.md#refresh-context) 并指定 `scopes: ["tools"]`。
+点击聊天输入框下方的工作区与服务即可多选或全部清空。首条消息发出前保存的选择优先于默认项。已有会话的调整默认从下一次运行生效，不影响其他会话或 Agent 默认设置。在途 Run 可调用 [`refresh_context`](docs/spec/reference/agent-management.md#refresh-context) 并指定 `scopes: ["tools"]`，从下次模型请求起使用新的签名和目标。
 
-每个工作区用独立的工具名前缀区分执行位置。同一项目的 Shell、文件和项目 Skill 共享项目根，进程的实际权限由 OI 侧的操作系统账户或容器控制。详见[工作区目标和验收](docs/spec/goals/oi-http-workspaces.md)。
+模型用同一个 `read_file` 读不同项目。调用 `search_tools({"query":"environment"})` 查看可用目标。只有一个明确目标时可以省略 `target`，多个目标时按目录指定，如 `{"target":"desk-a/loom","path":"README.md"}`。同名应用也按[工具名和目标](docs/spec/reference/oi-http-workspaces.md#tool-exposure)区分。同一项目的 Shell、文件和项目 Skill 共享项目根，进程的实际权限由 OI 侧的操作系统账户或容器控制。详见[工作区目标和验收](docs/spec/goals/oi-http-workspaces.md)。
 
 本机随装方式见 [本机工作区](deploy/local-workspace/README.md)。预配置的 RA 使用 `LOOM_OI_LOCAL_URL`、`LOOM_OI_LOCAL_INSTANCE_ID` 和 `LOOM_OI_LOCAL_WORKSPACE_TOKEN` 在启动时连接指定的回环 OIS。多个管理员账号共用一个 RA 时，另设 `LOOM_OI_LOCAL_OWNER` 指定工作区所属账号。令牌只保存在服务器端。RA 本身不启动 Shell，也不直接读写项目目录。
 

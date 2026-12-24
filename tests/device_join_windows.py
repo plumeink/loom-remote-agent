@@ -125,8 +125,8 @@ def main():
         assert api("sessions/"+old["id"]).get("workspaces")==old.get("workspaces")
         assert any(p["workspace_ref"]==w["workspace_ref"] for p in api("sessions/"+sid)["workspaces"])
         print("PASS agent scope, session persistence, no terminal, write or host management")
-        steps = [("deskone_read_file",{"path":"probe.txt"}),
-                 ("code_exec",{"code":"return tools.call('deskone_read_file',{path='probe.txt'}).structuredContent.text"})]
+        steps = [("read_file",{"target":device["target"],"path":"probe.txt"}),
+                 ("code_exec",{"code":"return tools.call('read_file',{target=" + json.dumps(device["target"]) + ",path='probe.txt'}).structuredContent.text"})]
         calls = smoke.invoke(sid,"steps",steps)
         assert all(proof in str(c["result"]) for c in calls[:2]) and len(calls)>=2
         print("PASS direct + Code Mode on selected folder")
@@ -145,7 +145,7 @@ def main():
         assert available() == [device]
         proof = uuid.uuid4().hex
         (project / "probe.txt").write_text(proof)
-        assert proof in str(smoke.invoke(sid, "deskone_read_file", {"path":"probe.txt"})[0]["result"])
+        assert proof in str(smoke.invoke(sid, "read_file", {"target":device["target"],"path":"probe.txt"})[0]["result"])
         print("PASS original session reopened exactly one workspace after OIC restart")
 
 

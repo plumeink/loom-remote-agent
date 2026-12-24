@@ -29,13 +29,13 @@ class Model(BaseHTTPRequestHandler):
             if last["role"] == "user":
                 operation = ("search_tools", {"query": "read_pair"})
             elif (
-                "programs_read_pair" in last["content"]
+                "code_mode_read_pair" in last["content"]
                 and "from-agent" not in last["content"]
             ):
                 operation = (
                     "code_exec",
                     {
-                        "code": "return tools.call('programs_read_pair',{msg='from-agent'})"
+                        "code": "return tools.call('code_mode_read_pair',{msg='from-agent'})"
                     },
                 )
             else:
@@ -56,14 +56,25 @@ class Model(BaseHTTPRequestHandler):
                 msg["content"] = "done"
                 finish = "stop"
         elif last["role"] == "user":
-            code = """local info=tools.describe('files_read_file')
-            if input.expected then assert(type(info)=="table") end
-            if type(info)=="table" then
-                assert(info.input_schema and #tools.search('files_read_file')==1)
-                assert(not info.binding and not info.credential and not info.instance)
+            code = """local info=tools.describe('filesystem_read_file')
+            assert(type(info)=="table" and info.input_schema)
+            assert(#tools.search('filesystem_read_file')==1)
+            assert(not info.binding and not info.credential and not info.instance)
+            local schema=info.input_schema
+            local choices=schema.properties.target.enum
+            assert(choices[1]=='executor/onbox')
+            if input.expected then
+                assert(#choices==2 and choices[2]=='files/files')
+            else
+                assert(#choices==1)
             end
-            return tools.parallel({{id='onbox_read_file',args={path='sample.txt'}},
-                                   {id='files_read_file',args={path='sample.txt'}}})"""
+            local required=false
+            for _, key in ipairs(schema.required) do
+                if key=='target' then required=true end
+            end
+            assert(required)
+            return tools.parallel({{id='filesystem_read_file',args={target='executor/onbox',path='sample.txt'}},
+                                   {id='filesystem_read_file',args={target='files/files',path='sample.txt'}}})"""
             msg["tool_calls"] = [
                 {
                     "id": secrets.token_hex(5),
@@ -390,17 +401,22 @@ def check(args, root, stack):
         assert (
             native[0]["parent_id"] == parent["id"]
             and native[0]["status"] == "completed"
+            and native[0]["target"] == "executor/onbox"
+            and native[0]["arguments"] == {"path": "sample.txt"}
         ), details
         assert local_marker in str(parent["result"]), details
         if approved:
             assert len(reads) == 1 and reads[0]["parent_id"] == parent["id"], details
             assert reads[0]["external_dispatch"]["transport"] == "core"
+            assert not reads[0]["external_dispatch"].get("delegated")
+            assert reads[0]["target"] == "files/files"
+            assert reads[0]["arguments"] == {"path": "sample.txt"}
             assert marker in str(parent.get("result")), details
         else:
             assert (
                 not reads
                 and marker not in str(parent.get("result"))
-                and "FORBIDDEN" in parent["result"][1]["error"]
+                and "INVALID_TARGET" in parent["result"][1]["error"]
             ), details
         print("delegation", "allowed" if approved else "denied", rid, details)
 
@@ -500,7 +516,7 @@ def verify_published_program(ra, model, url, token, dependency, first, second):
     ]
     assert run["status"] == "completed", details
     search = next(c for c in calls if c["tool_id"] == "search_tools")
-    assert "programs_read_pair" in str(search["result"]) and "save_program" not in str(
+    assert "code_mode_read_pair" in str(search["result"]) and "save_program" not in str(
         search["result"]
     ), details
     execution = next((c for c in calls if c["tool_id"] == key), None)
@@ -549,7 +565,7 @@ def verify_published_program(ra, model, url, token, dependency, first, second):
         {"session_id": sid},
         token="admin-token",
     )
-    assert "programs_read_pair" not in str(preview)
+    assert "code_mode_read_pair" not in str(preview)
     model.program = False
     print(
         "RA discovered and invoked published read_pair, verified both files and withdrawal",

@@ -1,35 +1,43 @@
 use super::*;
 use loom_core::wire::Envelope;
 
-// OIS checks the exact action string before calling RA. Publish both spellings
-// only after the live grant, executor and result-sharing checks have passed.
-// Neither the private binding nor the Run directory belongs in a descriptor.
-fn publish_member(
-    tool: &Value,
-    target: Option<Value>,
-    tools: &mut Vec<Value>,
-    local: &mut Value,
-) -> Result<()> {
-    if crate::catalog::Catalog::direct_only(tool) {
-        return Ok(());
-    }
-    let id = s(tool, "id")?;
-    let alias = model_name(tool, id);
-    let advertised_alias = (tool["source"] == "oi" || tool["direct"] == true) && alias != id;
-    // The native descriptor contract caps each name at 256 bytes. A long
-    // qualified ID must not cause OIS to reject the whole directory.
-    for name in std::iter::once(id).chain(advertised_alias.then_some(alias.as_str())) {
-        if name.len() > 256 {
-            continue;
+// Publish one descriptor, but authorize each destination independently.
+// Only explicitly nominated routes can bypass the RA callback.
+fn publish(
+    available: &[Value],
+    local_by_id: &std::collections::BTreeMap<String, Value>,
+) -> (Vec<Value>, Value) {
+    let mut tools = vec![];
+    let mut local = json!({});
+    for group in routing::groups(
+        available
+            .iter()
+            .filter(|t| !crate::catalog::Catalog::direct_only(t)),
+    ) {
+        let name = &group.name;
+        let t = group.first();
+        tools.push(
+            json!({"name":name,"description":t["description"],"input_schema":group.parameters()}),
+        );
+        let mut choices = json!({});
+        let mut forward = vec![];
+        for member in &group.members {
+            let binding = member["id"].as_str().and_then(|id| local_by_id.get(id));
+            match (member["target"].as_str(), binding) {
+                (Some(target), Some(b)) => choices[target] = b.clone(),
+                (Some(target), None) => forward.push(target),
+                (None, Some(b)) => local[name] = b.clone(),
+                (None, None) => {}
+            }
         }
-        tools.push(json!({
-            "name":name,"description":tool["description"],"input_schema":tool["input_schema"]
-        }));
-        if let Some(binding) = &target {
-            local[name] = binding.clone();
+        if choices.as_object().is_some_and(|m| !m.is_empty()) {
+            local[name] = json!({"selector":"target","choices":choices,"required":group.required(),"wrapped":group.wrapped()});
+            if !forward.is_empty() {
+                local[name]["forward"] = json!(forward);
+            }
         }
     }
-    Ok(())
+    (tools, local)
 }
 
 async fn child(app: &App, w: &Work, call: &Value, e: &Envelope) -> Result<Value> {
@@ -38,7 +46,10 @@ async fn child(app: &App, w: &Work, call: &Value, e: &Envelope) -> Result<Value>
     let payload = &e["payload"];
     let name = s(payload, "action")?;
     let directory = objects(&call["directory"]);
-    let id = program_tool_id(&directory, name).context("tool not in delegated directory")?;
+    let mut args = payload["arguments"].clone();
+    let id = routing::resolve(&directory, name, &mut args, |t| {
+        !crate::catalog::Catalog::direct_only(t)
+    })?;
     let check = || -> Result<()> {
         if e.expired() {
             bail!("expired delegation")
@@ -71,7 +82,7 @@ async fn child(app: &App, w: &Work, call: &Value, e: &Envelope) -> Result<Value>
     check()?;
     let parent = s(call, "id")?;
     let key = format!("{parent}:delegate:{}", s(payload, "child_id")?);
-    let entry=app.db.record_call(w,"tool_call",json!({"call_key":key,"parent_id":parent,"tool_id":id,"arguments":payload["arguments"],"entry":"program","directory":directory}))?;
+    let entry=app.db.record_call(w,"tool_call",json!({"call_key":key,"parent_id":parent,"tool_id":id,"arguments":args,"entry":"program","target":directory.iter().find(|t|t["id"]==id).map(|t|&t["target"]),"directory":directory}))?;
     let mut result = if done(&entry) {
         result_of(&entry)
     } else if entry["_created"] == true {
@@ -176,15 +187,14 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                 // Only the public metadata of members authorized for this executor
                 // leaves RA. Never pass the Run directory or execution bindings.
                 let agent = s(&w.run, "agent_id")?;
-                let mut local = json!({});
+                let mut local_by_id = std::collections::BTreeMap::new();
                 let live = app
                     .catalog
                     .delegation_directory(owner, agent, &call["directory"])
                     .map_err(anyhow::Error::msg)?;
                 let mut routes = std::collections::BTreeMap::new();
-                let mut tools = Vec::new();
+                let mut available = Vec::new();
                 for t in &live {
-                    let mut target = None;
                     if t["source"] == "oi" {
                         let binding = &t["binding"];
                         if binding["source"]["app"] == "code-mode"
@@ -218,11 +228,14 @@ pub(super) async fn execute(app: &App, w: &Work, call: &Value) -> Result<Value> 
                             {
                                 local_action["expected_revision"] = rev.clone();
                             }
-                            target = Some(local_action);
+                            local_by_id.insert(s(t, "id")?.to_owned(), local_action);
                         }
                     }
-                    publish_member(t, target, &mut tools, &mut local)?;
+                    // delegation_directory preserves the full Run's target_required flag
+                    // even when this executor may see just one destination.
+                    available.push(t.clone());
                 }
+                let (tools, local) = publish(&available, &local_by_id);
                 if let Err(err) = app
                     .db
                     .start_program(w, call, &instance, &config, tools, local)
@@ -315,71 +328,35 @@ mod tests {
     }
 
     #[test]
-    fn only_checked_members_reach_oi_under_both_discovery_spellings() {
-        let status = json!({
-            "id":"ra-oi.loom-devops.status","model_name":"loom-devops_status",
-            "source":"oi","description":"deployment state","input_schema":{"type":"object"},
-            "binding":{"secret":"private"}
-        });
-        let read = json!({
-            "id":"office.dev.read","source":"oi","direct":true,"model_name":"dev_read",
-            "description":"read a file","input_schema":{"type":"object"}
-        });
-        let mut descriptors = vec![];
-        let mut local = json!({});
-        let target = json!({"service":"loom-devops","action":"status","expected_revision":"rev"});
-        publish_member(&status, Some(target.clone()), &mut descriptors, &mut local).unwrap();
-        publish_member(&read, None, &mut descriptors, &mut local).unwrap();
-        assert_eq!(descriptors.len(), 4);
-        assert_eq!(local.as_object().unwrap().len(), 2);
-        let dir = vec![status, read];
-        for descriptor in descriptors {
-            let name = descriptor["name"].as_str().unwrap();
-            let id = program_tool_id(&dir, name).unwrap();
-            assert_eq!(descriptor.as_object().unwrap().len(), 3);
-            assert_eq!(descriptor["input_schema"]["type"], "object");
-            assert!(!descriptor.to_string().contains("private"));
-            if id == "ra-oi.loom-devops.status" {
-                assert_eq!(local[name], target);
-            } else {
-                assert_eq!(id, "office.dev.read");
-                assert!(local.get(name).is_none());
-            }
+    fn only_public_operations_and_explicit_local_destinations_are_delegated() {
+        let mut local_by_id = std::collections::BTreeMap::new();
+        let mut available = vec![json!({"id":"device_apps","source":"builtin","direct":true})];
+        for host in ["pc", "lab"] {
+            let id = format!("office.{host}.goto");
+            available.push(
+                json!({"id":id,"source":"oi","model_name":"browser_navigate",
+                "target":format!("{host}/browser"),"binding":{"secret":"private"},
+                "input_schema":{"type":"object","properties":{}}}),
+            );
+            local_by_id.insert(id, json!({"service":host}));
+            let (descriptors, local) = publish(&available, &local_by_id);
+            assert_eq!(descriptors.len(), 1);
+            assert_eq!(descriptors[0]["name"], "browser_navigate");
+            assert!(!json!(descriptors).to_string().contains("private"));
+            assert_eq!(local["browser_navigate"]["required"], host == "lab");
+            assert_eq!(
+                local["browser_navigate"]["choices"][format!("{host}/browser")]["service"],
+                host
+            );
         }
-        assert_eq!(program_tool_id(&dir, "ra-oi.loom-devops.deploy"), None);
-        assert_eq!(native_tool_id(&dir, "loom-devops_status"), None);
-    }
-
-    #[test]
-    fn device_administration_is_top_level_only_under_both_names() {
-        let device = json!({"id":"device_apps","source":"builtin","direct":true});
-        let mut descriptors = vec![];
-        let mut local = json!({});
-        publish_member(&device, None, &mut descriptors, &mut local).unwrap();
-        assert!(descriptors.is_empty());
-        let dir = [device];
-        for name in ["device_apps", "device_uapps"] {
-            assert_eq!(program_tool_id(&dir, name), None);
-        }
-        assert_eq!(native_tool_id(&dir, "device_uapps"), Some("device_apps"));
-    }
-
-    #[test]
-    fn no_duplicate_or_unusable_names_in_the_delegated_directory() {
-        let mut descriptors = vec![];
-        let mut local = json!({});
-        for t in [
-            json!({"id":"read_note","source":"builtin","input_schema":{}}),
-            json!({"id":"single","source":"oi","model_name":"single","input_schema":{}}),
-            json!({"id":"x".repeat(257),"source":"oi","model_name":"short","input_schema":{}}),
-        ] {
-            publish_member(&t, None, &mut descriptors, &mut local).unwrap();
-        }
-        let names: Vec<_> = descriptors
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["read_note", "single", "short"]);
-        assert_eq!(local, json!({}));
+        local_by_id.remove("office.pc.goto");
+        let (_, local) = publish(&available, &local_by_id);
+        assert_eq!(local["browser_navigate"]["forward"], json!(["pc/browser"]));
+        assert_eq!(
+            local["browser_navigate"]["choices"],
+            json!({"lab/browser":{"service":"lab"}})
+        );
+        local_by_id.clear();
+        assert_eq!(publish(&available, &local_by_id).1, json!({}));
     }
 }

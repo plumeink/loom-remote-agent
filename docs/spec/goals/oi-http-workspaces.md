@@ -40,13 +40,31 @@
 
 Agent 分别配置工作区和普通 Service 的可用范围与默认集合。工作区可选全部获授权项、指定项或禁用，普通 Service 显式开放。新 Session 可沿用默认、增减或清空任一集合。一个 Session 可以不选工作区，也可以同时使用多个工作区和多个普通 Service，无须选主工作区。已有 Session 保留自己的选择。用户要求 Agent 安装并使用新 App 时，可按预授权或一次合并确认只把获准成员加入发起 Session。Agent 的默认选择及其他 Session 保持不变。
 
-每个工作区有独立的工具名前缀。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_context({"scopes":["tools"]})`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
+同一操作沿用一个工具名，多个可用目标用 `target` 区分。文件、终端和 Skills 的 11 个标准工具在齐备且获准时默认可直接调用，也可经 Code Mode 调用。可选仅用 Code Mode。扩展 App 和普通 Service 默认按需搜索，Skill 正文按需读取。用户能从预览和调用记录核对每个工具属于哪个项目。Agent 可调用内置 `refresh_context({"scopes":["tools"]})`，在同一 Run 的下一次 ModelCall 发现已获准、已选用的新工具。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) · [选择与生效时机](../reference/oi-http-workspaces.md#selection) · [工具命名与调用](../reference/oi-http-workspaces.md#tool-exposure)
 
 ### 环境感知验收
 
 同一 Agent 的两个 Session 选不同项目。收到没有附路径的邀请时，各自能从[工作区入口](../reference/oi-http-workspaces.md#environment)看出可以在哪里查找，搜索可用操作时能区分同名项目及只能经 Code Mode 使用的工具。即使宿主带入了上一次错过活动的经历，RA 也不主动遍历文件、指定检查内容或替 Agent 作出承诺。
 
-取消选择、撤权或改绑后再搜索，原操作不得作为可用入口返回。新获准成员按刷新规则进入相应 Run。比对两次模型请求，核对固定前缀、工具回执和调用来源，不能把旧提示、工具搜索结果或目录命中当成已经读过的证据。
+取消选择、撤权或改绑后再搜索，已失效的目标不得作为可用入口返回。新获准成员按刷新规则进入相应 Run。比对两次模型请求，核对各自的环境摘要、工具回执和调用来源，不能把旧提示、工具搜索结果或目录命中当成已经读过的证据。
+
+<a id="environment-targets"></a>
+
+## 跨仓验收 · 两台 Host 各有同名工作区和 Browser
+
+1. **准备。** 用两份独立的 OIC 配置接入同一 OIS。Host 为 `desk-a`、`desk-b`，两边工作区别名都为 `loom`，各自的 `README.md` 写入不同的临时标记。分别启动 Browser 并将服务别名都设为 `browser`。同一 Agent 的同一 Session 选择这四个目标。
+2. **发现。** 核对默认指令与环境摘要合计不超过 500 个 UTF-8 字节。用 `search_tools({"query":"environment"})` 翻页找齐获准目标，按目标查询工具，核对 Host、应用和工作区。每个操作只出现一份签名。`read_file` 提供两个项目目标，`browser_navigate` 提供两个浏览器目标。没有未选项、目录正文或可调用的内部 ID。
+3. **交叉执行。** 读 A 的文件，在 B 打开测试页，再读 B 的文件，在 A 打开另一页。Browser 的创建会话、开标签、导航和读取页面均指定对应目标，沿用该实例返回的会话和标签。对照实际文件标记、网页内容、请求记录、RA ToolCall、OI 回执及执行实例，逐项证明落点。只有搜索命中或模型复述不算通过。用户只说“读一下 loom 的 README”且没有其他线索时，先问清目标，不能试读任一项目。
+4. **检查各个入口。** 对比原生签名、工具搜索以及 Lua 的查询、说明、单次和并行调用。另测同一 Host 的两个 Browser 别名。缺少必填目标、未知目标、内部 ID、签名冲突或未选实例均不能触发业务调用。对 `browser_click` 核对外层 `target` 选定正确实例，`arguments.target` 仍指向所选页面上的目标按钮。
+5. **刷新与撤权。** 从唯一目标可省略开始，在原 Run 加入第二个目标并刷新。下次模型请求必须显式选择，刷新与安装回执使用相同名称与目标。移除一个目标、离线或同名重建后，旧请求都不能自动转到另一实例。重新选择并新建 Run 后再核对唯一目标的行为。
+
+[隔离联验脚本](../../../tests/environment_targets_e2e.py)在临时目录启动一份 OIS、两个独立 OIC 进程和 RA。设置 `LOOM_TEST_BIN` 指向待测 RA，传入对应平台的 OI 发行目录及 Browser、Code Mode 清单。可用隔离的 `LOOM_TEST_REDIS_URL` 或按脚本说明在本机临时启动测试服务。
+
+```text
+python tests/environment_targets_e2e.py --bundle DIR --browser BROWSER/app.yaml --code-mode CODE_MODE/app.yaml
+```
+
+默认用脚本化模型验证目录、拒绝错选、读取和浏览器操作。真实模型另加 `--live` 并通过环境提供 `DEEPSEEK_API_KEY`，双向交叉和歧义澄清单独记录。实体设备、多 OIS、刷新和同机多实例各按实际覆盖范围验收。
 
 <a id="directory-tests"></a>
 
@@ -54,7 +72,7 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 
 这组用例验证[目录绑定](../reference/oi-http-workspaces.md#directory-binding)，需要 RA 与 OI 共同实现。已有工作区多选和文件读写的实测不覆盖这些条件。
 
-1. **无需准备目录。** 让同一 Agent 的两个 Session 同时选用共享的 `dev` 和按 Session 分配的 `office`。浏览、选择、刷新与查询状态都不创建目录。让 Agent “读开发项目的 README，在办公项目保存 report.md”。核对模型只需工具别名与业务参数，无须传主机路径、身份或绑定标识。两个会话都能读同一份代码，各自只能读到自己的同名报告。
+1. **无需准备目录。** 让同一 Agent 的两个 Session 同时选用共享的 `dev` 和按 Session 分配的 `office`。浏览、选择、刷新与查询状态都不创建目录。让 Agent “读开发项目的 README，在办公项目保存 report.md”。核对模型只需工具名、目标与业务参数，无须传主机路径、身份或绑定标识。两个会话都能读同一份代码，各自只能读到自己的同名报告。
 2. **多选和接续。** 在首个 Session 增选第二个按 Session 分配的工作区。两个项目的同名报告分别可读。切换 RA 副本、重连或重选原项目后仍能按原路径继续。并发首次使用只产生一份对应绑定。另测按 Agent、按用户分配，只有同一可信主体且仍获授权的调用才复用对应目录。
 3. **拒绝串用。** 通过直接工具和 Code Mode 分别尝试伪造主体、复用另一绑定的路径、进程句柄、项目 Skill 引用或游标。核对越权请求均被拒绝。缺少可信证明时不得降为共享访问。撤权后旧工具和审批失效，其他已选项目仍可用。
 4. **成果可找回。** 未启用 WebDAV 时可按相对路径保存和读取。启用后仅向有权者交付有效入口。入口故障时能分清文件是否已写入，不能重复写入或泄露凭据。
@@ -66,7 +84,7 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 
 1. Windows 的 OIC 已从受托邀请接入官方 OIS，允许本机指定发布者的应用管理。选择一个没有目标应用、没有选中该 Service 的已有 Session，记录设备、Agent、会话、初始选择和工作区。另保留同一 Agent 的第二个已有会话和一个未授权的 Agent。
 2. 管理员在「我的设备」只对目标设备、Agent 和本机认可的发布者开放安装。将目标包名加入免确认清单。清单外的同发布者应用另测一次管理员审批后接续，未批准前不得安装。只有工作区权限的 Agent 不应出现安装工具。
-3. 在原会话只发一次消息，请 Agent 在该 Windows 上安装 Browser 并打开百度。用同一个 Run 的工具记录核对实际设备、Registry 版本、摘要、安装计划、实例启动、Service 发布、授权、工具目录修订和导航。安装结果中只返回可用操作与修订，不返回管理凭据或内部计划。不得手动添加 Service、刷新、预装应用、补发第二条指令或使用另一个 Run 代做。
+3. 在原会话只发一次消息，请 Agent 在该 Windows 上安装 Browser 并打开百度。用同一个 Run 的工具记录核对实际设备、Registry 版本、摘要、安装计划、实例启动、Service 发布、授权、工具目录修订和导航。安装结果列出可用工具名、目标与修订，不返回管理凭据或内部计划。不得手动添加 Service、刷新、预装应用、补发第二条指令或使用另一个 Run 代做。
 4. 通过本次安装新增的工具打开临时浏览器会话，核对最终 URL、HTTP 状态和现场页面内容，释放临时浏览器会话。旧工具回执、搜索摘要或错误页均不能证明页面已打开。原工作区、其他已有会话的选择、Agent 的默认 Service 和其他 Agent 的权限不变。
 5. 用 Code Mode 等另一个独立应用复验。对同名设备、未委托发布者、同名不同摘要、权限变更、审批拒绝、发布滞后或目录冲突，确认不猜目标、不擅自扩大授权、不以新计划重试不确定的安装。网页仍可单独管理升级、停止、移除和卸载。
 
@@ -85,7 +103,7 @@ Agent 分别配置工作区和普通 Service 的可用范围与默认集合。�
 3. 两次写入均获回执后，用**文件读取 Action** 先在 S-B、再在 S-A 读取 `result.txt`。依次返回 `OI-B\n` 和 `ONE-A\n`，均以一个 LF 结尾。断开客户端后打开两个原 Session，重复读取得到相同结果。
 4. 对照六次调用的 RA ToolCall、OI `call_id` 和 OIC 实际目标。它们落在同一 Host，每个项目的写读均在本项目的执行 Service 和实际目录内完成。
 5. 两个项目的 `.agents/skills/workspace-check/SKILL.md` 分别含 `ONE-SKILL-A`、`OI-SKILL-B`。同一执行账户的获授用户根另放 `shared-check`。首轮请求不预载正文。分别列举后可读到本项目标记和共享包。将 S-A 的项目引用、分页游标或终端句柄交给 S-B 时应被拒绝。
-6. S-C 同时选择两个项目和一个普通 Service。用 `loom-one_read_file` 与 `loom-oi_read_file` 各读一次同名文件，核对结果。让普通 Service 重复发布其中一个同权限、同执行范围的实例动作。搜索与直接调用只保留工作区入口，另一实例仍独立可用。再添加第二个普通 Service。在下一 Run 用 `search_tools` 分别找到两个普通 Service 各自独有的成员，通过 `code_exec` 调用。核对两份普通 Service 的成员均未进入本轮原生工具列表。
+6. S-C 同时选择两个项目和一个普通 Service。用 `read_file` 分别指定 `target="mac-a/loom-one"` 和 `target="mac-a/loom-oi"`，各读一次同名文件，核对结果。让普通 Service 重复发布其中一个同权限、同执行范围的实例动作。搜索与直接调用只保留工作区入口，另一实例仍独立可用。再添加第二个普通 Service。在下一 Run 用 `search_tools` 分别找到两个普通 Service 各自独有的成员，通过 `code_exec` 调用。核对两份普通 Service 的成员均未进入本轮原生工具列表。
 
 ## 还需通过的检查
 

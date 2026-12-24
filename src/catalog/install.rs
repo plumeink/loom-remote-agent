@@ -41,7 +41,6 @@ impl Catalog {
         let a = self.get_agent(string(run, "owner")?, false, string(run, "agent_id")?)?;
         let grants = members(plan)?;
         let mut review = plan.clone();
-        let settings = self.get("settings", string(plan, "instance")?)?;
         let mut names = Vec::new();
         for app in array(&plan["instances"]) {
             if app["service"].is_null() {
@@ -49,8 +48,7 @@ impl Catalog {
             }
             for action in array(&app["service"]["actions"]) {
                 names.push(oi_workspace::service_name(
-                    &settings,
-                    string(&app["service"], "name")?,
+                    app["package"].as_str().unwrap_or(string(app, "name")?),
                     action.as_str().ok_or("invalid action")?,
                 )?);
             }

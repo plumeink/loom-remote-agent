@@ -73,7 +73,8 @@ impl Catalog {
             .into_values()
             .map(|t| {
                 json!({"id":t["id"], "source":t["source"], "description":t["description"],
-                "model_name":t["model_name"], "toolset":t["toolset"]})
+                "model_name":crate::engine::model_name(&t,t["id"].as_str().unwrap_or_default()),
+                "target":t["target"], "toolset":t["toolset"]})
             })
             .collect();
         Ok(json!({"tools":tools,"toolsets":toolsets}))

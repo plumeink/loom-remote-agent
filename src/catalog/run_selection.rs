@@ -2,6 +2,20 @@
 //! Running calls and earlier model turns always keep their original bindings.
 use super::*;
 
+// Neither a canonical tool name nor a target contains '@'. Keep history by
+// route, so one target cannot shadow another when the directory is refreshed.
+fn route_key(tool: &Value) -> R<String> {
+    Ok(format!(
+        "{}@{}",
+        string(tool, "model_name")?,
+        string(tool, "target")?
+    ))
+}
+
+fn route_detail(t: &Value) -> Value {
+    json!({"name":t["model_name"],"target":t["target"]})
+}
+
 impl Catalog {
     pub fn legacy_services(&self, owner: &str, agent_id: &str) -> R<Value> {
         let agent = match self.get_agent(owner, false, agent_id) {
@@ -59,8 +73,11 @@ impl Catalog {
                     }
                 }
                 let mut pin = json!({"id":tool["id"], "revision":tool["revision"],
-                    "model_name":tool["model_name"],"direct":tool["direct"],
+                    "model_name":tool["model_name"],"target":tool["target"],"direct":tool["direct"],
                     "agent_config_revision":tool["agent_config_revision"]});
+                if tool["target_required"] == true {
+                    pin["target_required"] = json!(true);
+                }
                 if workspace.is_object() {
                     pin["workspace"] = workspace.clone();
                 }
@@ -110,8 +127,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// Preserve the original wire names, including retired names. A new
-    /// binding must never take the place of another one in this Run.
+    /// A refresh may add a target, including for an existing direct tool.
+    /// Retire removed routes for this Run and never silently change a default.
     pub fn reselect_oi(
         &self,
         run: &Value,
@@ -124,19 +141,25 @@ impl Catalog {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        for pin in array(&run["oi_bindings"]).chain(previous.iter().filter(|t| t["source"] == "oi"))
-        {
-            if let Some(name) = pin["model_name"].as_str() {
-                reserved.entry(name).or_insert_with(
-                    || json!({"id":pin["id"],"revision":pin["revision"],"direct":pin["direct"]}),
-                );
-            }
-        }
-        let mut before: BTreeSet<_> = previous
+        let before: BTreeMap<_, _> = previous
             .iter()
             .filter(|t| t["source"] == "oi")
-            .filter_map(|t| t["model_name"].as_str())
-            .collect();
+            .map(|t| Ok((string(t, "id")?, t)))
+            .collect::<R<_>>()?;
+        for pin in array(&run["oi_bindings"]).chain(before.values().copied()) {
+            reserved.entry(route_key(pin)?).or_insert_with(||
+                json!({"id":pin["id"],"revision":pin["revision"],"name":pin["model_name"],"target":pin["target"]}));
+        }
+        let prior_targets = reserved.values().try_fold(
+            BTreeMap::<_, BTreeSet<_>>::new(),
+            |mut all, old| -> R<_> {
+                all.entry(string(old, "name")?)
+                    .or_default()
+                    .insert(string(old, "target")?);
+                Ok(all)
+            },
+        )?;
+        let mut removed = before.clone();
         let mut added = vec![];
         let mut retained = vec![];
         let mut blocked = vec![];
@@ -149,42 +172,49 @@ impl Catalog {
             .cloned()
             .unwrap_or_default()
         {
-            let name = string(&pin, "model_name")?.to_owned();
-            let original = reserved.get(&name);
-            if let Some(old) = original
+            let name = string(&pin, "model_name")?;
+            let target = string(&pin, "target")?;
+            let key = route_key(&pin)?;
+            if let Some(old) = reserved.get(&key)
                 && (old["id"] != pin["id"] || old["revision"] != pin["revision"])
             {
                 blocked.push(format!(
-                    "{name}: binding changed; start a new Run to use it"
+                    "{name} ({target}): binding changed; start a new Run to use it"
                 ));
                 continue;
             }
-            let prior = previous
-                .iter()
-                .find(|t| t["source"] == "oi" && t["id"] == pin["id"]);
-            // The original native schema survives deselection. Reuse it only
-            // for the same binding and only while direct use remains allowed.
-            let was_direct = original
-                .and_then(|p| p["direct"].as_bool())
-                .unwrap_or_else(|| prior.is_some_and(|p| p["direct"] == true));
-            pin["direct"] = json!(was_direct && pin["direct"] == true);
-            if let Some(old) = prior {
-                if old["model_name"] != name || old["revision"] != pin["revision"] {
-                    blocked.push(format!("{name}: changed source or alias"));
+            let id = string(&pin, "id")?;
+            if let Some(old) = before.get(id) {
+                if route_key(old)? != key || old["revision"] != pin["revision"] {
+                    blocked.push(format!("{name} ({target}): changed source or alias"));
                     continue;
                 }
-                before.remove(name.as_str());
+                removed.remove(id);
             } else {
-                added.push(name);
+                added.push(route_detail(&pin));
+            }
+            if prior_targets
+                .get(name)
+                .is_some_and(|targets| targets.iter().any(|old| *old != target))
+            {
+                pin["target_required"] = json!(true);
             }
             retained.push(pin);
         }
+        let removed: Vec<_> = removed.into_values().map(route_detail).collect();
+        let names = |routes: &[Value]| {
+            routes
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect::<BTreeSet<_>>()
+        };
         updated["oi_bindings"] = json!(retained);
         updated["reserved_oi_names"] = json!(reserved);
         updated["agent_revision"] = agent["revision"].clone();
         Ok((
             updated,
-            json!({"added":added,"removed":before,"blocked":blocked}),
+            json!({"added":names(&added),"removed":names(&removed),"blocked":blocked,
+                "added_routes":added,"removed_routes":removed}),
         ))
     }
 
@@ -218,6 +248,10 @@ impl Catalog {
                 pinned.remove(name);
                 tool["direct"] = pin["direct"].clone();
                 tool["model_name"] = pin["model_name"].clone();
+                tool["target"] = pin["target"].clone();
+                if pin["target_required"] == true {
+                    tool["target_required"] = json!(true);
+                }
                 if let Some(workspace) = pin.get("workspace") {
                     tool["binding"]["workspace"] = workspace.clone();
                 }
@@ -228,6 +262,7 @@ impl Catalog {
             tools.push(tool);
         }
         oi_workspace::check_names(&tools)?;
+        oi_workspace::require_targets(&mut tools, !pinned.is_empty() || diagnostic.is_some());
         let mut reasons: Vec<_> = diagnostic.map(str::to_owned).into_iter().collect();
         if !pinned.is_empty() {
             reasons.push(format!(

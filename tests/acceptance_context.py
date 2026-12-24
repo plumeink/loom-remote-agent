@@ -307,7 +307,7 @@ class ContextAcceptance(unittest.TestCase):
 
     def start_ci(self, **fields):
         self.provider.respond = lambda payload: tool(
-            "home_dci", {"job_name": "发布验收"}
+            "home_ci", {"job_name": "发布验收"}
         )
         r = self.run_wait("start T42", status="waiting", **fields)
         c = next(c for c in self.calls(r, "tool") if c["tool_id"] == "home.ci")
@@ -792,7 +792,7 @@ class ContextAcceptance(unittest.TestCase):
                 return answer("T42 still running")
             if any("FINAL_REPORT" in str(m["content"]) for m in request["messages"]):
                 return answer("final E421")
-            return tool("home_dci", {"job_name": "发布验收"})
+            return tool("home_ci", {"job_name": "发布验收"})
 
         self.provider.respond = response
         run = self.run_wait("只读分析现有报告。", status="waiting")
@@ -1159,7 +1159,7 @@ class ContextAcceptance(unittest.TestCase):
         def issue(payload):
             if "Summarize" in payload["messages"][0]["content"]:
                 return answer("completed migration steps")
-            return tool("home_dci", {"job_name": "发布验收"})
+            return tool("home_ci", {"job_name": "发布验收"})
 
         self.provider.respond = issue
         r = self.run_wait("start T42", status="waiting", goal=g)

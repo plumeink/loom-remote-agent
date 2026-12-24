@@ -293,7 +293,7 @@ class ControlledConversation(unittest.TestCase):
                 return answer("Windows failure W7; analysis only")
             job = "windows" if "Windows" in last["content"] else "linux"
             return tool(
-                "code_exec", {"code": f"return tools.call('home.ci', {{job='{job}'}})"}
+                "code_exec", {"code": f"return tools.call('home_ci', {{job='{job}'}})"}
             )
 
         self.provider.respond = respond
@@ -351,9 +351,9 @@ class ControlledConversation(unittest.TestCase):
                 return answer("T42 result: ready")
             if prior:
                 return tool(
-                    "code_exec", {"code": "return tools.call('home.ci',{job='T42'})"}
+                    "code_exec", {"code": "return tools.call('home_ci',{job='T42'})"}
                 )
-            return tool("ask_uuser", {"question": "Which build?"})
+            return tool("ask_user", {"question": "Which build?"})
 
         self.provider.respond = ask_then_query
         a = self.send("First report")
@@ -392,7 +392,7 @@ class ControlledConversation(unittest.TestCase):
 
         def inspect_or_report(request):
             if request.get("tools"):
-                return tool("code_exec", {"code": "return tools.call('home.ci', {job='read-only'})"})
+                return tool("code_exec", {"code": "return tools.call('home_ci', {job='read-only'})"})
             self.assertIn("report received", str(request["messages"]))
             return answer(final_report)
 

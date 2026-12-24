@@ -178,10 +178,7 @@ pub(crate) fn fit_receipts(
             || m["tool_id"] == "read_note"
             || calls.iter().any(|c| {
                 c["id"] == m["tool_call_id"]
-                    && matches!(
-                        c["function"]["name"].as_str(),
-                        Some("read_note" | "read_unote")
-                    )
+                    && matches!(c["function"]["name"].as_str(), Some("read_note"))
             })
         {
             continue;

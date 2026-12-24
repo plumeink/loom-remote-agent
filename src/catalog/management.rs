@@ -14,7 +14,7 @@ const DEFAULTS: &[&str] = &[
 const EXTRA: &[&str] = &["name", "avatar", "model", "inference"];
 
 pub(super) fn descriptor(name: &str) -> Value {
-    let patch = json!({"type":"object","minProperties":1,"description":"Only writable fields returned by self.get. Use {instructions:{self:...}} to change your working instructions."});
+    let patch = json!({"type":"object","minProperties":1,"description":"Only writable fields returned by self_get. Use {instructions:{self:...}} to change your working instructions."});
     let revision = json!({"type":"string","minLength":1});
     let cursor = json!({"type":"string"});
     let (description, properties, required) = match name {
@@ -34,7 +34,7 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!([]),
         ),
         "self.update" => (
-            "Change only your own permitted settings. Read self.get first. On conflict reload before merging.",
+            "Change only your own permitted settings. Read self_get first. On conflict reload before merging.",
             json!({"patch":patch,"expected_revision":revision,"reason":{"type":"string","maxLength":512}}),
             json!(["patch", "expected_revision"]),
         ),
@@ -44,7 +44,7 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!(["revision", "expected_revision"]),
         ),
         "context.preview" => (
-            "Inspect the assembled context and tools for debugging or preview a self.update patch. Changes nothing and calls no model.",
+            "Inspect the assembled context and tools for debugging or preview a self_update patch. Changes nothing and calls no model.",
             json!({"patch":patch}),
             json!([]),
         ),

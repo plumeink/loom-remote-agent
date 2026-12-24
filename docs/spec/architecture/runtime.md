@@ -97,7 +97,7 @@ RA 把[获准的投影](../reference/contracts.md#current-cognition)随宿主状
 
 ### 切点和模型输入
 
-1. 以持久历史顺序为准。派生时整个包含 `context.fork` 的 assistant 工具组尚未闭合，取该组之前最近的合法边界。同组已经返回的结果也不进入前缀。依赖它们的调查应等整组完成再发起。没有完整轮次时用空前缀和获准的输入引用。
+1. 以持久历史顺序为准。派生时整个包含 `context_fork` 的 assistant 工具组尚未闭合，取该组之前最近的合法边界。同组已经返回的结果也不进入前缀。依赖它们的调查应等整组完成再发起。没有完整轮次时用空前缀和获准的输入引用。
 2. 在同一事务核对所有者、Agent、当前接续者与代数、运行租约、历史修订和前缀摘要。请求键及规范化参数相同才返回原回执，同键异参拒绝。一组子会话共享同一切点，每个都有自己的 ID 和追加历史。
 3. 在子 Session 固定父 Session ID、`cut_seq`、`prefix_hash`。父后续追加、压缩、切换模型或更换接续者均不改变它。保留历史 `origin`。长历史按段引用，按需生成合法快照，避免逐代遍历。复用压缩产物需核对覆盖范围、内容摘要、模型、策略版本、保护范围与权限指纹。
 4. 每次按实际目标、用途、模型和受众裁剪。权限收窄先裁剪再复制、摘要或请求。过期、撤权与强制清理优先于前缀保留，无法合法重建就明确缺口。禁止继承父提供商隐式会话、隐藏思考、工具凭据、租约、在途操作和未交付任务。
@@ -195,7 +195,7 @@ Run 要保存已处理的输入、下一步获准执行的动作和等待的对�
 
 刷新[工具目录](../reference/oi-http-workspaces.md#refresh-tools)时，宿主按当前 Session 已批准使用的范围重新核对来源与授权，将刷新结果、目录修订和 ToolCall 回执一起持久保存。另一个 Pod 接手时能确定下一次 ModelCall 应取哪一版。刷新不创建 Run，也不授予新的访问权。
 
-例如 ModelCall 1 请求刷新时，已选 Service 新发布了一项普通 Action。刷新成功后，原 Run 的 ModelCall 2 可用 `search_tools` 查到它，再通过 Code Mode 调用。`direct` 声明和顺序保持不变。与刷新同一批提交的其他调用仍用 ModelCall 1 的目录。已登记的模型重试、待审批请求、在途 ToolCall 和已开始的脚本及其子调用均沿用原绑定。撤权立即阻止相关新派发，旧批准、缓存和旧目录都不能绕过复核。
+例如 ModelCall 1 请求刷新时，已选 Service 新发布了一项普通 Action。刷新成功后，原 Run 的 ModelCall 2 可用 `search_tools` 查到它，再通过 Code Mode 调用。若一次刷新为 `read_file` 增加了第二个目标，ModelCall 2 的原生签名和委托目录同步要求 `target`，原先省略目标的调用不能直接改投另一处。与刷新同一批提交的其他调用仍用 ModelCall 1 的目录。已登记的模型重试、待审批请求、在途 ToolCall 和已开始的脚本及其子调用均沿用原绑定。撤权立即阻止相关新派发，旧批准、缓存和旧目录都不能绕过复核。
 
 <a id="evidence-loop"></a>
 
@@ -356,7 +356,7 @@ Rust 宿主通过[插件适配](../../../src/catalog/lua.rs)接入 Core 的受�
 
 宿主装配 Agent 时读取已应用的定义。受理 Run 时按顺序绑定 `instructions.owner` 和 `instructions.self`，后续编辑由下个 Run 自动采用。当前 Run 可按[刷新规则](#run-tool-refresh)采用新指令、更新获准工具和 Skill 索引。从模板创建时，按各消费插件实例声明的 `agent_config_schema` 校验属于该实例的配置，随新 Agent 的修订保存。运行时只把该 Agent 修订中属于本次插件实例的值交给它的 `ctx.agent_config`。实例 Settings 保持自己的作用域与生效修订。Run 保留受理时的 Agent 修订及绑定依据，ModelCall 留存当轮实际输入与工具目录，ToolCall 固定本次工具的执行者、修订和配置。替换 worker 后沿原调用恢复，派发前仍检查当前授权。插件随包工具和从 HOME 装载的独立工具走相同的执行路径。[模板与配置归属](../reference/home.md#agent-templates) · [模板验收](../goals/v1.md#agent-template-acceptance)
 
-历史查询工具由宿主从调用上下文绑定当前 Session 与 Agent。`sessions.history()` 沿用上下文条目的读取权限，只读当前 Session 的历史。`events.search` 的 `current_agent_inbox` 范围只匹配直接定向投给当前 Agent 的收件记录。仅投给其某个 Session 的事件不匹配。工具参数不能替换当前身份或扩大查询范围。
+历史查询工具由宿主从调用上下文绑定当前 Session 与 Agent。`sessions_history()` 沿用上下文条目的读取权限，只读当前 Session 的历史。`events_search` 的 `current_agent_inbox` 范围只匹配直接定向投给当前 Agent 的收件记录。仅投给其某个 Session 的事件不匹配。工具参数不能替换当前身份或扩大查询范围。
 
 | 所有者 | 负责的操作 |
 | --- | --- |
@@ -364,6 +364,6 @@ Rust 宿主通过[插件适配](../../../src/catalog/lua.rs)接入 Core 的受�
 | 插件加载器 | 在 Rust worker 内用 Core 的 `plugin::vm`、`builder` 和 `initialize` 建立受限环境，RA 适配登记、配置和类型转换。 |
 | 扩展与默认实现 | 插件可消费事件、参与上下文组装和模型调用、提供工具或工具来源、维护 section，并声明 Settings 与对外 REST 路由。宿主提供默认执行路径。 |
 | 一次插件调用 | 宿主把调用相关身份、作用域、已生效的插件配置及获准使用的接口交给 `ctx`。模型或外部调用方提供业务参数。 |
-| 工具调用 | Code Mode 可调用当轮获准的业务工具。`direct` 为同一工具增加模型原生入口。两条路径共用逻辑 Tool ID、宿主授权、执行者绑定和回执处理，每次调用各有独立 ToolCall。第三方 MCP 工具须从 OI Service 接入。 |
+| 工具调用 | Code Mode 可调用当轮获准的业务工具。`direct` 为同一工具增加模型原生入口。两条路径按同一工具名和目标解析逻辑 Tool ID，共用宿主授权、执行者绑定和回执处理，每次调用各有独立 ToolCall。第三方 MCP 工具须从 OI Service 接入。 |
 
 自我管理、跨 Agent 管理与插件开发分别授权。当前 Agent 通过内置工具维护自己的定义，通过 [OI 管理入口](oi-integration.md#ra-management)操作其他获准目标。插件开发按版本核对指南并通过真实调用验证。Run 内按需开启、文档注册的具体接口、工具命名和订阅映射仍可在实现时细化。[Agent 操作契约](../reference/contracts.md#agent-操作-harness)

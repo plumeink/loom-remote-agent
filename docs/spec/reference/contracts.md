@@ -49,7 +49,7 @@
 
 当用户明确写出一个工具 ID 时，宿主核对发言人、原话和工具用途后，可在事件的 `host_context.discovery_hint` 中填入该 ID。例如 One 只为本人点名的只读工具提名，用户写“用 obsidian.search_notes 查一次”，首轮即可带上该工具的签名。RA 只接受 Run 首轮单条 `source=user` 输入，要求 `content` 为不超过 16 KiB 的文本，若有对象型 `payload` 则其 `text` 须与原话相同。原话中须唯一完整命中本轮目录里的该 ID，且工具来自宿主、可直接调用、已设为延迟展示并通过当前授权复核。显式提到 `search_tools`、分支、转交、合流、进度或收尾请求均不走此路径。历史消息、工具回执与宿主补充材料不参与匹配。
 
-提名字段不进入模型的宿主快照正文。签名只随首个推理请求展示，不写入 Run 的搜索结果或后续 Session。模型自行决定是否调用。执行和恢复时按实际获采纳的模型请求核对延迟工具的原生函数名，派发前仍复核授权和修订。若后面还需要同一工具，照常调用 `search_tools`。
+提名字段不进入模型的宿主快照正文。内部 ID 只用于匹配，模型按[统一调用名](oi-http-workspaces.md#tool-exposure)使用签名，例如 `obsidian_search_notes`。签名只随首个推理请求展示，不写入 Run 的搜索结果或后续 Session。模型自行决定是否调用。执行和恢复时按实际获采纳的模型请求核对延迟工具的原生函数名，派发前仍复核授权和修订。若后面还需要同一工具，照常调用 `search_tools`。
 
 分组只供搜索，不能批量授权宿主工具。搜索核对实际授权和本轮目录，执行时再查。隐藏成员不能通过猜测函数名绕过披露，搜索也不能引入尚未授予的能力。可运行 `python -B tests/acceptance_host_tools.py -v` 检查五十余种工具的筛选、原生调用、跨 Run 清空、小范围委派、撤权与重试。
 
@@ -63,7 +63,7 @@ RA 每次派发都复核有效授权与运行租约，通过 POST 发送 `{owner
 
 宿主可在 `host_context.data` 中附带有界环境观察，例如候选题名、来源引用、版本与尚未核实的归属。接入方按本次主体、模型、受众及用途控制范围和预算。RA 原样传递这些观察。候选命中不会自动提名工具、授予权限或触发读取。已获准且直接展示的工具可以当轮使用，延迟展示的工具沿用 `search_tools`。`discovery_hint` 保持上文对用户原话的要求。
 
-组装时先定位当前 Run 中最近的 `one.*` 或 `context.joined` 输入，再验证其快照。缺少快照或 `data` 类型不合要求时，本次无状态投影，不能沿用更早的环境或工具更新。普通 RA 补充消息和进度询问不切换宿主输入。新的 Run 或交接后的 Session 需要独立准备观察。模型通过 `sessions.history` 和 `events.search` 回查这些事件时，仅去掉事件顶层的 `host_context`，保留消息正文、业务载荷和实际回执。原始事件和原 ModelCall 仍供获授权方核对。
+组装时先定位当前 Run 中最近的 `one.*` 或 `context.joined` 输入，再验证其快照。缺少快照或 `data` 类型不合要求时，本次无状态投影，不能沿用更早的环境或工具更新。普通 RA 补充消息和进度询问不切换宿主输入。新的 Run 或交接后的 Session 需要独立准备观察。模型通过 `sessions_history` 和 `events_search` 回查这些事件时，仅去掉事件顶层的 `host_context`，保留消息正文、业务载荷和实际回执。原始事件和原 ModelCall 仍供获授权方核对。
 
 当本次直接调用的宿主工具有新材料时，接收端可在 HTTP 成功响应中设置 `Loom-Host-Context: 1`，返回以下结构。整个响应仍受 1 MiB 和凭证检查限制。
 
@@ -154,7 +154,7 @@ HTTP 422 只返回固定的 `error` 值。模型因长度停止时为 `interpret
 
 目标 Session 的账户可通过 `POST /api/sessions/{id}/wakeups` 登记，并用 `GET /api/sessions/{id}/wakeups?key=report` 查当前状态。单独的来源令牌无此权限。运行时从当前 Run 取得身份与目标。请求体不接受外部指定 Agent、Session 或 owner。
 
-Agent 显式绑定 `{"tool":"set_wakeup"}` 后可用下表参数调用宿主工具，遵循原生工具名转义，模型收到 `set_uwakeup`。到期可能消耗新一轮模型额度，因此标准模板、`loom.daily` 和仅能自管工具的 Agent 均不会自动获权。管理员可在 `grants.tools` 显式授权该工具供 Agent 选用。解绑阻止以该工具发起后续登记，已生效的提醒仍需按原键撤销。
+Agent 显式绑定 `{"tool":"set_wakeup"}` 后可用下表参数调用宿主工具 `set_wakeup`。到期可能消耗新一轮模型额度，因此标准模板、`loom.daily` 和仅能自管工具的 Agent 均不会自动获权。管理员可在 `grants.tools` 显式授权该工具供 Agent 选用。解绑阻止以该工具发起后续登记，已生效的提醒仍需按原键撤销。
 
 | 操作 | 请求体示例 | 规则 |
 | --- | --- | --- |
@@ -180,13 +180,15 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 
 ### RA 内置工具与 OI 执行的边界
 
+模型只按目录中的 `snake_case` 名称调用，例如 `ask_user`、`self_get` 和 `device_apps`。管理接口、工具绑定和授权名单仍使用内部 ID。原生声明和受限委托按[同一规则](oi-http-workspaces.md#tool-exposure)解析名称与目标。
+
 按操作实际管理的对象划分职责。`direct` 和 Code Mode 描述模型怎样发起调用，不能决定调用在哪里执行或扩大权限。
 
 | 操作 | 执行与授权 |
 | --- | --- |
 | 当前 Agent 的定义、上下文、会话历史、Note 和 Goal | RA 按当前身份和授权提供内置能力。[`loom.self`](agent-management.md#self) 只作用于当前 Agent，维护自身无需连接 OIS。 |
 | 管理其他 Agent、指定会话、运行与共享资源 | Agent 使用按需发布的 [`remote-agent` Service](agent-management.md#actions)。WebUI/API 与内置工具复用 RA 的资源校验。插件管理权不附带宿主文件和进程访问权。 |
-| `search_tools` 与 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) | 前者检索本轮目录，后者按[刷新范围](agent-management.md#refresh-context)工作。只刷新工具时，由 RA 复核当前 Session 已批准的范围并返回刷新结果。刷新成功后原 Run 从下一次 ModelCall 使用新目录。新增的普通成员通过搜索和 Code Mode 使用，保持原 `direct` 列表稳定。刷新不能替代配对、选用 Service 或审批。[在途调用规则](../architecture/runtime.md#run-tool-refresh) |
+| `search_tools` 与 [`refresh_context({"scopes":["tools"]})`](oi-http-workspaces.md#refresh-tools) | 前者检索本轮目录，后者按[刷新范围](agent-management.md#refresh-context)工作。只刷新工具时，由 RA 复核当前 Session 已批准的范围并返回刷新结果。刷新成功后原 Run 从下一次 ModelCall 使用新目录。原生工具、搜索和 Code Mode 同步采用新的签名和目标。刷新不能替代配对、选用 Service 或审批。[在途调用规则](../architecture/runtime.md#run-tool-refresh) |
 | 文件工具、Shell、外部 MCP 与模型提交的程序 | RA 按原 ToolCall 记录授权及绑定，经 OI 交给目标实现。即便 `code_exec` 是模型的直接入口，程序仍由 [Code Mode OIApp](../architecture/oi-integration.md#code-mode) 执行。若目标是 RA HOME，文件调用也经过 OIS，由 RA 自己提供受限文件契约。 |
 
 ### 首版插件与工具接入约定
@@ -200,7 +202,7 @@ Rust 宿主通过 `PluginProvider` 加载和调用扩展，首版使用 `LuaPlug
 | 工具集 | Agent 绑定获准的 Toolset。宿主按成员授权、去重并绑定版本。修改集合或下线连接后，在途调用仍按原绑定关联回执。[来源、配置与派发](tool-sources.md) |
 | 外部操作恢复 | 工具适配器声明首次受理回执丢失后，外部服务支持哪些查询或幂等重试方式。宿主对原生和 Code Mode 调用使用同一套[恢复规则](#外部工具的恢复能力)。 |
 | 自定义 Lua | 独立及随包 Lua 工具按来源登记处理函数。旧直连 MCP 示例仅供[历史回归](tool-sources.md)。 |
-| OI Service 接入 | 按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区用 `{workspace_alias}_{action}`，获授的标准成员默认支持 direct 与 Code Mode。扩展成员和普通 Service 默认搜索后在 Code Mode 调用，普通 Service 用 `{service}_{action}`。[装配与去重](oi-http-workspaces.md#tool-exposure) · [目标与验收](../goals/oi-http-workspaces.md) |
+| OI Service 接入 | 按用途区分管理、工作区执行与普通 Service。Agent 和 Session 分别多选工作区与普通 Service。工作区标准成员按操作名调用，如 `read_file`，默认支持 direct 与 Code Mode。扩展成员和普通 Service 按 App 与发布名组成工具名，如 `browser_navigate`，默认搜索后在 Code Mode 调用。多个候选时用 `target` 选定目标。[装配与去重](oi-http-workspaces.md#tool-exposure) · [目标与验收](../goals/oi-http-workspaces.md) |
 | 系统指令 | Run 受理时绑定 Agent 的所有者指令和自写指令，显式[刷新](agent-management.md#refresh-context)后从下一次模型调用采用变更。工具、工具集及其他插件可注册、刷新、撤出 section，后续每次模型调用前核对 section 的变化 |
 | 压缩和历史切点 | 压缩保留对所覆盖历史的追溯。派生子 Session 可引用原 Event。父 Run 中已经派发的工具及其迟到结果仍按原调用关联 |
 
@@ -214,10 +216,10 @@ Code Mode 的 Lua 执行环境由 OI 提供。压缩设计可对照[归档中的
 
 | 操作 | 模型表达的意图 | 宿主核对与返回 |
 | --- | --- | --- |
-| `context.fork` | `branches` 各项给名称、`simulate` 或 `inspect` 和任务，可附 `refs`。可用 `wait_for_results=true` 同时登记等待。 | 根据真实 Run 确定所有者、Agent、当前 Session、事项与代数、调用键、预算、切点和返回地址。返回组、子 Session ID、切点和受理状态。 |
-| `context.join` | 指定 `group`，可按 `child_session_ids` 选该组子集，设 RFC 3339 格式的 `until`。可用 `action=cancel` 取消未准备好结果的等待。 | 默认整组，等待有期限。逐项验证归属与去向，冲突则整批拒绝。取消运行仍走既有停止入口。 |
+| `context_fork` | `branches` 各项给名称、`simulate` 或 `inspect` 和任务，可附 `refs`。可用 `wait_for_results=true` 同时登记等待。 | 根据真实 Run 确定所有者、Agent、当前 Session、事项与代数、调用键、预算、切点和返回地址。返回组、子 Session ID、切点和受理状态。 |
+| `context_join` | 指定 `group`，可按 `child_session_ids` 选该组子集，设 RFC 3339 格式的 `until`。可用 `action=cancel` 取消未准备好结果的等待。 | 默认整组，等待有期限。逐项验证归属与去向，冲突则整批拒绝。取消运行仍走既有停止入口。 |
 
-[本仓内置描述与派生路径](../../../src/store/matter/forks.rs)将 `inspect` 限在获准的本地 `sessions.history` 读取，历史前缀按条目物化。外部调查读取、长历史分段复用和跨权限重建须按目标另验。等待与结果记录见[接回路径](../../../src/store/matter/forks/joins.rs)。
+[本仓内置描述与派生路径](../../../src/store/matter/forks.rs)将 `inspect` 限在获准的本地 `sessions_history` 读取，历史前缀按条目物化。外部调查读取、长历史分段复用和跨权限重建须按目标另验。等待与结果记录见[接回路径](../../../src/store/matter/forks/joins.rs)。
 
 `accepted` 只确认受理，`waiting` 表明等待已持久登记，`ready` 才能读取结果。原操作重试沿用请求键与规范化参数。`stale_head` 时旧执行者退出，`scope_denied` 时缩小范围，`budget_exhausted` 时回到原会话，`idempotency_conflict` 时核对原请求。禁止换键盲重试。模型不得指定任意父会话、行号、接收者或凭据。[执行与恢复](../architecture/runtime.md#context-branch)
 
@@ -295,7 +297,7 @@ Code Mode 的 Lua 执行环境由 OI 提供。压缩设计可对照[归档中的
 
 | 能力 | 入口 | 应能演示的行为 |
 | --- | --- | --- |
-| 日常查询 | `sessions.history()`、`events.search(scope: current_agent_inbox)`、`write_note`、`search_notes`、`read_note` | 从调用上下文绑定身份，回看当前会话历史或直接收件，并按权限使用 [Note](#notes)。 |
+| 日常查询 | `sessions_history()`、`events_search(scope: current_agent_inbox)`、`write_note`、`search_notes`、`read_note` | 从调用上下文绑定身份，回看当前会话历史或直接收件，并按权限使用 [Note](#notes)。 |
 | 当前 Agent | `loom.self` | 查看自己，按字段授权调整配置、预览、恢复与刷新。 |
 | RA 管理 | `remote-agent` 的获准 Service 成员 | 按操作和目标独立授权，允许只交办、只查询或开放限定的修改。 |
 | 查实例和读指南 | `harness.inspect`、`harness.docs` | 查询可见版本和匹配的扩展指南。查阅文档独立于安装和启用权限。 |

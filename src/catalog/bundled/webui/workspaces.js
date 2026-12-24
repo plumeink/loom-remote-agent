@@ -17,8 +17,8 @@ window.LoomWorkspaces = (() => {
     return !p.host || p.host === label ? label : p.host + ' / ' + label;
   };
   const projectTitle = p => deviceLabel(p.host) ? p.name || p.workspace_ref : projectLabel(p);
-  const projectNote = p => [deviceLabel(p.host) || p.instance,
-    p.alias && !deviceLabel(p.alias) && p.alias + '_…'].filter(Boolean).join(' · ');
+  const projectNote = p => [p.host_name || deviceLabel(p.host) || p.instance, p.host_os,
+    p.target || (p.alias && !deviceLabel(p.alias) && p.alias)].filter(Boolean).join(' · ');
   function describeDevice(element, project) {
     if (deviceLabel(project.host)) element.title = [project.host, project.instance].filter(Boolean).join(' · ');
   }
@@ -28,16 +28,18 @@ window.LoomWorkspaces = (() => {
   function toolLabel(call, projects = []) {
     const id = call.tool_id;
     if (!id) return call.tool_call_id ? '工具调用 ' + call.tool_call_id.slice(-6) : '工具';
-    const binding = call.binding || call.directory?.find(t => t.id === id)?.binding;
-    const scope = call.tool_scope || binding?.workspace?.alias || binding?.service;
+    const row = call.directory?.find(t => t.id === id);
+    const binding = call.binding || row?.binding;
+    const scope = row?.target || call.tool_scope || binding?.workspace?.alias || binding?.service;
     const dot = id.lastIndexOf('.');
     const member = id.slice(dot + 1);
-    if (scope) return scope + ' · ' + member;
+    if (scope) return scope + ' · ' + (row?.model_name || member);
     if (dot === id.indexOf('.')) return id;
     const set = id.slice(0, dot);
     // A Service can be shared. Never guess the workspace from the active selection.
     const matches = projects.filter(p => p.instance + '.' + p.service === set && p.actions?.includes(member));
-    return matches.length === 1 && matches[0].alias ? matches[0].alias + ' · ' + member : member;
+    const target = matches.length === 1 && (matches[0].target || matches[0].alias);
+    return target ? target + ' · ' + member : member;
   }
   const defaultServices = services => services.filter(s => s.kind === 'ordinary' || s.kind === 'device-app').map(s => s.id);
   const serviceNote = s => [s.kind === 'host-manager' && '设备管理', s.kind === 'device-app' && '设备应用', s.instance, s.host, s.name && s.name !== s.service && s.service].filter(Boolean).join(' · ') || s.id;
@@ -515,8 +517,8 @@ window.LoomWorkspaces = (() => {
         field('directory', '项目子目录', record?.directory || '', 'text',
           {placeholder:'例如 projects/loom-one', hint:'使用相对于所选环境的目录。留空使用环境根目录。'}),
         field('apps', '可用 App', appPicker, 'custom'),
-        field('alias', '工具名前缀', record?.alias || '', 'text',
-          {maxLength:40, placeholder:'留空自动生成', hint:'支持字母、数字、下划线和连字符。改名称不会修改前缀。'}),
+        field('alias', '工作区目标别名', record?.alias || '', 'text',
+          {maxLength:40, placeholder:'留空自动生成', hint:'支持字母、数字、下划线和连字符。别名用于 target，修改显示名不影响它。'}),
       ], async values => {
         values.name = values.name.trim();
         values.directory = values.directory.trim();
@@ -554,7 +556,7 @@ window.LoomWorkspaces = (() => {
       const top = node('div', 'oi-service-head');
       const title = node('div');
       title.append(node('h4', '', p.name || p.workspace_ref || p.workspace_id),
-        node('small', '', [p.alias && p.alias + '_…', p.environment, p.directory].filter(Boolean).join(' · ')));
+        node('small', '', [p.target || p.alias, p.environment, p.directory].filter(Boolean).join(' · ')));
       // A host without a management Service can still execute a project. Only
       // its execution entry tells us whether that workspace is available.
       const status = p.status || (p.ready ? 'ready' : 'unavailable');
@@ -632,7 +634,7 @@ window.LoomWorkspaces = (() => {
           } while (cursor);
           for (const row of rows) {
             const p = projects.get(row.workspace_id);
-            projects.set(row.workspace_id, {...row, alias:p?.alias || row.alias, error:row.error || p?.error,
+            projects.set(row.workspace_id, {...row, alias:p?.alias || row.alias, target:p?.target, error:row.error || p?.error,
               ready:p?.ready, service:p?.service, admitted:p?.admitted,
               actions:p?.actions, sessions:p?.sessions || row.sessions, workspace_ref:p?.workspace_ref});
           }

@@ -16,7 +16,8 @@
 | Event | 一个发生过的事实。保存来源与必要的关联，使同一内容能被多次投递、选入多个会话或供插件观察。 |
 | 来源与投递安排 | 来源提供事实。投递安排根据直接请求、时间或来源条件决定何时向哪些目标投递。Lua 规则可选择投递内容和目标。评审名称为 `EventSource`、`Dispatch`。 |
 | 投递与收件 | 一次实际投递连接一个 Event 与一个目标 Agent 或 Session。目标的 Inbox 保存收件记录；是否留档、发起新工作或接续已有 Run，由消费意图和目标状态决定。评审名称为 `EventDelivery`。 |
-| 工具目录修订（目标） | 一次模型请求可检索的成员和固定来源。主动刷新可在原 Run 的两次 ModelCall 间更新修订。同批工具、审批及在途委托沿用各自的原修订。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) |
+| 工具名与目标 | 工具名说明操作，例如 `read_file`。`target` 从该操作获准的候选中指定执行位置，例如 `desk-a/loom`。模型使用这两个值，宿主保留对应的内部工具 ID 和固定来源。[调用契约](../reference/oi-http-workspaces.md#tool-exposure) |
+| 工具目录修订 | 一次模型请求可检索的成员、签名、目标和固定来源。主动刷新可在原 Run 的两次 ModelCall 间更新修订。同批工具、审批及在途委托沿用各自的原修订。[刷新规则](../reference/oi-http-workspaces.md#refresh-tools) |
 | ModelCall 与 ToolCall | ModelCall 关联一次推理决定、相应输入和结果。故障切换时应能追溯实际模型。每项工具执行可独立关联其请求与回执。Code Mode 的外层调用与内部子调用分别保留身份。 |
 | Note | 归属一个 Session、由宿主在 HOME 保存的 Markdown 文本，有描述、正文和稳定引用 `note_ref`。Agent 可主动写 Note，超出存储阈值的工具文本也可自动保存为 Note。原回执保留预览和引用，Session 历史和结果 Event 可引用同一份原始版本。可按描述发现、按引用读全文或指定正文行。[Note 契约](../reference/contracts.md#notes) |
 | Message list | 某次模型调用使用的有序输入。从当前 Session 选定的 Event、工具结果、图片等材料组装而成。需要重用的材料和版本可被引用，每次组装允许编辑和排序。 |

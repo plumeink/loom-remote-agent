@@ -387,8 +387,9 @@ def run(cli, folder, stack):
     trace = {}
 
     def invoke(sid, name, args):
-        svc = "oi-admin" if sid == author else "workbench"
-        model.choice = (svc + "_" + name, args)
+        package = ("loom_oi" if sid == author else
+                   {"capture_a": "computer_use", "view_on_a": "filesystem"}.get(name, "skills"))
+        model.choice = (package + "_" + name, args)
         rid = app.send(sid, "Call " + name)["run_id"]
         r = app.wait(rid, timeout=30)
         assert r["status"] == "completed", (

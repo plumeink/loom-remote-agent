@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from harness import Instance
 
 
-SELF = {"self_dget", "self_dcapabilities", "self_dhistory", "context_dpreview"}
+SELF = {"self_get", "self_capabilities", "self_history", "context_preview"}
 FILES = ["list_directory", "find_files", "search_content", "read_file",
          "write_file", "edit_file", "view_image"]
 SHELL = ["exec_command", "write_stdin"]
@@ -74,11 +74,11 @@ class OiPeer(BaseHTTPRequestHandler):
             function = None
             if last["role"] == "user" and isinstance(last["content"], str):
                 if last["content"] == "Read the image format via Lua":
-                    name, args = "code_exec", {"code": "return tools.call('workbench_view_on_a', {}).content[1].mimeType"}
+                    name, args = "code_exec", {"code": "return tools.call('filesystem_view_on_a', {}).content[1].mimeType"}
                 elif last["content"].startswith("use "):
                     name, args = json.loads(last["content"][4:])
                 else:
-                    name, args = "search_tools", {"query": "workbench_view_on_a"}
+                    name, args = "search_tools", {"query": "filesystem_view_on_a"}
                 function = {"name": name, "arguments": json.dumps(args)}
             elif last["role"] == "tool":
                 found = json.loads(last["content"])
@@ -335,31 +335,37 @@ class InternalTools(unittest.TestCase):
                 self.assertEqual(call["binding"]["service"], expected)
                 self.assertEqual(call["oi_call_id"], "oi-" + expected)
 
-            assert_project(invoke(sessions[0], "mac_exec_command", {"cmd": "pwd"}), "project-one")
+            assert_project(invoke(sessions[0], "exec_command", {"cmd": "pwd"}), "project-one")
             self.assertEqual(
                 {tool["function"]["name"] for tool in peer.models[0]["tools"]},
-                {"mac_" + action for action in actions} | SELF | {"search_tools", "refresh_context", "code_exec"},
+                set(actions) | SELF | {"search_tools", "refresh_context", "code_exec"},
             )
-            self.assertNotIn("docs_lookup", json.dumps(peer.models[0]["tools"]))
+            self.assertNotIn("filesystem_lookup", json.dumps(peer.models[0]["tools"]))
 
             def workspace_hint(request):
                 return next(m["content"] for m in request["messages"]
-                            if m["role"] == "system" and "Current workspace:" in m["content"])
+                            if m["role"] == "system" and "Environment" in m["content"])
 
-            self.assertIn('"workspace_ref":"one"', workspace_hint(peer.models[0]))
+            self.assertIn("mac/one", workspace_hint(peer.models[0]))
             second_start = len(peer.models)
             assert_project(invoke(sessions[1], "code_exec", {
-                "code": "return tools.call('mac_read_file', {path='result.txt'})",
+                "code": "return tools.call('read_file', {path='result.txt'})",
             }), "project-two")
-            self.assertEqual(peer.models[0]["tools"], peer.models[second_start]["tools"])
-            self.assertIn('"workspace_ref":"two"', workspace_hint(peer.models[second_start]))
-            assert_project(invoke(sessions[0], "mac_list_skills", {}), "project-one")
+            def schemas(req):
+                return {t["function"]["name"]: t["function"]["parameters"] for t in req["tools"]}
+            first, second = schemas(peer.models[0]), schemas(peer.models[second_start])
+            self.assertEqual(set(first), set(second))
+            self.assertEqual(first["read_file"]["properties"]["target"]["enum"], ["mac/one"])
+            self.assertEqual(second["read_file"]["properties"]["target"]["enum"], ["mac/two"])
+            self.assertIn("mac/two", workspace_hint(peer.models[second_start]))
+            assert_project(invoke(sessions[0], "list_skills", {}), "project-one")
 
-            denied, = invoke(sessions[1], "docs_lookup", {})
+            denied, = invoke(sessions[1], "filesystem_lookup", {})
             self.assertEqual(denied["status"], "failed")
             before = len(peer.calls)
-            found, program, child = invoke(sessions[1], "search_tools", {"query": "docs_lookup"})
-            self.assertEqual(found["result"]["items"][0]["id"], "office.docs.lookup")
+            found, program, child = invoke(sessions[1], "search_tools", {"query": "filesystem_lookup"})
+            self.assertEqual(found["result"]["items"][0]["name"], "filesystem_lookup")
+            self.assertNotIn("office.docs.lookup", str(found["result"]))
             self.assertEqual(child["parent_id"], program["id"])
             self.assertEqual(child["tool_id"], "office.docs.lookup")
             self.assertEqual(len(peer.calls), before + 1)
@@ -367,14 +373,14 @@ class InternalTools(unittest.TestCase):
             entered, release = threading.Event(), threading.Event()
             peer.model_gate = (entered, release)
             with ThreadPoolExecutor(max_workers=1) as pool:
-                active = pool.submit(invoke, sessions[0], "mac_read_file", {"path": "result.txt"})
+                active = pool.submit(invoke, sessions[0], "read_file", {"path": "result.txt"})
                 try:
                     self.assertTrue(entered.wait(8), "first workspace model call was not reached")
                     app.api("PATCH", "sessions/" + sessions[0], {"workspace": profiles[1]})
                 finally:
                     release.set()
                 assert_project(active.result(timeout=15), "project-one")
-            assert_project(invoke(sessions[0], "mac_read_file", {"path": "result.txt"}), "project-two")
+            assert_project(invoke(sessions[0], "read_file", {"path": "result.txt"}), "project-two")
 
     def test_service_grants_sync_calls_and_native_images(self):
         peer, base, env = self.start_peer()
@@ -461,8 +467,8 @@ class InternalTools(unittest.TestCase):
             peer.services["workbench"].append("new_tool")
             refresh()
             self.assertEqual(names("none"), [])
-            self.assertEqual(names("single"), ["workbench_view_on_a"])
-            self.assertEqual(names("whole"), ["workbench_new_tool", "workbench_view_on_a"])
+            self.assertEqual(names("single"), ["filesystem_view_on_a"])
+            self.assertEqual(names("whole"), ["filesystem_new_tool", "filesystem_view_on_a"])
             sid = app.api("POST", "sessions", {"agent_id": "whole"})["id"]
             rid = app.send(sid, "Read the image")["run_id"]
             run = app.wait(rid)
@@ -471,7 +477,7 @@ class InternalTools(unittest.TestCase):
             )
             search, program, call = app.api("GET", "runs/" + rid + "/tool-calls")
             self.assertEqual(search["tool_id"], "search_tools")
-            self.assertEqual(search["result"]["items"][0]["name"], "workbench_view_on_a")
+            self.assertEqual(search["result"]["items"][0]["name"], "filesystem_view_on_a")
             self.assertEqual((program["tool_id"], call["parent_id"]), ("code_exec", program["id"]))
             self.assertEqual(call["tool_id"], set_id + ".view_on_a")
             self.assertEqual(call["oi_call_id"], "oi-42")
@@ -525,8 +531,10 @@ class InternalTools(unittest.TestCase):
                 "tools": binding + [{"toolset": "office.other"}],
                 "grants": {"toolsets": [set_id, "office.other"]},
             })
-            self.assertIn("other_view_on_a", names("whole"))
-            self.assertIn("workbench_view_on_a", names("whole"))
+            self.assertEqual(names("whole").count("filesystem_view_on_a"), 2)
+            routes = {t["target"] for t in app.api("GET", "agents/whole/tools")
+                      if t.get("model_name") == "filesystem_view_on_a"}
+            self.assertEqual(routes, {"workbench", "other"})
             admin("PATCH", "agents/whole", {"tools": binding, "grants": {"toolsets": [set_id]}})
             peer.fail_list = "workbench"
             status = refresh()

@@ -109,15 +109,16 @@ class ManagedWorkspaces(unittest.TestCase):
             self.assertEqual(len(direct), 11)
             self.assertTrue(all(t["direct"] for t in direct))
             self.assertEqual({t["model_name"] for t in direct},
-                             {"mac_" + name for name in FILES + SHELL + SKILLS})
+                             set(FILES + SHELL + SKILLS))
+            self.assertEqual({t["target"] for t in direct}, {"mac/one"})
             self.assertTrue(all(t["binding"]["member"].endswith("_one") for t in direct))
 
             sessions = [app.api("POST", "sessions", {"agent_id": "primary",
                                                      "workspace": choices[ref]})["id"]
                         for ref in ("one", "two")]
             for sid, project, request in [
-                (sessions[0], "one", ["mac_read_file", {"path": "result.txt"}]),
-                (sessions[1], "two", ["code_exec", {"code": "return tools.call('mac_read_file', {})"}]),
+                (sessions[0], "one", ["read_file", {"path": "result.txt"}]),
+                (sessions[1], "two", ["code_exec", {"code": "return tools.call('read_file', {})"}]),
             ]:
                 rid = app.send(sid, "use " + json.dumps(request))["run_id"]
                 run = app.wait(rid)
@@ -132,7 +133,7 @@ class ManagedWorkspaces(unittest.TestCase):
             entered, release = threading.Event(), threading.Event()
             peer.model_gate = (entered, release)
             try:
-                rid = app.send(sessions[0], 'use ["mac_read_file", {}]')["run_id"]
+                rid = app.send(sessions[0], 'use ["read_file", {}]')["run_id"]
                 self.assertTrue(entered.wait(5))
                 peer.catalog = [local]
                 wait_for({"home": 11})

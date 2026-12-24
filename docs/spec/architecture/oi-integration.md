@@ -153,7 +153,7 @@ sequenceDiagram
 ```
 
 - **批准的是具体变更。** 同一人拥有全部缺项的决定权时只需确认一次，多方管理则分别满足各方授权。只有被批准的真实 Host、实例和成员匹配才能接入。发布修订尚未可见时按原计划核对，不能重装。范围变化、别名冲突、主动移除或撤权时停止受影响的步骤。
-- **单独刷新工具。** 变更事件只触发同步。`refresh_context({"scopes":["tools"]})` 由 RA 处理，成功后在原 Run 的下一次 ModelCall 使用新目录；原生工具列表保持稳定。审批、重试和在途脚本仍绑定各自的原修订。[刷新契约](../reference/oi-http-workspaces.md#refresh-tools)
+- **单独刷新工具。** 变更事件只触发同步。`refresh_context({"scopes":["tools"]})` 由 RA 处理，成功后在原 Run 的下一次 ModelCall 更新原生签名、搜索目录和 Lua 委托可见的目标。审批、重试和在途脚本仍绑定各自的原修订。[刷新契约](../reference/oi-http-workspaces.md#refresh-tools)
 - **从原记录接续。** Run 停止后，迟到的发布或安装结果只用于核对；不能据此自动选入或打开网页。重启后按持久化的计划、请求和目录修订去重。Browser 的 `session_id` 由目标实例返回，禁止把 RA 对话 ID 填进去。[Windows 验收](../goals/oi-http-workspaces.md#windows-bundle)
 
 <a id="storage"></a>
@@ -227,7 +227,7 @@ sequenceDiagram
 
 ### 临时执行
 
-1. **固定工具视图。** RA 按[本轮目录](../reference/oi-http-workspaces.md#tool-exposure)解析授权的执行器和候选工具。`search_tools`、`direct` 与 Lua 中的工具名称依据同一份映射。授权快照是上限，当前权限仍须满足。每次 ModelCall 和父委托固定各自的目录修订。获准的新成员可经[主动刷新](../reference/oi-http-workspaces.md#refresh-tools)在下次模型请求使用，未刷新则在下一 Run 装配。不能因为选择了两个 OIS，就自动允许它们共享数据。
+1. **固定工具视图。** RA 按[本轮目录](../reference/oi-http-workspaces.md#tool-exposure)解析授权的执行器和候选工具。`search_tools`、`direct` 与 Lua 依据同一份映射解析模型工具名和 `target`。模型按操作选目标，内部 ID 留给宿主核权及追溯。授权快照是上限，当前权限仍须满足。每次 ModelCall 和父委托固定各自的目录修订。获准的新成员可经[主动刷新](../reference/oi-http-workspaces.md#refresh-tools)在下次模型请求使用，未刷新则在下一 Run 装配。不能因为选择了两个 OIS，就自动允许它们共享数据。
 2. **登记外层调用。** 保留模型的 `code_exec({code})`，允许另传结构化 `input`，省略时使用空对象。RA 持久登记外层 ToolCall，经原生调用路径请求已选 `code-mode` 实例的 `execute(code, input)`。委托随受信调用上下文传递，限定父请求、执行实例、可用工具及绑定、期限和调用预算。模型不能在 `input` 中扩大范围。RA 保留执行标识与父调用的对应关系。
 3. **逐项委托。** `tools.call` 和 `tools.parallel` 的每个子请求分别核验。以父调用和稳定子请求标识判重，同键异参拒绝。每项保留独立 ToolCall、实际绑定、审批依据、执行 ID 与回执。等待审批和工具结果期间，程序可以挂起，SDK 继续收包。
 4. **恢复外层。** 子结果先交给等待它的程序。RA 按授权记录可见结果或受限引用。程序汇总后，只有外层工具结果进入对应模型请求的历史。子调用回执和审批结果都不会自行开启新一轮推理。
@@ -236,8 +236,8 @@ sequenceDiagram
 
 | 条件 | 路径 |
 | --- | --- |
-| 执行器和目标同属一个 OIS，OIS 能等价执行本轮约束、审批及审计 | OIS 校验委托和当前授权，以固定来源走普通 Service 调用。先持久登记子请求，再派发。将可核验的子调用记录及回执按父请求返回，RA 据此关联子 ToolCall，不二次派发。 |
-| 跨 OIS，或需要 RA 判定工作区、确认审批等 | 执行器经自身 OIS 和 OIC SDK 回调原 RA 的受限委托入口。RA 核验父调用仍有效，按父委托固定的目录修订解析名称，复核参数、权限和结果共享范围，登记子 ToolCall。通过目标 OIS 对应的绑定[发起调用](#outbound)，再按原委托返回获准结果。 |
+| 同一操作的所有候选目标和执行器同属一个 OIS，且能等价执行本轮约束、审批及审计 | OIS 校验委托和当前授权，按委托提供的候选集核对目标，以固定来源走普通 Service 调用。先持久登记子请求，再派发。将可核验的子调用记录及回执按父请求返回，RA 据此关联子 ToolCall，不二次派发。 |
+| 任一候选跨 OIS，或需要 RA 判定工作区、确认审批等 | 执行器经自身 OIS 和 OIC SDK 回调原 RA 的受限委托入口。RA 核验父调用仍有效，按父委托固定的目录修订解析名称和目标，复核参数、权限和结果共享范围，登记子 ToolCall。通过目标 OIS 对应的绑定[发起调用](#outbound)，再按原委托返回获准结果。 |
 | 缺少有效委托、无法保证所需约束或不允许执行器接收所需数据 | 拒绝相应操作，告知原因。不得向执行器交出另一个 OIS 的凭据、改用执行器自身的广泛权限或退回 RA 本机执行。 |
 
 例如执行器在 A 域，脚本要读 B 域的 `README.md`。A 只持有本次委托。只有获准将文件内容交给 A，RA 才向 B 发起读取。回传时再次核验可见范围。回调仅处理可验证的在途父请求，不经 `call_agent`，无需开放 Agent 入口，不能凭一个工具名称或 Session ID 发起任意调用。
@@ -248,7 +248,7 @@ Run 取消、委托到期或撤权后停止受理相应新子调用。向 OI 请
 
 模型在取得对应管理 Action 后，可以保存源码、输入输出契约及说明，测试指定修订，再将修订发布为该 App 实例的 Action。是否进入 Service、谁能使用，另由 OIS 授权。RA 复用普通 Service 的搜索、选择和工具命名规则。发布本身不切换运行目录；主动刷新也不改变旧委托。已受理调用按原修订核对，旧绑定失效时不得改派新版本。
 
-以 [`read_pair` 示例](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 为例，第二个 Session 选择并获授 `utilities` 的该成员，保留默认 Service 别名。新 Run 通过 `search_tools` 找到 `utilities_read_pair`，再在 `code_exec` 中调用 `return tools.call("utilities_read_pair", {left = "a.md", right = "b.md"})`。模型只传文件路径。两个读取步骤由已发布程序执行，模型无需取得原脚本或底层文件工具的直接权限。
+以 [`read_pair` 示例](https://github.com/wyw-ai/loom-oi/blob/main/docs/spec/reference/code-mode.md) 为例，第二个 Session 选择并获授 `utilities` 的该成员。App 为 `code-mode`，发布名为 `read_pair`。新 Run 通过 `search_tools` 找到 `code_mode_read_pair`。当目标唯一且签名允许省略 `target` 时，在 `code_exec` 中调用 `return tools.call("code_mode_read_pair", {left = "a.md", right = "b.md"})`。两个读取步骤由已发布程序执行，模型无需取得原脚本或底层文件工具的直接权限。
 
 已发布程序使用独立的受限身份和明确绑定的依赖，不依赖创建者的临时委托、会话别名映射或凭据。其他 Session 可以只获授调用权，源码管理权和依赖的直接调用权需单独授权。RA 记录本次 Action 的调用及程序修订，内部执行明细按可见范围查询。[联验场景](../goals/project.md#code-mode-acceptance)
 

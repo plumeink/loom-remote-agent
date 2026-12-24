@@ -37,6 +37,28 @@ struct ServiceSnapshot {
     kind: String,
     host: Value,
     definitions: R<Vec<Value>>,
+    host_display: BTreeMap<String, Value>,
+}
+
+// Descriptive metadata is stored with the directory, not in the immutable
+// action definition. Renaming a computer cannot invalidate an in-flight call.
+fn host_display(service: &Value) -> BTreeMap<String, Value> {
+    let mut display = BTreeMap::new();
+    for action in array(&service["actions"]) {
+        let Some(host) = action["host"].as_str() else {
+            continue;
+        };
+        let mut info = json!({});
+        for key in ["host_name", "host_os"] {
+            if let Some(value) = action[key].as_str().filter(|s| !s.is_empty()) {
+                info[key] = json!(value);
+            }
+        }
+        if info.as_object().is_some_and(|m| !m.is_empty()) {
+            display.insert(host.to_owned(), info);
+        }
+    }
+    display
 }
 
 impl Catalog {
@@ -201,7 +223,7 @@ impl Catalog {
                 }
             }
             tools.push(json!({"id":format!("{set}.{name}"), "source":"oi","instance":instance,"toolset":set,
-                "binding":binding,"local_id":name,"model_name":format!("{sid}_{name}"),"input_schema":schema,
+                "binding":binding,"local_id":name,"input_schema":schema,
                 "description":remote["description"].as_str().unwrap_or(name),"direct":false,"effectful":true,
                 "instance_revision":inst["revision"],"settings_revision":oi_workspace::binding_revision(settings)}));
         }
@@ -210,6 +232,9 @@ impl Catalog {
         }
         if native {
             oi_workspace::bind_managed(service, &mut tools)?;
+        }
+        for tool in &mut tools {
+            oi_workspace::project_tool(tool, &Value::Null)?;
         }
         Ok(tools)
     }
@@ -257,6 +282,7 @@ impl Catalog {
                 id: key.into(),
                 kind: oi_workspace::service_kind(service).into(),
                 host: service.get("host").unwrap_or(&service["host_id"]).clone(),
+                host_display: host_display(service),
                 definitions: self
                     .oi_definitions(inst, settings, service, peers.and_then(|p| p.get(key)))
                     .await,
@@ -356,6 +382,7 @@ impl Catalog {
                         id: id.into(),
                         kind: String::new(),
                         host: Value::Null,
+                        host_display: BTreeMap::new(),
                         definitions: Err(e.clone()),
                     })
                     .collect(),
@@ -391,6 +418,9 @@ impl Catalog {
             match service.definitions {
                 Ok(tools) => {
                     set["ready"] = json!(true);
+                    if !service.host_display.is_empty() {
+                        set["host_display"] = json!(service.host_display);
+                    }
                     set["hosts"] = json!(
                         tools
                             .iter()

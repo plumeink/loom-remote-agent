@@ -6,6 +6,7 @@
 
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
+| 两台电脑都有同名项目和 Browser，怎样确认操作落在哪一台？ | [环境目录](reference/oi-http-workspaces.md#environment) · [工具名与目标参数](reference/oi-http-workspaces.md#tool-exposure) · [双 Host 交叉验收](goals/oi-http-workspaces.md#environment-targets) |
 | 从网页给 Agent 添加一台 Windows 电脑 | [目标](goals/oi-http-workspaces.md#device-join) · [插件边界](architecture/oi-integration.md#device-join) · [接口与权限](reference/oi-http-workspaces.md#device-join) |
 | 工具返回后如何带入相关旧经历、核对材料送达，并为答复留出一轮？ | [验收目标](goals/project.md#evidence-tests) · [批次与收尾](architecture/runtime.md#evidence-loop) · [宿主回执协议](reference/contracts.md#host-context) · [无效终答](reference/contracts.md#模型与交付) |
 | 关闭按需回忆后，新 Session 还能获得哪些当前认识？ | [投影与压缩](architecture/runtime.md#current-cognition) · [修订和撤回](reference/contracts.md#current-cognition) · [跨 Session 验收](goals/project.md#evidence-tests) |

@@ -56,7 +56,7 @@ fn install_adds_one_service_and_refreshes_current_run_exactly_once() -> Result<(
                 "tool",
                 "office.editor.read",
                 json!({"toolset":"office.editor","source":"oi","instance":"office",
-                "settings_revision":"r","binding":{"service":"editor","member":"read"}}),
+                "settings_revision":"r","binding":{"service":"editor","member":"read","source":{"app":"editor","action":"read","channel":"pc"}}}),
             ),
         ] {
             doc["id"] = json!(key);

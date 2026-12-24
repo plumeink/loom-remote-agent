@@ -10,7 +10,7 @@ import threading
 
 
 APP = "code-mode"
-WIRE = "device_uapps"
+WIRE = "device_apps"
 
 
 class Model(BaseHTTPRequestHandler):

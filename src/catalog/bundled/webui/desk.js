@@ -875,9 +875,9 @@ window.createLoomDesk = function createLoomDesk(client) {
         field('auto_workspaces', '自动接入新发现的工作区', settings.auto_workspaces !== false, 'checkbox',
           {hint:'新项目会出现在选择器，已有会话的选择保持不变。'}),
         field('refresh_interval_secs', '刷新间隔（秒）', settings.refresh_interval_secs || 5, 'number'),
-        field('workspace_aliases', '工作区的工具名前缀', settings.workspace_aliases || {}, 'json',
-          {advanced:true, hint:'按 workspace_ref 映射稳定别名，用于解决同名项目冲突。'}),
-        field('service_aliases', 'Service 的工具名前缀', settings.service_aliases || {}, 'json', {advanced:true}),
+        field('workspace_aliases', '工作区目标别名', settings.workspace_aliases || {}, 'json',
+          {advanced:true, hint:'按 workspace_ref 设置路由别名。同一设备的工作区和服务应使用不同别名，例如 pc/loom 中的 loom。'}),
+        field('service_aliases', 'Service 目标别名', settings.service_aliases || {}, 'json', {advanced:true, hint:'按 Service ID 设置目标别名，例如 pc/browser 中的 browser。工具名称不变。'}),
         field('workspaces', '手动登记的固定项目（可选）', settings.workspaces || [], 'json', {advanced:true}),
       ], async (values) => {
         await requestFor(actor, 'settings/' + eid(instance.id), 'PATCH', {...rev(settings), ...values,
@@ -905,9 +905,9 @@ window.createLoomDesk = function createLoomDesk(client) {
       }),
       field('service_credentials', 'Service 专用凭据', settings.service_credentials || {}, 'pairs'),
       field('workspaces', '已发布的项目工作区', settings.workspaces || [], 'json', {
-        advanced: true, hint: '每项填写 workspace_ref、host（工具名前缀）、service 和 channel；需要映射已发布的成员名时填写 members。',
+        advanced: true, hint: '每项填写 workspace_ref、host（主机标识）、service 和 channel；需要映射已发布的成员名时填写 members。',
       }),
-      field('service_aliases', '普通 Service 的工具名前缀', settings.service_aliases || {}, 'json', {
+      field('service_aliases', '普通 Service 目标别名', settings.service_aliases || {}, 'json', {
         advanced: true, hint: '默认使用 Service 名称。例如 {"workbench":"office_workbench"} 可区分同名服务。',
       }),
       field('refresh_interval_secs', '自动刷新间隔（秒）', settings.refresh_interval_secs || 30, 'number', { advanced: true }),
@@ -923,7 +923,7 @@ window.createLoomDesk = function createLoomDesk(client) {
         throw Error('请设置默认调用凭据，或为要使用的 Service 添加专用凭据。');
       if (!Array.isArray(v.workspaces)) throw Error('项目工作区应填写 JSON 数组。');
       if (!v.service_aliases || typeof v.service_aliases !== 'object' || Array.isArray(v.service_aliases))
-        throw Error('工具名前缀应填写以 Service 名称为键的 JSON 对象。');
+        throw Error('目标别名应填写以 Service 名称为键的 JSON 对象。');
       const interval = Number(v.refresh_interval_secs);
       if (!Number.isInteger(interval) || interval < 1 || interval > 86400) throw Error('刷新间隔应为 1 到 86400 秒的整数。');
       if (saved && saved.id !== id) throw Error('连接已创建为 ' + saved.id + '，请沿用这个名称继续配置。');

@@ -70,9 +70,9 @@ class PromptEvents(unittest.TestCase):
         sid = self.api("POST", "sessions", {"agent_id": a["id"]})["id"]
         patch = {"instructions": {"self": "new method"}, "tools": ["ask_user"]}
         responses = iter([
-            tool("self_dcapabilities", {"kind": "tool", "query": "ask_user"}),
-            tool("context_dpreview", {"patch": patch}),
-            tool("self_dupdate", {"expected_revision": a["revision"], "patch": patch}),
+            tool("self_capabilities", {"kind": "tool", "query": "ask_user"}),
+            tool("context_preview", {"patch": patch}),
+            tool("self_update", {"expected_revision": a["revision"], "patch": patch}),
             tool("refresh_context", {"scopes": ["tools"]}),
             answer("saved"), answer("next run"),
         ])
@@ -90,7 +90,7 @@ class PromptEvents(unittest.TestCase):
         self.assertEqual(self.app.wait(rid, timeout=15)["status"], "completed")
         last = self.provider.calls[-1]
         self.assertEqual(last["messages"][0]["content"], "owner policy\n\nnew method")
-        self.assertIn("ask_uuser", [t["function"]["name"] for t in last["tools"]])
+        self.assertIn("ask_user", [t["function"]["name"] for t in last["tools"]])
 
     def test_explicit_refresh_is_scoped_and_stable_in_the_current_run(self):
         agent = self.api("POST", "agents", {
@@ -99,7 +99,7 @@ class PromptEvents(unittest.TestCase):
         })
         sid = self.api("POST", "sessions", {"agent_id": "scoped"})["id"]
         responses = iter([
-            tool("self_dupdate", {"expected_revision": agent["revision"],
+            tool("self_update", {"expected_revision": agent["revision"],
                                   "patch": {"instructions": {"self": "verify the build"}}}),
             tool("refresh_context", {"scopes": ["skills"]}),
             tool("refresh_context", {"scopes": ["instructions"]}),
@@ -148,10 +148,10 @@ class PromptEvents(unittest.TestCase):
         def respond(_):
             if len(self.provider.calls) == 1:
                 updates.extend([save("intermediate"), save("current"), save("current")])
-                return tool("self_dget", {})
+                return tool("self_get", {})
             if len(self.provider.calls) == 2:
                 updates.append(save(""))
-                return tool("self_dget", {})
+                return tool("self_get", {})
             return answer("done")
         self.provider.respond = respond
         rid = self.app.send(sid, "long task")["run_id"]
@@ -181,7 +181,7 @@ class PromptEvents(unittest.TestCase):
 
     def test_refresh_survives_restart_and_is_isolated_to_the_requested_agent(self):
         waiting = []
-        self.provider.respond = lambda _: tool("ask_uuser", {"question": "which?"})
+        self.provider.respond = lambda _: tool("ask_user", {"question": "which?"})
         for name in ("a", "b"):
             self.api("POST", "agents", {"id": name, "system_prompt": "before-" + name})
         for name in ("a", "a", "b"):
@@ -258,7 +258,7 @@ class PromptEvents(unittest.TestCase):
     def test_legacy_waiting_run_resumes_from_its_snapshot_without_rewriting_history(self):
         self.api("POST", "agents", {"id": "legacy", "system_prompt": "pre-upgrade instructions"})
         sid = self.api("POST", "sessions", {"agent_id": "legacy"})["id"]
-        self.provider.respond = lambda _: tool("ask_uuser", {"question": "Which ticket?"})
+        self.provider.respond = lambda _: tool("ask_user", {"question": "Which ticket?"})
         rid = self.app.send(sid, "process the ticket")["run_id"]
         self.assertEqual(self.app.wait(rid, ("waiting", "failed"), timeout=15)["status"], "waiting")
         question, = self.api("GET", f"runs/{rid}/tool-calls")
@@ -352,7 +352,7 @@ class PromptEvents(unittest.TestCase):
         self.api("POST", "agents", {"id": "assistant", "system_prompt": "original-base"})
         sid = self.api("POST", "sessions", {"agent_id": "assistant"})["id"]
         responses = iter([
-            tool("ask_uuser", {"question": "Which build?"}),
+            tool("ask_user", {"question": "Which build?"}),
             answer("new Run completed"),
             answer("original Run resumed"),
         ])

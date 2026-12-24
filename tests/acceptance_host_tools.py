@@ -79,12 +79,12 @@ class HostTools(unittest.TestCase):
             self.assertNotIn(secret, text)
 
     def invoke(self, **kwargs):
-        responses = iter([tool("send_umain_umessage", kwargs), answer("done")])
+        responses = iter([tool("send_main_message", kwargs), answer("done")])
         self.provider.respond = lambda _: next(responses)
         self.rid = self.app.send(self.sid, "invoke")["run_id"]
         self.assertEqual(self.app.wait(self.rid, timeout=15)["status"], "completed")
         call, = self.api("GET", f"runs/{self.rid}/tool-calls")
-        self.assertIn("send_umain_umessage", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
+        self.assertIn("send_main_message", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
         self.assertFalse(self.provider.errors)
         self.no_secrets([call, self.provider.calls, self.api("GET", "agents/main/tools")])
         return call
@@ -128,9 +128,9 @@ class HostTools(unittest.TestCase):
         names = lambda p: [t["function"]["name"] for t in p["tools"]]
         answers = iter([
             tool("search_tools", {"query":"devices5","limit":5}),
-            tool("device_ditem_u31", {"mode":"read"}),
+            tool("device_item_31", {"mode":"read"}),
             tool("search_tools", {"query":"device.item_45"}),
-            tool("device_ditem_u45", {"mode":"read"}),
+            tool("device_item_45", {"mode":"read"}),
             answer("done"),
         ])
         self.provider.respond = lambda p: next(answers)
@@ -141,21 +141,21 @@ class HostTools(unittest.TestCase):
         self.assertIn("search_tools", names(initial))
         self.assertIn("devices5", json.dumps(initial["tools"]))
         self.assertNotIn("device.item_31", json.dumps(initial))
-        self.assertIn("send_umain_umessage", names(initial))
-        self.assertFalse(any(n.startswith("device_d") for n in names(initial)))
-        self.assertEqual([n for n in names(first) if n.startswith("device_d")],
-                         [f"device_ditem_u{i}" for i in range(30,35)])
-        self.assertIn("device_ditem_u45",names(second))
+        self.assertIn("send_main_message", names(initial))
+        self.assertFalse(any(n.startswith("device_item_") for n in names(initial)))
+        self.assertEqual([n for n in names(first) if n.startswith("device_item_")],
+                         [f"device_item_{i}" for i in range(30,35)])
+        self.assertIn("device_item_45",names(second))
         self.assertEqual([r[-1]["tool_id"] for r in self.requests], ["device.item_31","device.item_45"])
         self.provider.respond=lambda p:answer("new Run")
         self.app.wait(self.app.send(self.sid,"again")["run_id"],timeout=15)
-        self.assertFalse(any(n.startswith("device_d") for n in names(self.provider.calls[-1])))
+        self.assertFalse(any(n.startswith("device_item_") for n in names(self.provider.calls[-1])))
         self.api("POST","agents",{"id":"worker","tools":[self.group[0]["id"]]})
         sid=self.api("POST","sessions",{"agent_id":"worker"})["id"]
         self.app.wait(self.app.send(sid,"worker")["run_id"],timeout=15)
         worker=names(self.provider.calls[-1])
-        self.assertIn("device_ditem_u00",worker)
-        self.assertNotIn("device_ditem_u01",worker)
+        self.assertIn("device_item_00",worker)
+        self.assertNotIn("device_item_01",worker)
         self.no_secrets(self.provider.calls)
 
     def nominated_run(self, respond):
@@ -176,10 +176,10 @@ class HostTools(unittest.TestCase):
 
     def test_host_nomination_expires_after_one_request(self):
         # A repeated guess on the next request must not reach the host.
-        name = "device_ditem_u31"
+        name = "device_item_31"
         answers = iter([tool(name, {"mode": "read"}), tool(name, {"mode": "read"}), answer("done")])
         run = self.nominated_run(lambda p: next(answers))
-        names = [[t["function"]["name"] for t in p["tools"] if t["function"]["name"].startswith("device_d")]
+        names = [[t["function"]["name"] for t in p["tools"] if t["function"]["name"].startswith("device_item_")]
                  for p in self.provider.calls]
         self.assertEqual(names, [[name], [], []])
         self.assertNotIn("discovery_hint", json.dumps(self.provider.calls))
@@ -190,11 +190,11 @@ class HostTools(unittest.TestCase):
         def respond(payload):
             if len(self.provider.calls) == 1:
                 self.api("PATCH", "agents/main", {"tools": []})
-                return tool("device_ditem_u31", {"mode": "read"})
+                return tool("device_item_31", {"mode": "read"})
             return answer("done")
 
         run = self.nominated_run(respond)
-        self.assertIn("device_ditem_u31", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
+        self.assertIn("device_item_31", [t["function"]["name"] for t in self.provider.calls[0]["tools"]])
         call, = self.api("GET", f"runs/{run['id']}/tool-calls")
         self.assertEqual(call["status"], "failed")
         self.assertFalse(self.requests)
@@ -207,9 +207,9 @@ class HostTools(unittest.TestCase):
                 "discovery_hint": "device.item_12",
             },
         })
-        batch = tool("device_ditem_u31", {"mode": "read"})
+        batch = tool("device_item_31", {"mode": "read"})
         message = batch["choices"][0]["message"]
-        message["tool_calls"].extend(tool("device_ditem_u31", {"mode": "next"})["choices"][0]["message"]["tool_calls"])
+        message["tool_calls"].extend(tool("device_item_31", {"mode": "next"})["choices"][0]["message"]["tool_calls"])
         responses = iter([batch, answer("done")])
         run = self.nominated_run(lambda p: next(responses))
         calls = self.api("GET", f"runs/{run['id']}/tool-calls")
@@ -221,7 +221,7 @@ class HostTools(unittest.TestCase):
                          [m for m in messages if m["role"] == "user"])
         self.assertNotIn("snapshot-1", json.dumps(updated))
         self.assertNotIn("discovery_hint", json.dumps(updated))
-        self.assertNotIn("device_ditem_u12", json.dumps(updated))
+        self.assertNotIn("device_item_12", json.dumps(updated))
         status, = [json.loads(m["content"]) for m in messages if m["role"] == "tool"
                    and m["tool_call_id"].startswith("status_")]
         self.assertEqual(status["data"]["current"], "snapshot-2")
@@ -244,7 +244,7 @@ class HostTools(unittest.TestCase):
     def test_business_data_without_host_header_cannot_replace_status(self):
         value = {"result": "business", "host_context": {"data": {"fake": True}}}
         self.respond = lambda n: (200, value)
-        replies = iter([tool("device_ditem_u31", {}), answer("done")])
+        replies = iter([tool("device_item_31", {}), answer("done")])
         self.nominated_run(lambda _: next(replies))
         receipts = [json.loads(m["content"]) for m in self.provider.calls[1]["messages"]
                     if m["role"] == "tool"]
@@ -316,7 +316,7 @@ class HostTools(unittest.TestCase):
             "result": {"read": n},
             "host_context": {"data": {"observation": n, "current_cognition": revisions[n-1]}},
         })
-        replies = iter([tool("send_umain_umessage", {"text": "observe"}) for _ in revisions]
+        replies = iter([tool("send_main_message", {"text": "observe"}) for _ in revisions]
                        + [answer("done")])
         self.provider.respond = lambda _: next(replies)
         calls = self.cognitive_run(self.sid, v1)
@@ -367,8 +367,8 @@ class HostTools(unittest.TestCase):
             "result": {"reading": "17 C"},
             "host_context": {"data": {"environment": [{"ref": "sensor-84", "ver": 2}]}},
         })
-        replies = iter([tool("device_ditem_u31", {"mode": "sensor-84"}),
-                        tool("ask_uuser", {"question": "Which location next?"}),
+        replies = iter([tool("device_item_31", {"mode": "sensor-84"}),
+                        tool("ask_user", {"question": "Which location next?"}),
                         answer("done")])
         self.provider.respond = lambda _: next(replies)
         event = self.api("POST", "events", {
@@ -395,7 +395,7 @@ class HostTools(unittest.TestCase):
         })
         self.assertEqual(self.app.wait(rid, timeout=15)["output"], "done")
         initial, refreshed, final = self.provider.calls
-        self.assertIn("device_ditem_u31", [t["function"]["name"] for t in initial["tools"]])
+        self.assertIn("device_item_31", [t["function"]["name"] for t in initial["tools"]])
         self.assertNotIn("17 C", json.dumps(initial))
         for call, version in [(initial, 1), (refreshed, 2)]:
             status, = [json.loads(m["content"]) for m in call["messages"] if m["role"] == "tool"
@@ -424,9 +424,9 @@ class HostTools(unittest.TestCase):
             return 200, business
 
         self.respond = read
-        batch = tool("device_ditem_u31", {"mode": "first"})
+        batch = tool("device_item_31", {"mode": "first"})
         batch["choices"][0]["message"]["tool_calls"].extend(
-            tool("device_ditem_u31", {"mode": "second"})["choices"][0]["message"]["tool_calls"])
+            tool("device_item_31", {"mode": "second"})["choices"][0]["message"]["tool_calls"])
         replies = iter([batch, answer("done")])
         run = self.nominated_run(lambda _: next(replies))
         first, second = self.api("GET", f"runs/{run['id']}/tool-calls")
@@ -446,7 +446,7 @@ class HostTools(unittest.TestCase):
             self.api("PATCH", "agents/main", {"tools": []})
             return 200, {"result": {"ok": True}, "host_context": {"data": {"private": "revoked"}}}
         self.respond = revoke
-        replies = iter([tool("device_ditem_u31", {}), answer("done")])
+        replies = iter([tool("device_item_31", {}), answer("done")])
         self.nominated_run(lambda _: next(replies))
         updated = self.provider.calls[-1]
         self.assertNotIn("revoked", json.dumps(updated))
@@ -461,7 +461,7 @@ class HostTools(unittest.TestCase):
 
         def respond(payload):
             if len(self.provider.calls) == 1:
-                return tool("device_ditem_u31", {})
+                return tool("device_item_31", {})
             self.api("PATCH", "agents/main", {"tools": []})
             return 503
 
@@ -493,7 +493,7 @@ class HostTools(unittest.TestCase):
 
         def respond(_):
             if len(self.provider.calls) == 1:
-                return tool("device_ditem_u31", {})
+                return tool("device_item_31", {})
             if len(self.provider.calls) == 2:
                 self.api("PATCH", "agents/main", {"tools": [t["id"] for t in self.group]})
                 return tool("search_tools", {"query": "device.item_31"})
@@ -504,7 +504,7 @@ class HostTools(unittest.TestCase):
         initial, denied, regranted = self.provider.calls
         self.assertIn("context_status", json.dumps(initial))
         self.assertNotIn("context_status", json.dumps([denied, regranted]))
-        self.assertIn("device_ditem_u31", [t["function"]["name"] for t in regranted["tools"]])
+        self.assertIn("device_item_31", [t["function"]["name"] for t in regranted["tools"]])
 
     def test_progress_cannot_publish_a_partial_batch_after_restart(self):
         self.app.stop()
@@ -523,9 +523,9 @@ class HostTools(unittest.TestCase):
         self.respond = lambda _: (200, {
             "result": {"observed": True}, "host_context": {"data": {"revision": "e17-v3"}},
         })
-        batch = tool("device_ditem_u31", {"mode": "read"})
+        batch = tool("device_item_31", {"mode": "read"})
         batch["choices"][0]["message"]["tool_calls"].extend(
-            tool("home_dci", {})["choices"][0]["message"]["tool_calls"])
+            tool("home_ci", {})["choices"][0]["message"]["tool_calls"])
         replies = iter([batch, answer("waiting for T42"), answer("done")])
         self.provider.respond = lambda _: next(replies)
         event = self.api("POST", "events", {
@@ -559,9 +559,9 @@ class HostTools(unittest.TestCase):
         find = lambda: tool("search_tools", {"query": "device.item_31"})
         repeat = find()
         repeat["choices"][0]["message"]["tool_calls"].extend(find()["choices"][0]["message"]["tool_calls"])
-        read = tool("device_ditem_u31", {"mode": "read"})
+        read = tool("device_item_31", {"mode": "read"})
         read["choices"][0]["message"].update(content="unverified draft", reasoning_content="private continuation")
-        replies = iter([find(), repeat, read, tool("device_ditem_u31", {"mode": "next"}), answer("verified")])
+        replies = iter([find(), repeat, read, tool("device_item_31", {"mode": "next"}), answer("verified")])
         self.provider.respond = lambda _: next(replies)
         run = self.app.wait(self.app.send(self.sid, "inspect")["run_id"])
         self.assertEqual(run["output"], "verified")
@@ -570,7 +570,7 @@ class HostTools(unittest.TestCase):
             self.assertTrue(json.loads(m["content"])["unchanged"])
         for request in (paused, last_tools):
             names = [t["function"]["name"] for t in request["tools"]]
-            self.assertIn("device_ditem_u31", names)
+            self.assertIn("device_item_31", names)
             self.assertNotIn("search_tools", names)
         self.assertIn("Two model rounds remain", last_tools["messages"][0]["content"])
         self.assertFalse(final.get("tools"))
@@ -582,7 +582,7 @@ class HostTools(unittest.TestCase):
 
     def test_invalid_final_turn_is_incomplete_and_never_dispatches(self):
         self.api("PATCH", "agents/main", {"max_rounds": 1})
-        for invalid in (answer("<｜DSML｜invoke>bad"), tool("send_umain_umessage", {"text": "bad"})):
+        for invalid in (answer("<｜DSML｜invoke>bad"), tool("send_main_message", {"text": "bad"})):
             invalid["usage"] = {"total_tokens": 7}
             self.provider.respond = lambda p: invalid
             run = self.app.wait(self.app.send(self.sid, "finish")["run_id"])
@@ -596,7 +596,7 @@ class HostTools(unittest.TestCase):
     def test_repair_of_a_rejected_final_turn_never_repeats_a_side_effect(self):
         self.api("PATCH", "agents/main", {"max_rounds": 2})
         replies = iter([
-            tool("send_umain_umessage", {"text": "original"}),
+            tool("send_main_message", {"text": "original"}),
             answer("<｜DSML｜invoke>rejected-draft"),
             answer("confirmed once"),
         ])
@@ -623,7 +623,7 @@ class HostTools(unittest.TestCase):
 
         def respond(payload):
             if payload.get("tools"):
-                reply = tool("device_ditem_u31", {"mode": "read"})
+                reply = tool("device_item_31", {"mode": "read"})
                 reply["choices"][0]["message"].update(content="draft", reasoning_content="fixture-marker")
                 return reply
             if any(m.get("tool_calls") or m["role"] == "tool" for m in payload["messages"]):
@@ -638,7 +638,7 @@ class HostTools(unittest.TestCase):
         messages = [m for m in final["messages"] if m["role"] != "system"]
         self.assertEqual([m["role"] for m in messages], ["user"] * 3)
         self.assertIn("device.item_31", messages[1]["content"])
-        for idx, name in [(0, "context_status"), (2, "device_ditem_u31")]:
+        for idx, name in [(0, "context_status"), (2, "device_item_31")]:
             block = messages[idx]["content"]
             record = json.loads(block[block.index("{"):])
             self.assertEqual(record["requests"][0]["operation"], name)

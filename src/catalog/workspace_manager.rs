@@ -136,14 +136,12 @@ impl Catalog {
                     })
                     .map(|t| &t["binding"]["managed"]["action"])
                     .collect();
-                let alias = settings["workspace_aliases"]
-                    .get(reference)
-                    .or_else(|| p.get("alias").filter(|x| x.is_string()))
-                    .unwrap_or(&p["host"]);
+                let alias = oi_workspace::project_alias(&settings, p)?;
+                let target = oi_workspace::target_label(Some(host), alias)?;
                 item["projects"].as_array_mut().unwrap().push(json!({"workspace_ref":reference,"workspace_id":reference,
                     "legacy_workspace_ref":p["legacy_workspace_ref"],
                     "admitted":settings["auto_workspaces"] == true || oi_workspace::admitted(&settings["admitted_workspaces"],p),
-                    "alias":alias,"name":p["name"],"host":host,"service":set["service"],"ready":ready,"error":set["error"],"actions":actions,"sessions":used}));
+                    "alias":alias,"target":target,"name":p["name"],"host":host,"service":set["service"],"ready":ready,"error":set["error"],"actions":actions,"sessions":used}));
             }
         }
         Ok(json!(hosts.into_values().collect::<Vec<_>>()))

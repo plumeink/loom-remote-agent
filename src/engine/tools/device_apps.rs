@@ -311,7 +311,7 @@ fn validated_selection(
             revision.replace(expected).is_none_or(|r| r == expected),
             "mixed Service revisions"
         );
-        names.push(json!({"action":action,"name":s(t,"model_name")?}));
+        names.push(json!({"action":action,"name":s(t,"model_name")?, "target":s(t,"target")?}));
     }
     ensure!(
         actual.len() == actions.len(),
@@ -319,7 +319,7 @@ fn validated_selection(
     );
     let receipt = json!({"installed":true,"host":review["host"],"app":artifact["name"],"version":artifact["version"],
         "service_id":review["service_id"],"service_revision":revision,"refresh":refresh,"tools":names,
-        "next":"Ready in this Run. Continue the user's task using the returned names. Inspect parameters with top-level search_tools if offered or tools.describe(name) inside code_exec. Use tools.call(name, args) in Lua."});
+        "next":"Ready in this Run. Continue the user's task using each returned name and target. Inspect parameters with top-level search_tools if offered or tools.describe(name) inside code_exec. Use tools.call(name, args) in Lua."});
     Ok((selection, receipt))
 }
 

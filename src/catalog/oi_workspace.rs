@@ -132,6 +132,9 @@ pub(super) fn bind_source(
     {
         return Err("invalid: inconsistent publication Host".into());
     }
+    if let Some(package) = action["package"].as_str().filter(|p| !p.is_empty()) {
+        binding["package"] = json!(id(package)?);
+    }
     if kind == "device-app" {
         let m = &service["metadata"];
         let host = id(string(service, "host_id")?)?;
@@ -142,6 +145,7 @@ pub(super) fn bind_source(
             || service["channel"] != host
             || binding["source"]["channel"] != host
             || binding["source"]["app"] != instance
+            || (binding["package"].is_string() && binding["package"] != m["package"])
             || instance == "oic"
             || binding["source"]["action"] != binding["member"]
             || !binding["expected_revision"].is_string()
@@ -271,31 +275,97 @@ pub(super) fn admitted(refs: &Value, profile: &Value) -> bool {
     array(refs).any(|v| matches_ref(profile, v))
 }
 
-fn workspace_name(prefix: &str, member: &str) -> R<String> {
-    let name = format!("{prefix}_{member}");
-    if prefix.is_empty()
-        || member.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
-        return Err(format!(
-            "invalid: Workspace function {name} must fit 64 ASCII letters, digits, underscores or hyphens; shorten the Host alias or the published member"
-        ));
+// Presentation only. Never use a display name, OS, or short Host label to
+// reconstruct an OI binding. Selection and authorization retain the full IDs.
+pub(super) fn attach_host_display(set: &Value, tools: &mut ToolDefinitions) {
+    let Some(display) = set["host_display"].as_object() else {
+        return;
+    };
+    for member in array(&set["members"]).filter_map(Value::as_str) {
+        let Some(t) = tools.get_mut(member) else {
+            continue;
+        };
+        if t["source"] != "oi" || t["toolset"] != set["id"] {
+            continue;
+        }
+        let Some(info) = t["binding"]["host"].as_str().and_then(|h| display.get(h)) else {
+            continue;
+        };
+        for key in ["host_name", "host_os"] {
+            if let Some(value) = info[key].as_str() {
+                t[key] = json!(value);
+            }
+        }
     }
-    Ok(name)
 }
 
-pub(super) fn service_name(settings: &Value, service: &str, member: &str) -> R<String> {
-    let prefix = settings["service_aliases"]
-        .get(service)
-        .and_then(Value::as_str)
-        .unwrap_or(service);
-    // Deferred aliases are Lua/search strings, never provider function names.
-    // OI Service IDs may contain dots; the lookup table resolves them literally.
-    id(prefix)?;
+fn host_label(host: &str) -> String {
+    if let Some(hex) = host.strip_prefix("host-")
+        && hex.len() == 32
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("device-{}", &hex[24..]);
+    }
+    host.to_owned()
+}
+
+pub(super) fn target_label(host: Option<&str>, alias: &str) -> R<String> {
+    let alias = id(alias)?;
+    Ok(match host {
+        Some(host) => format!("{}/{alias}", host_label(id(host)?)),
+        None => alias.to_owned(),
+    })
+}
+
+fn app_code(binding: &Value) -> R<&str> {
+    binding["package"]
+        .as_str()
+        .or_else(|| binding["device_app"]["package"].as_str())
+        .or_else(|| binding["source"]["app"].as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid: OI application identity".into())
+}
+
+pub(super) fn service_name(app: &str, member: &str) -> R<String> {
+    let prefix = crate::engine::wire_name(app);
+    let member = crate::engine::wire_name(member);
+    if prefix.is_empty() || member.is_empty() {
+        return Err("invalid: empty OI application or member name".into());
+    }
     Ok(format!("{prefix}_{member}"))
+}
+
+// The public name describes a capability. Its target is a parameter supplied
+// by RA and is never passed to the application's own input validator.
+pub(super) fn project_tool(t: &mut Value, settings: &Value) -> R<()> {
+    let b = &t["binding"];
+    let workspace = b.get("workspace").or_else(|| b.get("managed"));
+    let target = if let Some(w) = workspace {
+        target_label(Some(string(w, "host")?), project_alias(settings, w)?)?
+    } else {
+        let sid = string(b, "service")?;
+        let alias = settings["service_aliases"]
+            .get(sid)
+            .and_then(Value::as_str)
+            .or_else(|| b["device_app"]["instance"].as_str())
+            .unwrap_or(if b["host_manager"] == true {
+                "oic"
+            } else if b["manager"] == true {
+                "workspace-manager"
+            } else {
+                sid
+            });
+        target_label(b["host"].as_str(), alias)?
+    };
+    let action = string(&b["source"], "action")?;
+    let name = if workspace.is_some() && ACTIONS.contains(&action) {
+        action.to_owned()
+    } else {
+        service_name(app_code(b)?, string(b, "member")?)?
+    };
+    t["model_name"] = json!(name);
+    t["target"] = json!(target);
+    Ok(())
 }
 
 pub fn validate_workspace_selector(workspace: &Value) -> R<()> {
@@ -311,40 +381,87 @@ pub fn validate_workspace_selector(workspace: &Value) -> R<()> {
 }
 
 pub(super) fn check_names(tools: &[Value]) -> R<()> {
-    // Lua accepts exact logical IDs and aliases. An alias must never conceal another
-    // member of the Run, even if only one of the two is in the provider's tools[].
-    let mut names = BTreeMap::new();
+    let mut names = BTreeMap::<String, &Value>::new();
+    let mut destinations = BTreeMap::new();
+    let mut routes = BTreeMap::new();
     for tool in tools {
         let id = string(tool, "id")?;
-        if tool["direct"] == true || tool["source"] == "oi" {
-            let name = if tool["source"] == "oi" {
-                string(tool, "model_name")?.to_owned()
-            } else {
-                crate::engine::model_name(tool, id)
-            };
-            if RESERVED.contains(&name.as_str()) {
+        let oi = tool["source"] == "oi";
+        let name = crate::engine::model_name(tool, id);
+        let limit = if tool["direct"] == true { 64 } else { 256 };
+        if name.is_empty() || name.len() > limit {
+            return Err(format!(
+                "invalid: public tool name for {id} must be 1 to {limit} characters"
+            ));
+        }
+        if RESERVED.contains(&name.as_str()) {
+            return Err(format!(
+                "conflict: model tool {name} is reserved by the host"
+            ));
+        }
+        if let Some(previous) = names.insert(name.clone(), tool) {
+            let prev_id = string(previous, "id")?;
+            if !oi
+                || previous["source"] != "oi"
+                || previous["input_schema"] != tool["input_schema"]
+                || previous["direct"] != tool["direct"]
+                || previous["binding"]["source"]["action"] != tool["binding"]["source"]["action"]
+                || (!ACTIONS.contains(&name.as_str())
+                    && app_code(&previous["binding"]).ok() != app_code(&tool["binding"]).ok())
+            {
                 return Err(format!(
-                    "conflict: model tool {name} is reserved by the host"
-                ));
-            }
-            if let Some(previous) = names.insert(name.clone(), id) {
-                return Err(format!(
-                    "conflict: model tool {name} is published by {previous} and {id}"
+                    "conflict: model tool {name} has incompatible contracts in {prev_id} and {id}; select one source or publish distinct actions"
                 ));
             }
         }
-    }
-    for tool in tools {
-        let id = string(tool, "id")?;
-        if let Some(other_id) = names.get(id)
-            && *other_id != id
+        if !oi {
+            continue;
+        }
+        let b = &tool["binding"];
+        let target = string(tool, "target")?;
+        let destination = (
+            &tool["instance"],
+            &b["host"],
+            &b["service"],
+            &b["workspace"]["workspace_ref"],
+        );
+        if let Some(previous) = destinations.insert(target, destination)
+            && previous != destination
         {
             return Err(format!(
-                "conflict: model tool {id} is an alias of {other_id} and a logical tool ID"
+                "conflict: model tool {name} has ambiguous target {target} at {id}; choose distinct workspace_aliases or service_aliases"
+            ));
+        }
+        if let Some(previous) = routes.insert((name.clone(), target), id) {
+            return Err(format!(
+                "conflict: model tool {name} on {target} is published by {previous} and {id}"
             ));
         }
     }
     Ok(())
+}
+
+// A partial selection (e.g. an offline Host) must not turn an ambiguous
+// operation into an implicitly permitted default on the remaining Host.
+pub(super) fn require_targets(tools: &mut [Value], partial: bool) {
+    let mut seen = BTreeSet::new();
+    let mut multiple = BTreeSet::new();
+    for t in tools.iter().filter(|t| t["source"] == "oi") {
+        if let Some(name) = t["model_name"].as_str()
+            && !seen.insert(name)
+        {
+            multiple.insert(name.to_owned());
+        }
+    }
+    for t in tools.iter_mut().filter(|t| t["source"] == "oi") {
+        if partial
+            || t["model_name"]
+                .as_str()
+                .is_some_and(|n| multiple.contains(n))
+        {
+            t["target_required"] = json!(true);
+        }
+    }
 }
 
 // The transport package is immutable on existing HOME installations. These
@@ -410,7 +527,7 @@ pub(super) fn validate_settings(package: &Value, settings: &Value) -> R<()> {
             if !published.insert(member) {
                 return Err(format!("invalid: duplicate Workspace member {member}"));
             }
-            workspace_name(string(profile, "host")?, member)?;
+            id(member)?;
         }
     }
     Ok(())
@@ -545,7 +662,6 @@ pub(super) fn bind_managed(service: &Value, tools: &mut [Value]) -> R<()> {
         }
         let mut apps = BTreeMap::new();
         for &action in &ACTIONS[..mapping.len()] {
-            workspace_name(host, action)?;
             let published = string(&profile["members"], action)?;
             let tool = remaining
                 .remove(published)
@@ -639,6 +755,7 @@ fn profiles(settings: &Value, instance: &str, tools: &[Value]) -> R<Vec<Value>> 
 fn role<'a>(profile: &'a Value, tool: &Value) -> Option<&'a str> {
     let binding = &tool["binding"];
     if binding["service"] != profile["service"]
+        || (binding["host"].is_string() && binding["host"] != profile["host"])
         || binding["source"]["channel"] != profile["channel"]
         || binding["managed"]["revision"] != profile["managed_revision"]
     {
@@ -658,7 +775,8 @@ fn role<'a>(profile: &'a Value, tool: &Value) -> Option<&'a str> {
 fn ordinary_workspace_member(settings: &Value, profile: &Value, tool: &Value) -> bool {
     let binding = &tool["binding"];
     let source = &binding["source"];
-    if source["channel"] != profile["channel"]
+    if (binding["host"].is_string() && binding["host"] != profile["host"])
+        || source["channel"] != profile["channel"]
         || source["action"]
             .as_str()
             .is_none_or(|name| ACTIONS.contains(&name))
@@ -672,7 +790,7 @@ fn ordinary_workspace_member(settings: &Value, profile: &Value, tool: &Value) ->
         .any(|p| members(p).any(|(_, name)| binding["member"] == name))
 }
 
-fn project_alias<'a>(settings: &'a Value, p: &'a Value) -> R<&'a str> {
+pub(super) fn project_alias<'a>(settings: &'a Value, p: &'a Value) -> R<&'a str> {
     let reference = string(p, "workspace_ref")?;
     let alias = settings["workspace_aliases"]
         .get(reference)
@@ -683,17 +801,8 @@ fn project_alias<'a>(settings: &'a Value, p: &'a Value) -> R<&'a str> {
         })
         .and_then(Value::as_str)
         .or_else(|| p["alias"].as_str().filter(|v| !v.is_empty()))
-        .unwrap_or(if p["dedicated"] == true {
-            reference
-        } else {
-            string(p, "host")?
-        });
-    if alias.is_empty()
-        || alias.len() > 64
-        || !alias
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
+        .unwrap_or(reference);
+    if alias.is_empty() || id(alias).is_err() {
         return Err(format!(
             "invalid: choose an ASCII workspace_alias for {reference}"
         ));
@@ -704,6 +813,9 @@ fn project_alias<'a>(settings: &'a Value, p: &'a Value) -> R<&'a str> {
 fn tag_project(t: &mut Value, settings: &Value, p: &Value, instance: &str) -> R<()> {
     let mut w = json!({"instance":instance,"workspace_ref":p["workspace_ref"],"host":p["host"],
         "alias":project_alias(settings,p)?,"settings_revision":binding_revision(settings)});
+    if let Some(label) = p["name"].as_str() {
+        w["name"] = json!(label);
+    }
     if !p["managed_revision"].is_null() {
         w["managed_revision"] = p["managed_revision"].clone();
     }
@@ -913,17 +1025,29 @@ impl Catalog {
                 if !allowed(&agent, &json!(instance), &p) {
                     continue;
                 }
-                let roles: Vec<_> = selected
+                let mut option = json!({"instance":instance,"workspace_ref":p["workspace_ref"],
+                    "service":p["service"],"host":p["host"],"legacy_workspace_ref":p["legacy_workspace_ref"],
+                    "name":p["name"],"directory_policy":p["directory_policy"]});
+                let mut roles = Vec::new();
+                for t in selected
                     .iter()
                     .filter(|t| t["source"] == "oi" && t["instance"] == instance)
-                    .filter_map(|t| role(&p, t))
-                    .collect();
+                {
+                    if let Some(role) = role(&p, t) {
+                        roles.push(role);
+                        for key in ["host_name", "host_os"] {
+                            if t[key].is_string() {
+                                option[key] = t[key].clone();
+                            }
+                        }
+                    }
+                }
                 if !roles.is_empty() {
-                    options.push(
-                        json!({"instance":instance,"workspace_ref":p["workspace_ref"],
-                        "service":p["service"],"host":p["host"],"actions":roles,"legacy_workspace_ref":p["legacy_workspace_ref"],
-                        "alias":project_alias(&settings,&p)?,"name":p["name"],"directory_policy":p["directory_policy"]}),
-                    );
+                    let alias = project_alias(&settings, &p)?;
+                    option["alias"] = json!(alias);
+                    option["target"] = json!(target_label(Some(string(&p, "host")?), alias)?);
+                    option["actions"] = json!(roles);
+                    options.push(option);
                 }
             }
         }
@@ -1259,30 +1383,13 @@ impl Catalog {
                 .iter()
                 .find_map(|p| role(p, &t).map(|action| (*p, action)));
             t["direct"] = json!(false);
-            t["model_name"] = json!(service_name(
-                settings,
-                string(&t["binding"], "service")?,
-                string(&t["binding"], "member")?
-            )?);
-            if let Some((p, action)) = target {
-                let alias = project_alias(settings, p)?;
-                let member = if p["managed_revision"].is_null() {
-                    string(&t["binding"], "member")?
-                } else {
-                    action
-                };
+            if let Some((p, _)) = target {
                 let standard = ACTIONS.contains(
                     &t["binding"]["source"]["action"]
                         .as_str()
                         .unwrap_or_default(),
                 );
-                let direct = standard && agent["workspace_code_mode_only"] != true;
-                t["model_name"] = json!(if direct {
-                    workspace_name(alias, member)?
-                } else {
-                    format!("{alias}_{member}")
-                });
-                t["direct"] = json!(direct);
+                t["direct"] = json!(standard && agent["workspace_code_mode_only"] != true);
                 tag_project(&mut t, settings, p, &instance)?;
             } else if managed || !ordinary_enabled {
                 continue;
@@ -1297,6 +1404,7 @@ impl Catalog {
                 };
                 tag_project(&mut t, settings, p, &instance)?;
             }
+            project_tool(&mut t, settings)?;
             result.push(t);
         }
         for key in array(services).filter_map(Value::as_str) {
@@ -1308,7 +1416,8 @@ impl Catalog {
                 errors.push(reason);
             }
         }
-        let result = deduplicate(result)?;
+        let mut result = deduplicate(result)?;
+        require_targets(&mut result, !errors.is_empty());
         Ok((
             json!(result),
             (!errors.is_empty()).then(|| errors.join("; ")),
@@ -1553,12 +1662,13 @@ mod tests {
         assert!(reason.is_some());
         assert!(array(&tools).all(|t| t["source"] != "oi"));
         assert!(array(&tools).any(|t| t["id"] == "read_note"));
-        let pinned =
-            json!({"id":"office.a.read","model_name":"mac_read","direct":true,"source":"oi"});
+        let pinned = json!({"id":"office.a.read","model_name":"read_file","target":"mac/one","direct":true,"source":"oi"});
         let refreshed = catalog
             .tools_with_pinned_oi("owner", false, "assistant", &[pinned])
             .unwrap();
-        assert!(array(&refreshed).any(|t| t["model_name"] == "mac_read"));
+        assert!(
+            array(&refreshed).any(|t| t["model_name"] == "read_file" && t["target"] == "mac/one")
+        );
         assert!(array(&refreshed).any(|t| t["id"] == "read_note"));
     }
 
@@ -1615,14 +1725,17 @@ mod tests {
         };
         let projected = oi_tools(&selected).unwrap();
         assert_eq!(projected.as_array().unwrap().len(), 2);
-        assert_eq!(projected[0]["model_name"], "mac_one_read");
+        assert_eq!(projected[0]["model_name"], "read_file");
+        assert_eq!(projected[0]["target"], "mac/one");
         assert_eq!(projected[0]["binding"]["source"]["app"], "fs-one");
         assert_eq!(projected[0]["direct"], true);
-        assert_eq!(projected[1]["model_name"], "bench_start_build");
+        assert_eq!(projected[1]["model_name"], "ci_start_build");
+        assert_eq!(projected[1]["target"], "mac/one");
         assert_eq!(projected[1]["direct"], false);
         assert_eq!(projected[1]["binding"]["workspace"]["workspace_ref"], "one");
         let plain = oi_tools(&Value::Null).unwrap();
-        assert_eq!(plain[0]["model_name"], "bench_one_read");
+        assert_eq!(plain[0]["model_name"], "fs_one_one_read");
+        assert_eq!(plain[0]["target"], "bench");
         assert_eq!(plain[0]["direct"], false);
         selected["settings_revision"] = json!("changed");
         assert!(catalog.workspace_directory(&agent, &selected).is_err());
@@ -1639,41 +1752,88 @@ mod tests {
     }
 
     #[test]
-    fn provider_alias_checks_include_deferred_members_and_lua_id_collisions() {
-        let deferred =
-            json!({"id":"office.a.read","direct":false,"source":"oi","model_name":"mac_read"});
-        let mut reserved = deferred.clone();
-        reserved["model_name"] = json!("refresh_context");
-        assert!(check_names(&[reserved]).unwrap_err().contains("reserved"));
-        let direct =
-            json!({"id":"other.a.read","direct":true,"source":"oi","model_name":"mac_read"});
+    fn device_target_is_stable_and_independent_of_the_alias_and_display_name() {
+        let mut browser = json!({"id":"office.opaque.navigate","source":"oi","binding":{
+            "service":"device-browser-2398e","host":"host-0123456789abcdef0123456789abcdef",
+            "member":"navigate","source":{"action":"navigate","app":"personal"},
+            "device_app":{"package":"browser","instance":"personal"}
+        }});
+        project_tool(&mut browser, &Value::Null).unwrap();
+        assert_eq!(browser["model_name"], "browser_navigate");
+        assert_eq!(browser["target"], "device-89abcdef/personal");
+        let mut tools = BTreeMap::from([("office.opaque.navigate".to_owned(), browser.clone())]);
+        let set = json!({"members":["office.opaque.navigate"],
+            "host_display":{"host-0123456789abcdef0123456789abcdef":{"host_name":"桌面","host_os":"windows"}}});
+        attach_host_display(&set, &mut tools);
+        assert_eq!(tools["office.opaque.navigate"]["host_name"], "桌面");
+        assert_eq!(tools["office.opaque.navigate"]["target"], browser["target"]);
+        project_tool(
+            &mut browser,
+            &json!({"service_aliases":{"device-browser-2398e":"work"}}),
+        )
+        .unwrap();
+        assert_eq!(browser["target"], "device-89abcdef/work");
+        assert_eq!(browser["model_name"], "browser_navigate");
+        assert_eq!(
+            service_name("My-App", "read-item").unwrap(),
+            "my_app_read_item"
+        );
+    }
+
+    #[test]
+    fn browser_instances_on_one_host_share_a_name_but_never_a_destination() {
+        let mut tools = vec![];
+        for instance in ["personal", "work"] {
+            let mut t = json!({"id":format!("office.{instance}.navigate"),"source":"oi",
+            "input_schema":{"type":"object"},"binding":{
+                "service":instance,"host":"desk","member":"navigate",
+                "source":{"app":instance,"action":"navigate"},
+                "device_app":{"package":"browser","instance":instance}
+            }});
+            project_tool(&mut t, &Value::Null).unwrap();
+            assert_eq!(t["model_name"], "browser_navigate");
+            assert_eq!(t["target"], format!("desk/{instance}"));
+            tools.push(t);
+        }
+        check_names(&tools).unwrap();
+        require_targets(&mut tools, false);
+        assert!(tools.iter().all(|t| t["target_required"] == true));
+        project_tool(
+            &mut tools[1],
+            &json!({"service_aliases":{"work":"personal"}}),
+        )
+        .unwrap();
         assert!(
-            check_names(&[deferred.clone(), direct])
+            check_names(&tools)
                 .unwrap_err()
-                .contains("mac_read")
+                .contains("ambiguous target")
         );
-        assert!(check_names(&[deferred, json!({"id":"mac_read","direct":false})]).is_err());
-        assert_eq!(
-            service_name(
-                &json!({"service_aliases":{"a.b":"team"}}),
-                "a.b",
-                "read_item"
-            )
-            .unwrap(),
-            "team_read_item"
+    }
+
+    #[test]
+    fn a_repeated_name_requires_distinct_routes_and_the_same_contract() {
+        let mut first = json!({"id":"office.a.read","source":"oi","model_name":"read_file",
+           "target":"desk/code","binding":{"service":"one","source":{"action":"read_file"}},
+           "direct":true,"input_schema":{"type":"object"}});
+        let mut second = first.clone();
+        second["id"] = json!("office.b.read");
+        second["binding"]["service"] = json!("two");
+        assert!(
+            check_names(&[first.clone(), second.clone()])
+                .unwrap_err()
+                .contains("ambiguous target")
         );
-        assert_eq!(
-            service_name(&Value::Null, "a.b", "read_item").unwrap(),
-            "a.b_read_item"
+        second["target"] = json!("lab/code");
+        check_names(&[first.clone(), second.clone()]).unwrap();
+        second["input_schema"]["required"] = json!(["a"]);
+        assert!(
+            check_names(&[first.clone(), second])
+                .unwrap_err()
+                .contains("incompatible")
         );
-        let long_member = "r".repeat(64);
-        assert_eq!(
-            service_name(&Value::Null, "workspace", &long_member)
-                .unwrap()
-                .len(),
-            74
-        );
-        assert!(workspace_name("mac", &long_member).is_err());
+        assert!(check_names(&[first.clone(), json!({"id":"read.file","direct":false})]).is_err());
+        first["model_name"] = json!("refresh_context");
+        assert!(check_names(&[first]).unwrap_err().contains("reserved"));
     }
 
     #[test]

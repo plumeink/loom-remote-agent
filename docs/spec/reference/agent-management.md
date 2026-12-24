@@ -30,27 +30,27 @@
 
 ## 当前 Agent 的七项操作
 
-`loom.self` 是内置 Toolset。下表是逻辑工具 ID，`?` 表示可选。复用 `context.preview` 和统一的 `refresh_context`，同一工具只登记一次。宿主直接处理自身定义的查询和变更，未接入 OIS 或没有 Code Mode 执行器时也能使用。涉及远端的可用性按最近一次核验标明，无法确认授权的成员不可派发。
+`loom.self` 是内置 Toolset。下表列出模型调用名，`?` 表示可选。复用 `context_preview` 和统一的 `refresh_context`，同一工具只登记一次。宿主直接处理自身定义的查询和变更，未接入 OIS 或没有 Code Mode 执行器时也能使用。涉及远端的可用性按最近一次核验标明，无法确认授权的成员不可派发。
 
 | 工具 | 参数 | 返回与行为 |
 | --- | --- | --- |
-| `self.get` | `fields?` | 自身 ID、简介、可见配置、当前修订、允许自改的字段。区分已保存定义与当前 Run 实际采用的修订。 |
-| `self.capabilities` | `kind?, query?, cursor?` | 按工具、Toolset、模型、Workspace 或 Service 查询。区分当前可用、已获准但未绑定或未选、来源不可用，说明下一步。 |
-| `self.update` | `patch, expected_revision, reason?` | 只提交需要改变的字段。成功返回新修订、变更摘要及各项生效时机。 |
-| `self.history` | `cursor?, limit?` | 按修订回看自己的变更、来源、原因和时间，按当前可见范围过滤。 |
-| `self.restore` | `revision, expected_revision` | 从指定历史修订提取当前允许自改的字段，按现行权限验证，提交新修订。 |
-| `context.preview` | `patch?` | 只读试算当前配置或拟议变更下的指令与工具差异。标出需等下次 Run 或新 Session 的部分。 |
+| `self_get` | `fields?` | 自身 ID、简介、可见配置、当前修订、允许自改的字段。区分已保存定义与当前 Run 实际采用的修订。 |
+| `self_capabilities` | `kind?, query?, cursor?` | 按工具、Toolset、模型、Workspace 或 Service 查询。区分当前可用、已获准但未绑定或未选、来源不可用，说明下一步。 |
+| `self_update` | `patch, expected_revision, reason?` | 只提交需要改变的字段。成功返回新修订、变更摘要及各项生效时机。 |
+| `self_history` | `cursor?, limit?` | 按修订回看自己的变更、来源、原因和时间，按当前可见范围过滤。 |
+| `self_restore` | `revision, expected_revision` | 从指定历史修订提取当前允许自改的字段，按现行权限验证，提交新修订。 |
+| `context_preview` | `patch?` | 只读试算当前配置或拟议变更下的指令与工具差异。标出需等下次 Run 或新 Session 的部分。 |
 | `refresh_context` | `scopes?` | [刷新当前 Run](#refresh-context) 的指令、已选 OI 工具或 Skill 索引。不写 Agent 配置。 |
 
-默认提供自身只读信息。RA 将本 Run 获准的自身操作直接提供给模型，原生名称按当前工具目录映射，模型无需把逻辑 ID 转写成函数名。未开放自改时不展示写操作。工具描述不携带完整目录或历史。`self.get` 给出当前可改范围，`self.capabilities` 按需列举可选资源。相同 Tool ID 经多个 Toolset 引用仍只出现一次。Agent 无需学习 OIS 配对、HOME 路径或数据库结构。
+默认提供自身只读信息。RA 将本 Run 获准的自身操作直接提供给模型，原生名称按当前工具目录映射，模型无需把逻辑 ID 转写成函数名。未开放自改时不展示写操作。工具描述不携带完整目录或历史。`self_get` 给出当前可改范围，`self_capabilities` 按需列举可选资源。相同 Tool ID 经多个 Toolset 引用仍只出现一次。Agent 无需学习 OIS 配对、HOME 路径或数据库结构。
 
 在 WebUI 的 Agent 设置中打开「自我管理」并勾选字段。通过 API 配置时，同一策略写作 `{"self_management":{"enabled":true,"fields":["instructions.self"]}}`。`enabled` 默认为 `false`。开启后省略 `fields` 使用常规范围，显式传 `[]` 保持只读。`instructions.owner` 为 `null` 时继承宿主默认指令，空字符串表示明确留空。`system_prompt` 返回两段组合后的有效文本。
 
-默认指令要求在现有信息足够时直接回答，缺少必要信息或需要执行操作时才调用工具。工具由模型按任务选择，宿主不按问候语、语言或首轮位置拦截。查询自身配置、查看权限和预览上下文只服务于相关任务。[默认指令](../../../src/store/prompt.rs)与[工作区摘要](oi-http-workspaces.md#environment)合计最多 500 个 UTF-8 字节。自定义指令、Agent 自写指令、插件、目标约束和工具签名各自独立，宿主不按此限额裁剪它们。
+默认指令要求在现有信息足够时直接回答，缺少必要信息或需要执行操作时才调用工具。工具由模型按任务选择，宿主不按问候语、语言或首轮位置拦截。查询自身配置、查看权限和预览上下文只服务于相关任务。[默认指令](../../../src/store/prompt.rs)与[环境摘要](oi-http-workspaces.md#environment)合计最多 500 个 UTF-8 字节。自定义指令、Agent 自写指令、插件、目标约束和工具签名各自独立，宿主不按此限额裁剪它们。
 
 启动时本地 HOME 按声明重新装配。共享目录在默认指令更新时为明确继承且有效文本已变化的 Agent 发布新修订和提示词事件。保留自写指令、显式留空和所有自定义内容。已接收的 Run 仍使用自己的快照。
 
-模型直接调用时，目录返回 `self_dget`、`self_dcapabilities`、`self_dhistory`、`context_dpreview` 和 `refresh_context`。获准写入时增加 `self_dupdate`、`self_drestore`。`refresh_context` 由模型直接调用。其余操作也可在 Code Mode 中按目录提供的名称使用。普通 Service 另按 `search_tools` 结果调用。
+`refresh_context` 由模型直接调用。其余操作也可在授权的 Code Mode 中按同一名称使用。内部逻辑 ID 供配置、授权和审计使用，例如 `self.get` 对应模型调用 `self_get`。普通 Service 另按 `search_tools` 返回的名称和目标调用。
 
 <a id="refresh-context"></a>
 
@@ -61,8 +61,8 @@ Agent 先保存变更，想让当前任务用到它时再调一次 `refresh_cont
 | 调用 | 当前 Run 从下次新组装的 ModelCall 起看到什么 |
 | --- | --- |
 | `refresh_context({"scopes":["instructions"]})` | 读取当前 Agent 最新生效的所有者指令和自写指令。返回 `instructions.changed` 和 `event_id`。宿主单独追加一条 `system` 补充指令，说明完整替换范围。重复刷新相同版本不追加副本。 |
-| `refresh_context({"scopes":["tools"]})` | 复核[已选的 OI 工具](oi-http-workspaces.md#refresh-tools)，返回 `added`、`removed`、`blocked` 与 `revision`。新增成员用 `search_tools` 发现并通过 Code Mode 调用。本 Run 的 `direct` 声明不变。 |
-| `refresh_context({"scopes":["skills"]})` | 对已选且获准的项目调用 `list_skills`。`skills.index` 按项目给出名称、简介、引用与可用的读取入口。`skills.status` 区分 `refreshed`、`partial`、`unavailable`、`no_workspace`。按需调用 `read_skill` 读取正文。 |
+| `refresh_context({"scopes":["tools"]})` | 复核[已选的 OI 工具](oi-http-workspaces.md#refresh-tools)，返回 `added`、`removed`、`blocked` 与 `revision`，按 `added_routes`、`removed_routes` 区分同名操作的不同目标。原生签名、搜索和 Code Mode 使用同一版目标与参数。 |
+| `refresh_context({"scopes":["skills"]})` | 对已选且获准的项目调用 `list_skills`。`skills.index` 按项目给出 `target`、列举与读取入口以及 Skill 名称、简介和引用。`skills.status` 区分 `refreshed`、`partial`、`unavailable`、`no_workspace`。按需调用 `read_skill` 读取正文。 |
 
 Skill 刷新保留原有审批和异步回执流程。预览最多覆盖前 8 个工作区，合计最多 24 条，名称和简介分别限 80、160 字符。通过 `issues`、`truncated` 和可用的 `next_cursor` 判断是否继续查询。增删改计数只比较可见索引，首次以空索引为准。只刷新 Skill 时不会顺带选入新工具，同时刷新时先按最新工具范围查目录。已经读过的正文按历史保留，正文更新后需要重新读取。
 
@@ -74,7 +74,7 @@ WebUI 修改任一段指令时默认勾选「同步到进行中的运行」。�
 
 > 查看或调整自己的配置，使用自身工具。管理其他 Agent、会话或运行，先搜索获准的管理操作。
 
-**避免重复入口。** 同一部署内，模型修改当前 Agent 的定义只用 `self.update` 或 `self.restore`。管理 Service 对该调用者的定义修改范围排除自身，不能用 `update_agent`、`restore_agent` 或 `delete_agent` 绕过这个边界。其他部署中恰好同名的 Agent 按实际部署与资源身份判断。自己的其他 Session、Run 和共享插件仍是独立资源，沿用各自授权。没有权限时说明缺少的操作或字段，不建议换文件入口重试。
+**避免重复入口。** 同一部署内，模型修改当前 Agent 的定义只用 `self_update` 或 `self_restore`。管理 Service 对该调用者的定义修改范围排除自身，不能用 `update_agent`、`restore_agent` 或 `delete_agent` 绕过这个边界。其他部署中恰好同名的 Agent 按实际部署与资源身份判断。自己的其他 Session、Run 和共享插件仍是独立资源，沿用各自授权。没有权限时说明缺少的操作或字段，不建议换文件入口重试。
 
 <a id="fields"></a>
 
@@ -86,7 +86,7 @@ WebUI 修改任一段指令时默认勾选「同步到进行中的运行」。�
 | --- | --- | --- |
 | 常规 | 简介 | 重新读取资料时立即可见。已提交的模型输入保持原样。 |
 | 常规 | `instructions.self`，只维护自己的工作方法 | 下次 Run 自动采用，或显式刷新当前 Run 的 `instructions`。 |
-| 常规 | 已获准的 Tool / Toolset 绑定 | 下一 Run 常规装配，或主动刷新后从下一次 ModelCall 使用可刷新的成员。当前 Run 的原生工具列表保持稳定。 |
+| 常规 | 已获准的 Tool / Toolset 绑定 | 下一 Run 常规装配，或主动刷新后从下一次 ModelCall 使用可刷新的成员。已登记的请求保留原签名。 |
 | 常规 | 默认 Workspace、默认 Service，只能在已有允许范围内选择 | 下次按默认值创建 Session。已有会话的选择包括显式空集都保留。 |
 | 常规 | `extensions.<instance-id>` 中允许 Agent 维护的配置 | 通过对应实例的 schema 校验后，下一 Run 采用新修订。 |
 | 另行开放 | 名称、头像、已获准的模型及推理参数 | 资料更新立即可见，模型和推理参数从下一 Run 生效。 |
@@ -94,7 +94,7 @@ WebUI 修改任一段指令时默认勾选「同步到进行中的运行」。�
 
 Agent 基础指令依次装配 `instructions.owner` 和 `instructions.self`，分别保留来源。前者由所有者维护，后者用于记录工作方法。动态 section 按既有作用域装配。宿主在工具派发时独立核权。新指令不会重新解释当前 Run 的历史、替换在途请求或恢复被撤销的授权。
 
-例如开发助手刚验证发布结果的查询方式，可以先用 `self.get` 取得修订并保留原有自写内容，再向 `self.update` 提交以下变更。需要在原 Run 使用新指令时再调用 `refresh_context({"scopes":["instructions"]})`，否则下次 Run 自动采用。
+例如开发助手刚验证发布结果的查询方式，可以先用 `self_get` 取得修订并保留原有自写内容，再向 `self_update` 提交以下变更。需要在原 Run 使用新指令时再调用 `refresh_context({"scopes":["instructions"]})`，否则下次 Run 自动采用。
 
 ```json
 {
@@ -112,7 +112,7 @@ Agent 基础指令依次装配 `instructions.owner` 和 `instructions.self`，�
 
 ## 通过 OI 管理 RA
 
-RA 通过内嵌 OIC SDK 登记 `remote-agent`，由 OIS 按批准范围发布普通 Service。下表列出 **28 个可发布的 Action**。模型只通过 `search_tools` 发现本 Session 可调用的成员，按普通 Service 的 `{service}_{action}` 命名，经 Code Mode 调用。Service 名由发布者决定。没有固定名称特权、整包授权或额外注册工具。跨仓契约见 `wyw-ai/loom-oi` 的 `docs/spec/reference/remote-agent.md`。
+RA 通过内嵌 OIC SDK 登记 `remote-agent`，由 OIS 按批准范围发布普通 Service。下表列出 **28 个可发布的 Action**。模型只通过 `search_tools` 发现本 Session 可调用的成员，按[普通 Service 规则](oi-http-workspaces.md#tool-exposure)经 Code Mode 调用。例如原名发布的 `get_agent` 对应模型名 `remote_agent_get_agent`。Service 名由发布者决定，多个目标时按 `target` 区分。没有固定名称特权、整包授权或额外注册工具。跨仓契约见 `wyw-ai/loom-oi` 的 `docs/spec/reference/remote-agent.md`。
 
 ### Agent 与交办
 

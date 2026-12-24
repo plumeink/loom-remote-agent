@@ -20,7 +20,11 @@ impl Program {
         if n >= 64 {
             bail!("program tool-call limit exceeded")
         }
-        let id = program_tool_id(&self.dir, &name);
+        let mut args = args;
+        let id = routing::resolve(&self.dir, &name, &mut args, |t| {
+            !crate::catalog::Catalog::direct_only(t)
+        })
+        .ok();
         let entry=self.app.db.record_call(&self.work,"tool_call",json!({"call_key":format!("{}:{n}",self.parent),"parent_id":self.parent,"tool_id":id.unwrap_or(&name),"arguments":args,"entry":"program","directory":self.dir}))?;
         if done(&entry) {
             return Ok(result_of(&entry));

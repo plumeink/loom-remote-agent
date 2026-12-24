@@ -158,7 +158,7 @@ async fn recover_initial_tool_registration(first_child_registered: bool) {
         let args = json!({"code":code});
         let message = json!({"role":"assistant","content":null,"tool_calls":[{"id":"provider-tool","type":"function",
                            "function":{"name":"code_exec","arguments":args.to_string()}}]});
-        let model=old.db.record_call(&job,"model_call",json!({"call_key":"model:0:1:fixture","tool_directory":directory,"status":"pending"})).unwrap();
+        let model=old.db.record_call(&job,"model_call",json!({"call_key":"model:0:1:fixture","tool_directory":directory,"tools":[{"type":"function","function":{"name":"code_exec"}}],"status":"pending"})).unwrap();
         old.db
             .update_call(
                 &job,
@@ -281,10 +281,10 @@ async fn native_context_fork_uses_ordinary_worker_and_read_only_provider_contrac
                 "tool_calls":[{"id":"proposal","type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]});
             let answer=|text:&str|json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":text}}]});
             Json(match calls.len(){
-                1=>call("context_dfork",json!({"branches":[{"mode":"simulate","task":"invent alternatives","name":"A"},
+                1=>call("context_fork",json!({"branches":[{"mode":"simulate","task":"invent alternatives","name":"A"},
                        {"mode":"inspect","task":"check local evidence","name":"B"}],"wait_for_results":true})),
                 2=>call("code_exec",json!({"code":"return 42"})),
-                3=>call("sessions_dhistory",json!({})),
+                3=>call("sessions_history",json!({})),
                 4=>answer(r#"{"conclusion":"requires confirmation","assumptions":[]}"#),
                 _=>answer("new answer")
             })
@@ -368,12 +368,12 @@ async fn native_context_fork_uses_ordinary_worker_and_read_only_provider_contrac
     assert_eq!(completed["output"], "new answer");
     let records = requests.lock().await;
     assert_eq!(records.len(), 5);
-    assert!(records[0]["tools"].to_string().contains("context_dfork"));
+    assert!(records[0]["tools"].to_string().contains("context_fork"));
     assert!(objects(&records[1]["tools"]).is_empty());
     assert_eq!(objects(&records[2]["tools"]).len(), 1);
     assert_eq!(
         records[2]["tools"][0]["function"]["name"],
-        "sessions_dhistory"
+        "sessions_history"
     );
     assert!(records[3]["messages"].to_string().contains("context.task"));
     assert!(

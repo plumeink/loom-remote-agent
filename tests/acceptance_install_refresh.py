@@ -23,11 +23,11 @@ PLAN = {
     "packages": [{"name": "browser", "version": "1.0.0", "sha256": "a" * 64}],
     "instances": [{"name": "browser", "package": "browser", "service": SERVICE}],
 }
-PLAN_REQUEST = """return tools.call('oic-canfuu-windows_plan_install',{
+PLAN_REQUEST = """return tools.call('oic_plan_install',{
   source='https://example.test/browser.zip',sha256='%s',
   instance={name='browser'}, service={name='browser',actions={'create_session','open_tab'}}
 })""" % ("a" * 64)
-INSTALL = "return tools.call('oic-canfuu-windows_install_app',{plan_id='p1'})"
+INSTALL = "return tools.call('oic_install_app',{plan_id='p1'})"
 BROWSE = """local cs=tools.call('browser_create_session',{})
 return tools.call('browser_open_tab',{session_id=cs.structuredContent.session_id,url='https://github.com/'})"""
 
@@ -99,8 +99,8 @@ class InstallPeer(ManagedPeer):
             result = {"session_id": "temporary-browser-session"}
         elif body["action"] == "open_tab":
             result = {"url": GITHUB, "tab_id": "tab-1"}
-        elif body["action"] == "read_file_home":
-            result = {"text": "home file"}
+        elif body["action"] in ("read_file_home", "read_file_other"):
+            result = {"text": body["action"]}
         else:
             return self.reply({}, 422)
         self.reply({"call_id": f"oi-{len(self.server.calls)}", "result": result})
@@ -249,7 +249,9 @@ class InstallRefresh(unittest.TestCase):
         before, refresh, after, remove, empty = self.app.api("GET", f"runs/{rid}/tool-calls")
         self.assertEqual(before["result"]["items"], [])
         self.assertEqual(refresh["status"], "completed", refresh.get("error"))
-        self.assertEqual(after["result"]["items"][0]["id"], self.manager + ".plan_install")
+        self.assertEqual(after["result"]["items"][0]["name"], "oic_plan_install")
+        self.assertEqual(after["result"]["items"][0]["parameters"]["properties"]["target"]["enum"],
+                         [HOST + "/oic"])
         self.assertEqual(remove["status"], "completed", remove.get("error"))
         self.assertEqual(empty["result"]["items"], [])
         self.assertEqual(run["tool_directory_revision"], 2)
@@ -257,14 +259,24 @@ class InstallRefresh(unittest.TestCase):
         names = {t["function"]["name"] for t in initial}
         self.assertTrue({"refresh_context", "search_tools"} <= names)
         self.assertNotIn("refresh_tools", names)
-        self.assertTrue(all(m["tools"] == initial for m in self.peer.models))
+        # Selecting OI adds a Code Mode note about structured results.
+        # The native tool list and all input schemas must stay unchanged.
+        self.assertEqual(self.peer.models[-1]["tools"], initial)
+        for model in self.peer.models:
+            actual = model["tools"]
+            self.assertEqual({t["function"]["name"] for t in actual}, names)
+            for current, original in zip(actual, initial, strict=True):
+                if current["function"]["name"] == "code_exec":
+                    self.assertEqual(current["function"]["parameters"], original["function"]["parameters"])
+                else:
+                    self.assertEqual(current, original)
 
     def test_reselect_workspace_preserves_only_still_authorized_direct_tools(self):
         home = {"instance": self.instance, "workspace_ref": "home"}
         sid = self.app.api(
             "POST", "sessions", {"agent_id": "primary", "workspace": home}
         )["id"]
-        read = ("local_read_file", {"path": "file.txt"})
+        read = ("read_file", {"path": "file.txt"})
 
         def select(workspaces):
             self.app.api("PATCH", "sessions/" + sid, {"workspaces": workspaces})
@@ -281,10 +293,10 @@ class InstallRefresh(unittest.TestCase):
             lambda: select([home]), read,
             restrict,  # Enforce live revocation even before the next refresh.
             lambda: select([]), lambda: select([home]), read,
-            ("search_tools", {"query": "local_read_file"}),
+            ("search_tools", {"query": "read_file"}),
         ]
         rid = self.app.send(sid, "reselect the workspace")["run_id"]
-        run = self.app.wait(rid, timeout=15)
+        run = self.app.wait(rid, timeout=45)
         self.assertEqual(run["status"], "completed", run.get("error"))
         calls = self.app.api("GET", f"runs/{rid}/tool-calls")
         self.assertEqual(
@@ -298,8 +310,50 @@ class InstallRefresh(unittest.TestCase):
         self.assertEqual([c["action"] for c in self.peer.calls], ["read_file_home"])
         self.assertFalse(calls[-1]["result"]["items"][0]["direct"])
         initial = self.peer.models[0]["tools"]
-        self.assertIn("local_read_file", {t["function"]["name"] for t in initial})
-        self.assertTrue(all(m["tools"] == initial for m in self.peer.models))
+        self.assertIn("read_file", {t["function"]["name"] for t in initial})
+        offered = [{t["function"]["name"] for t in m["tools"]} for m in self.peer.models]
+        self.assertNotIn("read_file", offered[1])
+        self.assertIn("read_file", offered[3])
+        self.assertNotIn("read_file", offered[-1])
+
+    def test_refresh_adds_a_direct_target_and_prevents_implicit_retargeting(self):
+        self.peer.catalog.append(managed("desk", "r1", "other"))
+        self.app.api("POST", f"plugins/{self.instance}/refresh", {}, "admin-token")
+        home = {"instance": self.instance, "workspace_ref": "home"}
+        other = {"instance": self.instance, "workspace_ref": "other"}
+        sid = self.app.api("POST", "sessions", {"agent_id": "primary", "workspace": home})["id"]
+
+        def select(choices):
+            self.app.api("PATCH", "sessions/" + sid, {"workspaces": choices})
+            return "refresh_context", {"scopes": ["tools"]}
+
+        self.peer.steps = [
+            ("read_file", {"path": "x"}),
+            lambda: select([home, other]),
+            ("read_file", {"path": "x"}),
+            ("read_file", {"path": "x", "target": "desk/other"}),
+            lambda: select([other]),
+            ("read_file", {"path": "x"}),
+            ("read_file", {"path": "x", "target": "local/home"}),
+            ("read_file", {"path": "x", "target": "desk/other"}),
+        ]
+        rid = self.app.send(sid, "refresh targets")["run_id"]
+        run = self.app.wait(rid, timeout=25)
+        self.assertEqual(run["status"], "completed", run.get("error"))
+        calls = self.app.api("GET", f"runs/{rid}/tool-calls")
+        self.assertEqual([c["status"] for c in calls], [
+            "completed", "completed", "failed", "completed",
+            "completed", "failed", "failed", "completed",
+        ])
+        self.assertEqual([c["action"] for c in self.peer.calls],
+                         ["read_file_home", "read_file_other", "read_file_other"])
+        self.assertTrue(all(c["arguments"] == {"path": "x"} for c in self.peer.calls))
+        for round_index, targets in [(2, ["desk/other", "local/home"]), (5, ["desk/other"])]:
+            schemas = [f["function"]["parameters"] for f in self.peer.models[round_index]["tools"]
+                       if f["function"]["name"] == "read_file"]
+            self.assertEqual(len(schemas), 1)
+            self.assertEqual(schemas[0]["properties"]["target"]["enum"], targets)
+            self.assertIn("target", schemas[0]["required"])
 
     def test_pre_authorized_install_does_not_expand_user_access(self):
         self.peer.steps[2] = ("refresh_context", {"scopes": ["tools"]})

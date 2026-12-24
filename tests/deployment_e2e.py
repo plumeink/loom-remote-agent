@@ -423,6 +423,7 @@ def scenario(bundle, root):
                 },
             )
             projects = choices(2)
+            targets = {p["alias"]: p["target"] for p in api("agents/assistant/workspaces")}
             assert (
                 first["local"] == projects["local"]
                 and first["local"] != projects["two"]
@@ -441,16 +442,16 @@ def scenario(bundle, root):
                     if os.name == "nt"
                     else f"printf '{name}' > proof.txt"
                 )
-                result = invoke(single["id"], name + "_exec_command", {"cmd": cmd})
+                result = invoke(single["id"], "exec_command", {"cmd": cmd})
                 assert result["exit_code"] == 0, result
             for name in reversed(projects):
                 assert (
-                    invoke(parallel["id"], name + "_read_file", {"path": "proof.txt"})[
+                    invoke(parallel["id"], "read_file", {"target": targets[name], "path": "proof.txt"})[
                         "text"
                     ]
                     == name
                 )
-                assert invoke(parallel["id"], name + "_list_skills", {}) is not None
+                assert invoke(parallel["id"], "list_skills", {"target": targets[name]}) is not None
             print(
                 "Two independently writable projects; shared session, filesystem and skills verified",
                 flush=True,
@@ -463,9 +464,9 @@ def scenario(bundle, root):
             selected = api(
                 "agents/assistant/tools/preview", {"session_id": parallel["id"]}
             )
-            assert not any(t.get("model_name", "").startswith("two_") for t in selected)
+            assert not any(t.get("target") == targets["two"] for t in selected)
             assert (
-                invoke(parallel["id"], "local_read_file", {"path": "proof.txt"})["text"]
+                invoke(parallel["id"], "read_file", {"target": targets["local"], "path": "proof.txt"})["text"]
                 == "local"
             )
             previous = (root / "ra/ois-id").read_text()
@@ -481,7 +482,7 @@ def scenario(bundle, root):
             )
             assert choices(2) == projects
             assert (
-                invoke(parallel["id"], "two_read_file", {"path": "proof.txt"})["text"]
+                invoke(parallel["id"], "read_file", {"target": targets["two"], "path": "proof.txt"})["text"]
                 == "two"
             )
             print(

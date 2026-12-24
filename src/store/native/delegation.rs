@@ -1,5 +1,31 @@
 use super::*;
 
+// Match the executor's frozen offer, not the broader Run directory. A callback
+// must never replay a destination already delegated to the OIS fast path.
+fn callback_allowed(original: &Value, request: &Value) -> bool {
+    let Some(name) = request["action"].as_str() else {
+        return false;
+    };
+    let Some(desc) = original["tools"]
+        .as_array()
+        .and_then(|ts| ts.iter().find(|t| t["name"] == name))
+    else {
+        return false;
+    };
+    let selection = &request["arguments"]["target"];
+    if let Some(binding) = original["local_bindings"].get(name) {
+        return binding["forward"]
+            .as_array()
+            .is_some_and(|choices| choices.contains(selection));
+    }
+    if request["arguments"].get("target").is_some()
+        && let Some(choices) = desc["input_schema"]["properties"]["target"]["enum"].as_array()
+    {
+        return choices.contains(selection);
+    }
+    true
+}
+
 impl Store {
     pub(crate) fn executor(&self, owner: &str, agent: &str) -> Result<Option<(String, Endpoint)>> {
         self.read(|c| Self::executor_in(c, owner, agent))
@@ -106,10 +132,7 @@ impl Store {
         let child = p["child_id"].as_str().unwrap_or("");
         let valid = if let Some((original, reply)) = ep.existing(c, j, parent).map_err(map_err)? {
             !e.expired()&&!original.expired()&&e["schema_version"]==1&&e["routing_key"].is_null()
-            && p["action"].as_str().is_some_and(|a| {
-                original["payload"]["local_bindings"].get(a).is_none()
-                && original["payload"]["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["name"] == a))
-            })
+            && callback_allowed(&original["payload"], p)
             && !child.is_empty()&&p["action"].is_string()&&p["arguments"].is_object()
             && !reply.is_some_and(|r|r.final_status()) && serde_json::from_value::<Publication>(ep.executor.clone()).is_ok_and(|b|b.matches(&original["payload"]))
             && c.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE id=? AND kind='tool_call' AND json_extract(doc,'$.tool_id')='code_exec' AND json_extract(doc,'$.status') NOT IN ('completed','failed','cancelled'))",[parent],|r|r.get::<_,bool>(0))?
@@ -140,10 +163,14 @@ impl Store {
         let id = e.field("request_id");
         let (status, body) = match output {
             Ok(v) => ("succeeded", loom_oic_sdk::result(id, v)),
-            Err(reason) => (
-                "rejected",
-                loom_oic_sdk::reject(id, "DELEGATE_DENIED", &reason),
-            ),
+            Err(reason) => {
+                let code = match reason.split_once(':').map(|(code, _)| code) {
+                    Some("TARGET_REQUIRED") => "TARGET_REQUIRED",
+                    Some("INVALID_TARGET") => "INVALID_TARGET",
+                    _ => "DELEGATE_DENIED",
+                };
+                ("rejected", loom_oic_sdk::reject(id, code, &reason))
+            }
         };
         let r = e.receipt(1, status, body).map_err(map_err)?;
         if self.journal.receipt(c, &r, "delegate").map_err(map_err)? == Progress::Updated {
@@ -226,13 +253,44 @@ impl Store {
         let directory = parent["directory"].as_array().ok_or(StoreError::NotFound)?;
         for child in children {
             let name = field(child, "action")?;
-            let target = &local[name];
+            let rule = &local[name];
+            let mut arguments = child["arguments"].clone();
+            let mut selected = None;
+            let target = if rule["selector"] == "target" {
+                let choices = rule["choices"].as_object().ok_or(StoreError::NotFound)?;
+                let invalid = || StoreError::Invalid("invalid delegated target".into());
+                let selector = match arguments
+                    .as_object_mut()
+                    .ok_or_else(invalid)?
+                    .remove("target")
+                {
+                    Some(Value::String(key)) => key,
+                    None if choices.len() == 1 && rule["required"] != true => {
+                        choices.keys().next().unwrap().clone()
+                    }
+                    _ => return Err(invalid()),
+                };
+                let selected_rule = choices.get(&selector).ok_or_else(invalid)?;
+                selected = Some(selector);
+                if rule["wrapped"] == true {
+                    if arguments.as_object().is_none_or(|v| v.len() != 1)
+                        || !arguments["arguments"].is_object()
+                    {
+                        return Err(invalid());
+                    }
+                    arguments = arguments["arguments"].take();
+                }
+                selected_rule
+            } else {
+                rule
+            };
             let tool = directory
                 .iter()
                 .find(|t| {
                     let b = &t["binding"];
                     t["source"] == "oi"
-                        && (t["id"] == name || t["model_name"] == name)
+                        && t["model_name"] == name
+                        && t["target"].as_str() == selected.as_deref()
                         && target.is_object()
                         && b["service"] == target["service"]
                         && b["member"] == target["action"]
@@ -251,7 +309,7 @@ impl Store {
                 _ => return Err(StoreError::Invalid("invalid child receipt".into())),
             };
             let receipt = json!({"run_id":rid,"session_id":parent["session_id"],"parent_id":pid,"call_key":key,
-                "tool_id":tool["id"],"entry":"program","step":parent["step"],"status":status,"arguments":child["arguments"],
+                "tool_id":tool["id"],"entry":"program","step":parent["step"],"status":status,"arguments":arguments,"target":selected,
                 "oi_call_id":child["call_id"],"binding":tool["binding"],"binding_revision":tool["revision"],
                 "external_dispatch":{"transport":"core","executor":parent["external_dispatch"]["executor"],"delegated":true},
                 "result":child["result"],"error":child["error"]});
@@ -277,4 +335,17 @@ impl Store {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn delegated_callback_respects_target_snapshot() {
+    let mut offer = json!({"tools":[{"name":"read_file","input_schema":{"properties":{"target":{"enum":["a","b"]}}}}]});
+    let call = |target: &str| json!({"action":"read_file","arguments":{"target":target}});
+    assert!(!callback_allowed(&offer, &call("c")));
+    assert!(callback_allowed(&offer, &call("a")));
+    offer["local_bindings"] = json!({"read_file":{"choices":{"a":{}},"forward":["b"]}});
+    assert!(!callback_allowed(&offer, &call("a")));
+    assert!(callback_allowed(&offer, &call("b")));
+    assert!(!callback_allowed(&offer, &call("c")));
 }

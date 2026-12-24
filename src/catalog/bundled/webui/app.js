@@ -665,8 +665,9 @@
         }
         if (tool.source !== 'oi' || !tool.binding?.source) continue;
         const name = tool.model_name || tool.binding.member;
-        const usage = tool.direct ? '请用 ' + name :
-          '请通过 search_tools 查找 ' + name + '，再用 Code Mode 调用它，';
+        const route = tool.target ? '，指定 target="' + tool.target + '"' : '';
+        const usage = (tool.direct ? '请用 ' + name :
+          '请通过 search_tools 查找 ' + name + '，再用 Code Mode 调用它') + route + '，';
         if (tool.binding.source.app === 'loom-oi' && tool.binding.source.action === 'list_hosts') {
           contributed.push([tool.id, '查看在线主机', usage + ' 查看我能访问的主机和在线状态。']);
         }

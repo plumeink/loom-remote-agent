@@ -58,7 +58,7 @@ class Matter(unittest.TestCase):
             self.reject(400,"POST",route,{**switch,**change})
         def respond(payload):
             if len(self.provider.calls)==1:
-                return tool("set_umatter_umodel",{"matter_id":"report",**switch})
+                return tool("set_matter_model",{"matter_id":"report",**switch})
             return answer("ok")
         self.provider.respond=respond
         run=self.app.wait(self.app.send(self.sid,"switch")["run_id"],timeout=12)
@@ -144,9 +144,9 @@ class Matter(unittest.TestCase):
                 note = "👨‍👩‍👦" * 15
                 marked = self.api("POST", self.inbox, {"event_id":flagged, "attention":{"note":note}})
                 self.assertEqual(marked["seq"], 2)
-                return tool("inbox_ustatus", {"filter":"marked"})
+                return tool("inbox_status", {"filter":"marked"})
             if n == 2:
-                return tool("pull_umessages", {"filter":"marked"})
+                return tool("pull_messages", {"filter":"marked"})
             return answer("ok")
         self.provider.respond = respond
         rid = self.app.send(self.sid, "work")["run_id"]
@@ -195,7 +195,7 @@ class Matter(unittest.TestCase):
         event_id = self.event("private user statement")
         def respond(payload):
             if len(self.provider.calls) == 1:
-                return tool("start_umatter", {"placement":"separate", "event_id":event_id,
+                return tool("start_matter", {"placement":"separate", "event_id":event_id,
                     "initial_model":{"model":"alternative"},
                     "title":"Public", "goal":"Send the approved summary", "evidence_refs":[]})
             return answer("ok")

@@ -875,10 +875,12 @@ pub(super) fn tool_history(
             .find(|tool| tool["id"] == call["tool_id"])?
             .get("binding")
     });
-    if let Some(scope) = binding.and_then(|b| {
-        b["workspace"]["alias"]
-            .as_str()
-            .or_else(|| b["service"].as_str())
+    if let Some(scope) = call["target"].as_str().or_else(|| {
+        binding.and_then(|b| {
+            b["workspace"]["alias"]
+                .as_str()
+                .or_else(|| b["service"].as_str())
+        })
     }) {
         item["tool_scope"] = json!(scope);
     }

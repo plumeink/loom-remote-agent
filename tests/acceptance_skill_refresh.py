@@ -104,7 +104,8 @@ class SkillRefresh(unittest.TestCase):
         self.assertEqual(len(first["index"][0]["items"][0]["description"]), 160)
         self.assertEqual([second[k] for k in ("added", "changed", "removed")], [1, 1, 1])
         self.assertEqual(run["skill_index"], second["index"])
-        self.assertEqual(second["index"][0]["read_tool"], "local_read_skill")
+        self.assertEqual(second["index"][0]["read_tool"], "read_skill")
+        self.assertEqual(second["index"][0]["target"], "local/home")
         self.assertEqual([c["action"] for c in self.peer.calls], ["list_skills_home"] * 2)
         self.assertTrue(all(0 < c["arguments"]["limit"] <= 24 for c in self.peer.calls))
         self.model.respond = lambda _: answer("done")
@@ -161,7 +162,8 @@ class SkillRefresh(unittest.TestCase):
         self.assertEqual(call["expected_revision"], "r1")
         self.assertEqual(call["expected_source"]["app"], "skills-dev")
         page, = run["skill_index"]
-        self.assertEqual(page["list_tool"], "dev_list_skills")
+        self.assertEqual(page["list_tool"], "list_skills")
+        self.assertEqual(page["target"], "mac/dev")
         self.assertNotIn("read_tool", page)
 
     def test_core_child_is_approved_before_dispatch_and_denial_resumes_parent(self):
