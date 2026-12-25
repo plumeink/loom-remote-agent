@@ -812,6 +812,19 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             (tools, reason)
         }
     };
+    let internal_chat = !branch && run["chat_input"] == true && !app.db.chat_can_reply(run)?;
+    if internal_chat {
+        directory.retain(|t| t["id"] != "chat_send_message");
+    }
+    if !branch && run["chat_input"] == true {
+        for name in ["start_matter", "forward_to_matter"] {
+            if !directory.iter().any(|t| t["id"] == name)
+                && let Some(t) = app.catalog.chat_matter_member(owner, run, name)
+            {
+                directory.push(t);
+            }
+        }
+    }
     // The current selection, schemas and target directory must advance together.
     let prompt_directory = &directory;
     let boundary;
@@ -1032,6 +1045,9 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     } else {
         sections_for(app, owner, agent_id, prompt_directory, &run["workspace"])?
     };
+    if internal_chat {
+        sections.push("本轮对外回复由其他事项负责。已转交的请求无需重复处理或发消息。".to_owned());
+    }
     if prompt_directory
         .iter()
         .any(|t| t["source"] == "builtin" && t["id"] == "set_matter_model")

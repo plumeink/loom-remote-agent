@@ -7,7 +7,9 @@ mod device_apps;
 mod home;
 pub(crate) mod host_tools;
 mod management;
+mod matter_routing;
 pub(crate) use management::{receipt as change_receipt, redact};
+pub(crate) use matter_routing::matter_route;
 mod install;
 pub(crate) mod lua;
 mod mcp;
@@ -54,6 +56,7 @@ pub(crate) use oi_workspace::selectors;
 pub struct Catalog {
     home: Arc<PathBuf>,
     models: Arc<RwLock<BTreeSet<String>>>,
+    pub(crate) chat: Option<Arc<crate::chat::Gateway>>,
     host_tools: Arc<host_tools::HostTools>,
     builtin_limits: Arc<BTreeMap<String, BTreeSet<String>>>,
     http: reqwest::Client,
@@ -240,6 +243,7 @@ impl Catalog {
             http.clone()
         };
         let catalog = Self {
+            chat: crate::chat::Gateway::load().map_err(err)?.map(Arc::new),
             host_tools: Arc::new(host_tools::HostTools::load(&home)?),
             home: Arc::new(home),
             builtin_limits: Arc::new(builtin_limits()?),
@@ -292,6 +296,19 @@ impl Catalog {
             }
         }
         Ok(json!(result))
+    }
+    pub(crate) fn chat_gateway(&self, owner: &str) -> Option<&crate::chat::Gateway> {
+        let gateway = self.chat.as_deref()?;
+        if !gateway.owners.iter().any(|o| o == owner) {
+            return None;
+        }
+        let p = self.get("plugin", "chat").ok()?;
+        (p["enabled"] == true
+            && p["package"] == "chat"
+            && self
+                .package_for(&p)
+                .is_ok_and(|pkg| bundled::is_official(&pkg)))
+        .then_some(gateway)
     }
     pub fn list_agents(&self, owner: &str, admin: bool) -> R<Value> {
         Ok(json!(
@@ -448,6 +465,7 @@ impl Catalog {
         Ok(result)
     }
     fn validate_agent(&self, a: &Value, previous: Option<&Value>) -> R<()> {
+        matter_routing::validate(a, previous)?;
         if a.get("refresh_context").is_some() || a.get("context_refresh").is_some() {
             return Err("invalid: refresh_context is a PATCH option, not an Agent field".into());
         }
@@ -678,6 +696,18 @@ impl Catalog {
             }
         }
         self.host_tools.add_authorized(a, &mut tools)?;
+        if let Some(gateway) = a["owner"]
+            .as_str()
+            .and_then(|owner| self.chat_gateway(owner))
+        {
+            for tool in gateway.tools() {
+                let name = string(&tool, "id")?.to_owned();
+                automatic.insert(name.clone());
+                if tools.insert(name, tool).is_some() {
+                    return Err("conflict: reserved Chat tool name".into());
+                }
+            }
+        }
         if let Some(tool) = device_apps::descriptor(&a["grants"]) {
             tools.insert(device_apps::NAME.into(), tool);
             automatic.insert(device_apps::NAME.into());
@@ -796,6 +826,37 @@ impl Catalog {
             }
         }
         Ok(live)
+    }
+
+    // Restrict implicit Chat tools to host-admitted Chat runs, even if
+    // another Session of the same Agent is active at the same time.
+    pub(crate) fn chat_matter_member(&self, owner: &str, run: &Value, name: &str) -> Option<Value> {
+        if !matches!(name, "start_matter" | "forward_to_matter")
+            || run["chat_input"] != true
+            || (name == "forward_to_matter" && run["chat_has_targets"] != true)
+            || self.chat_gateway(owner).is_none()
+            || run["context_branch"].is_object()
+            || self
+                .builtin_limits
+                .get(owner)
+                .is_some_and(|l| !l.contains(name))
+        {
+            return None;
+        }
+        let mut t = builtin(name);
+        if name == "forward_to_matter" {
+            // The host already supplies a trusted return address and event.
+            // Exposing generic evidence references here invites mixing Chat
+            // message IDs with RA events and adds no authority.
+            t["input_schema"]["properties"]
+                .as_object_mut()?
+                .remove("evidence_refs");
+            t["description"] = json!(
+                "Transfer the current RA event to a DIFFERENT existing Matter of this Agent in the same chat. Supply only its matter_id, the evt_ event_id and an instruction. The host supplies the return address. If already handling this Matter, answer directly."
+            );
+        }
+        t["chat_only"] = true.into();
+        Some(t)
     }
 
     fn checked_member(&self, old: &Value, now: &Value) -> R<Value> {

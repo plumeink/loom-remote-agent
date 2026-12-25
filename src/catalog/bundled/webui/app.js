@@ -66,7 +66,7 @@
     currentAgent,
     listAgents: () => account?.agents || [],
     canChat: agentId => !!account?.chatAgents.some(agent => agent.id === agentId),
-    currentSession: () => thread?.session.id,
+    configureAgent,
     draftWithAgent: draftWithAgent,
     async reloadAgents(saved) {
       const who=account;
@@ -109,6 +109,7 @@
       const w=workspace;
       return w?.hints.map(hint=>({label:hint[1],action:()=>useHint(w,hint)})) || [];
     },
+    inbox: desk.inbox,
     openAgent: id => showChat({ agentId: id }),
     openSession: (agentId, sessionId) => showChat({agentId, sessionId}),
     async listSessions() {
@@ -117,7 +118,7 @@
       const rows = workspace?.agent.id === agent && workspace.listed ? workspace.sessions :
         (await request(who,'sessions?agent_id=' + pathId(agent) + '&include=preview')).reverse();
       if (account !== who || currentAgent() !== agent) return [];
-      return rows.filter(s => s.owner === who.identity.owner).map(s => ({id: s.id, agent, title: titleFor(s)}));
+      return rows.filter(s => s.owner === who.identity.owner && !s.chat_route).map(s => ({id: s.id, agent, title: titleFor(s)}));
     },
     listTools: async () => {
       const w = workspace;
@@ -287,12 +288,13 @@
     sessionDialog.close('');
     agentDialog.close();
     agentForm.reset();
+    const chatDrafts=keepDrafts && desk.inbox.saveDrafts();
     desk.reset();
     stopWorkspace();
     account?.controller.abort();
     if (keepDrafts && account) {
       const {identity, drafts, emptyDrafts, extras, reading, titles, lastSessions, pending, controls} = account;
-      disconnectedDrafts = {identity, drafts, emptyDrafts, extras, reading, titles, lastSessions, pending, controls};
+      disconnectedDrafts = {identity, chatDrafts, drafts, emptyDrafts, extras, reading, titles, lastSessions, pending, controls};
     } else if (!keepDrafts) disconnectedDrafts = null;
     account = null;
     agentList.replaceChildren();
@@ -375,6 +377,7 @@
 
   function renderAgents() {
     account.chatAgents = account.agents.filter(a => a.owner === account.identity.owner);
+    desk.inbox.agentsChanged();
     agentList.replaceChildren(...account.chatAgents.map(agent => {
       const entry = element('div', 'agent-entry');
       const heading = element('div', 'agent-heading');
@@ -390,7 +393,7 @@
       copy.append(name, preview);
       button.append(agentAvatar(agent), copy);
       button.addEventListener('click', () => {
-        if (workspace?.agent.id === agent.id && workspace.listed) {
+        if (workspace?.agent.id === agent.id && workspace.listed && el('desk-panel').hidden) {
           button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
           return;
         }
@@ -746,7 +749,7 @@
     try {
       const sessions = await request(account, 'sessions?agent_id=' + pathId(agent.id) + '&include=preview', {signal: w.controller.signal});
       if (w !== workspace) return;
-      w.sessions = sessions.filter(s => s.owner === account.identity.owner).reverse();
+      w.sessions = sessions.filter(s => s.owner === account.identity.owner && !s.chat_route).reverse();
       if (preferredSession && !w.sessions.some(s => s.id === preferredSession)) {
         stopWorkspace();
         updateControls();
@@ -778,7 +781,8 @@
     if (account.creating || agentDialog.open) return;
     agentForm.reset();
     agentForm.dataset.agentId = 'assistant-' + uid().slice(0, 12);
-    avatarOptions(el('new-agent-card'), el('agent-portraits'), el('new-agent-preview'));
+    avatarOptions(el('new-agent-card'), el('agent-portraits'), el('new-agent-preview'),
+      window.LoomAppearance.nextPortrait(account.agents));
     el('new-agent-error').hidden = true;
     updateAgentForm();
     agentDialog.showModal();
@@ -817,6 +821,10 @@
       agentDialog.close();
       identity.agents = [agent, ...identity.agents.filter(a => a.id !== agent.id)];
       renderAgents();
+      if (!configureAccess && document.body.classList.contains('in-inbox')) {
+        await desk.open('inbox',undefined,{root:true});
+        return;
+      }
       await showChat({agentId: agent.id});
       agentList.querySelector('.agent-row[aria-current]')?.scrollIntoView({block:'nearest'});
       if (configureAccess && identity === account && workspace?.agent.id === agent.id)
@@ -1148,6 +1156,7 @@
   function restoreLocation(params = new URLSearchParams(location.hash.slice(1))) {
     sessionDialog.close('');
     if (!account) return;
+    if (account.identity.chat_enabled && !params.toString()) return desk.inbox.resume();
     const section = params.get('view') || 'chat';
     if (section === 'chat') {
       return showChat({agentId: params.get('agent'), sessionId: params.get('session'), fromLocation: true});
@@ -1833,16 +1842,18 @@
       const preferred = new URLSearchParams(location.hash.slice(1));
       disconnect(true);
       const old = disconnectedDrafts;
+      let chatDrafts;
       if (old && old.identity.owner === identity.owner && old.identity.subject === identity.subject
           && old.identity.admin === identity.admin) {
         for (const field of ['drafts','emptyDrafts','reading','titles','lastSessions','pending','controls']) candidate[field]=old[field];
+        chatDrafts=old.chatDrafts;
         for (const [key,options] of old.extras) {
           candidate.extras.set(key, {attachment:options.attachment,goal:options.goal});
         }
       }
       disconnectedDrafts=null;
       account = candidate;
-      desk.connect(identity,spec);
+      desk.connect(identity,spec,chatDrafts);
       login = null;
       if (token) logins?.postMessage('changed');
       dialog.close();

@@ -97,6 +97,11 @@ window.LoomAppearance = (() => {
     }
   }
 
-  return {portraitFor, agentAvatar, avatarOptions,
+  // Suggest a distinct face in multi-agent conversations. Explicit choices always win.
+  function nextPortrait(agents) {
+    const used = new Set(agents.map(portraitFor));
+    return portraits.find(p => !used.has(p.key))?.key || defaultKey;
+  }
+  return {portraitFor, agentAvatar, avatarOptions, nextPortrait,
     setAvatar(target, agent) { setPortrait(target, portraitFor(agent)); }};
 })();

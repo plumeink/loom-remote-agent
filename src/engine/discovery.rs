@@ -18,7 +18,7 @@ pub(super) fn refreshable(directory: &[Value]) -> bool {
 }
 
 pub(super) fn deferred(t: &Value) -> bool {
-    t["source"] == "host" && t["deferred"] == true
+    matches!(t["source"].as_str(), Some("host" | "chat")) && t["deferred"] == true
 }
 
 // An Agent with just a few delegated operations should not have to search.

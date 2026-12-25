@@ -49,7 +49,7 @@
 | `self_update` | `patch, expected_revision, reason?` | 只提交需要改变的字段。成功返回新修订、变更摘要及各项生效时机。 |
 | `self_history` | `cursor?, limit?` | 按修订回看自己的变更、来源、原因和时间，按当前可见范围过滤。 |
 | `self_restore` | `revision, expected_revision` | 从指定历史修订提取当前允许自改的字段，按现行权限验证，提交新修订。 |
-| `context_preview` | `patch?` | 只读试算当前配置或拟议变更下的指令与工具差异。标出需等下次 Run 或新 Session 的部分。 |
+| `context_preview` | `patch?, routing_cases?` | 只读试算指令与工具差异。获授权的主 Matter 可另用 `routing_cases` 对照现有与拟议的接待规则，无实际投递。详见[事项路由](matter-routing.md)。 |
 | `refresh_context` | `scopes?` | [刷新当前 Run](#refresh-context) 的指令、已选 OI 工具或 Skill 索引。不写 Agent 配置。 |
 
 默认提供自身只读信息。RA 将本 Run 获准的自身操作直接提供给模型，原生名称按当前工具目录映射，模型无需把逻辑 ID 转写成函数名。未开放自改时不展示写操作。工具描述不携带完整目录或历史。`self_get` 给出当前可改范围，`self_capabilities` 按需列举可选资源。相同 Tool ID 经多个 Toolset 引用仍只出现一次。Agent 无需学习 OIS 配对、HOME 路径或数据库结构。

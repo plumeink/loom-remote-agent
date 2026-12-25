@@ -55,7 +55,12 @@ fn validate_mark(body: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn enqueue(c: &Connection, owner: &str, m: &Value, request: &Value) -> Result<()> {
+pub(in crate::store) fn enqueue(
+    c: &Connection,
+    owner: &str,
+    m: &Value,
+    request: &Value,
+) -> Result<()> {
     enqueue_input(c, owner, m, request, None)
 }
 pub(super) fn enqueue_input(
@@ -80,6 +85,34 @@ pub(super) fn enqueue_input(
     let (agent, mid, sid) = parts(m)?;
     let eid = field(request, "event_id")?;
     let event = load(c, owner, "event", eid)?;
+    // Both the public inbox API and the model tools use this entry point.
+    // The persisted receipt is authoritative. An event source string is not.
+    let chat_input = if event["source"] == "chat" {
+        let target = c
+            .query_row(
+                "SELECT r.mid FROM chat_receipts r
+            JOIN chat_matters t ON t.subject=r.subject AND t.scope=r.scope AND t.audience=r.audience
+            JOIN chat_bindings b ON b.subject=r.subject
+            WHERE r.eid=? AND t.mid=? AND b.owner=? AND b.principal=? AND b.bound=1",
+                params![eid, mid, owner, format!("a:{agent}")],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match target {
+            Some(original) if original == mid || request.get("source_session_id").is_some() => true,
+            _ if c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_receipts WHERE eid=?)",
+                [eid],
+                |r| r.get::<_, bool>(0),
+            )? =>
+            {
+                return Err(StoreError::NotFound);
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
     validate_mark(request)?;
     let marked = request.get("attention").is_some();
     let instruction = if request.get("source_session_id").is_some() {
@@ -214,6 +247,9 @@ pub(super) fn enqueue_input(
     );
     let mut entry = json!({"agent_id":agent,"matter_id":mid,"session_id":sid,"event_id":eid,"delivery_id":did,"seq":ordinal,
         "state":"queued","marked":marked,"stamp":stamp,"chars":chars,"matter_revision":m["revision"]});
+    if chat_input {
+        entry["chat_input"] = true.into();
+    }
     if marked {
         entry["attention"] = request["attention"].clone()
     }
@@ -237,9 +273,21 @@ fn projection(c: &Connection, owner: &str, entry: &Value) -> Result<Value> {
             "evidence_refs":entry["evidence_refs"],"matter_id":entry["matter_id"]});
         // Release remains the host's responsibility after a transfer. Do not
         // copy the source Matter's private context into this projection.
+        let address = super::super::chat::return_address(c, owner, entry)?;
         let hosted = event["context_join_gate"] == true;
         event = json!({"id":eid,"event_id":eid,"type":"matter.transfer","source":"loom","owner":owner,
             "source_session_id":entry["source_session_id"],"content":format!("[Internal transfer] {content}")});
+        if let Some(address) = address {
+            event["content"] = json!(format!(
+                "[Internal transfer] {content}\nChat return address {address}"
+            ));
+            event["chat_address"] = address;
+        } else if entry["chat_input"] == true {
+            event["content"] = json!(format!(
+                "[Internal transfer] {content}
+仅内部办理。对外回复由其他事项负责。"
+            ));
+        }
         if hosted {
             event["context_join_gate"] = json!(true);
         }
@@ -303,7 +351,7 @@ pub(super) fn append(
     consume(c, owner, entry, field(run, "id")?)
 }
 impl Store {
-    pub(super) fn admit_inbox(
+    pub(in crate::store) fn admit_inbox(
         &self,
         c: &Connection,
         owner: &str,
@@ -350,13 +398,30 @@ impl Store {
             delivery::Admission::Inbox(&receipt, &input),
         )?;
         let rid = field(&accepted, "run_id")?;
-        let dedicated = first["context_join_id"].is_string();
+        let dedicated = first["chat_input"] == true
+            || first["context_join_id"].is_string()
+            || input["source"] == "chat"
+            || input["chat_address"].is_object();
+        let chat_input = first["chat_input"]==true && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_receipts r JOIN chat_matters t ON r.subject=t.subject AND r.scope=t.scope AND r.audience=t.audience WHERE r.eid=? AND t.mid=?)",
+            params![field(&first,"event_id")?,mid],|r|r.get::<_,bool>(0))?;
+        let chat_event = first["event_id"].clone();
         consume(c, owner, first, rid)?;
         let mut run = load(c, owner, "run", rid)?;
         // A continuation has a distinct delivery obligation. Never combine it
         // with fresh input or let an unrelated busy Run claim it as a pull.
-        for entry in items.take_while(|e| !dedicated && e["context_join_id"].is_null()) {
+        for entry in items
+            .take_while(|e| !dedicated && e["context_join_id"].is_null() && e["chat_input"] != true)
+        {
             append(c, owner, &mut run, entry, 0)?;
+        }
+        if chat_input {
+            run["chat_input"] = true.into();
+            run["chat_event_id"] = chat_event;
+            run["chat_has_targets"]=json!(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_receipts r JOIN chat_matters t ON r.subject=t.subject
+                 AND r.scope=t.scope AND r.audience=t.audience WHERE r.eid=? AND t.mid<>?
+                 AND t.reception=0 AND t.private_return=0)",params![field(&run,"chat_event_id")?,mid],|r|r.get::<_,bool>(0))?);
         }
         run["matter_id"] = m["matter_id"].clone();
         run["matter_revision"] = m["revision"].clone();

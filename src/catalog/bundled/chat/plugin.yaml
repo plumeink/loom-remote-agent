@@ -1,0 +1,6 @@
+apiVersion: loom/v1alpha1
+kind: PluginPackage
+id: chat
+version: "1.0.0"
+entrypoint: plugin.lua
+description: Connect authorized Chat identities, participation and private Sessions via OIS.

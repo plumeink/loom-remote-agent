@@ -446,7 +446,9 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
     }
     let outcome:Result<Value>=async {
         let snapshot=json!(dir);
-        let tool=app.catalog.authorize(owner,false,agent,id,&snapshot).map_err(anyhow::Error::msg)?;
+        let tool=if dir.iter().any(|t|t["id"]==id && t["chat_only"]==true){
+            app.catalog.chat_matter_member(owner,&w.run,id).context("Chat Matter access revoked")?
+        }else{app.catalog.authorize(owner,false,agent,id,&snapshot).map_err(anyhow::Error::msg)?};
         if call["entry"]=="direct" && tool["source"]=="oi" && tool["binding"]["workspace"].is_object() && tool["direct"]!=true {
             bail!("direct access to this workspace tool is disabled")
         }
@@ -465,6 +467,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             return Ok(pending(s(call,"id")?))
         }
         match id{
+            name if tool["source"]=="chat"=>crate::chat::tool(app,owner,agent,name,args,s(call,"id")?,&w.run).await,
             "device_apps" if tool["source"]=="builtin"=>device_apps::execute(app,w,call).await,
             "set_wakeup" if tool["source"]=="builtin"=>Ok(app.db.set_wakeup_tool(w,s(call,"id")?)?),
             name if tool["source"]=="builtin" && crate::store::matter::NAMES.contains(&name)=>Ok(app.db.matter_tool(w,s(call,"id")?,app.cfg.max_rounds)?),
@@ -474,6 +477,8 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             }
             "self.get"|"self.history"|"self.capabilities"|"self.update"|"self.restore"=>Ok(app.catalog.self_call(&w.run,&snapshot,call).map_err(anyhow::Error::msg)?),
             "sessions.history"=>Ok(host::history_for_tool(app.db.history(owner,sid)?)),
+            "context.preview" if args.get("routing_cases").is_some() || args["patch"].get("matter").is_some() =>
+                Ok(app.catalog.self_call(&w.run,&snapshot,call).map_err(anyhow::Error::msg)?),
             "context.preview"=>super::preview_change(app,owner,sid,agent,args.get("patch")),
             "events.search"=>{
                 if args["scope"]!="current_agent_inbox"{bail!("unsupported event scope")}

@@ -7,6 +7,7 @@ window.createLoomDesk = function createLoomDesk(client) {
   const editor = byId('desk-dialog');
   const eid = encodeURIComponent;
   const label = {
+    inbox: '群聊与私聊',
     overview: '总览',
     sessions: '会话列表',
     agents: 'Agent',
@@ -184,6 +185,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     current = null;
     panel.hidden = true;
     document.body.classList.remove('in-desk');
+    inbox.select(false);
     byId('desk-content').replaceChildren();
     nav.querySelector('[aria-current]')?.removeAttribute('aria-current');
     byId('nav-chats')?.setAttribute('aria-current', 'page');
@@ -195,9 +197,16 @@ window.createLoomDesk = function createLoomDesk(client) {
   function dismiss() {
     if (editor.open) editor.close();
   }
-  function connect(id, api = {}) {
+  function returnToChats() {
+    if (inbox.enabled() && wasInbox) return inbox.resume();
+    return client.showChat();
+  }
+  let wasInbox=false;
+  function connect(id, api = {}, chatDrafts) {
+    wasInbox=false;
     identity = id;
     paths = api.paths || {};
+    inbox.connect(id?.chat_enabled ? id : null, id?.chat_enabled ? chatDrafts : null);
     const offer = byId('oi-local-offer');
     offer.replaceChildren();
     offer.hidden = true;
@@ -216,7 +225,7 @@ window.createLoomDesk = function createLoomDesk(client) {
       for (const section of sections) {
         if (adminSections.has(section) && !id?.admin) continue;
         const chat = section === 'chat';
-        const action = chat ? client.showChat : () => open(section, undefined, { root: true });
+        const action = chat ? returnToChats : () => open(section, undefined, { root: true });
         const b = button('', action, 'desk-nav-item');
         b.dataset.section = section;
         if (chat) b.id = 'nav-chats';
@@ -382,6 +391,8 @@ window.createLoomDesk = function createLoomDesk(client) {
       return;
     }
     const forbidden = adminSections.has(section) && !identity.admin;
+    if (section === 'inbox' && !identity.chat_enabled)
+      return open('overview', undefined, {replace:true, root:true, message:'此账户未启用 Loom Chat。'});
     if (forbidden || !Object.hasOwn(views, section) || (detailSections.has(section) && !id)) {
       return open('overview', undefined, { replace: true, root: true,
         message: forbidden ? '此页面需要管理员身份。' : '找不到该管控台页面。' });
@@ -403,6 +414,8 @@ window.createLoomDesk = function createLoomDesk(client) {
     client.recordView(section, id, options.replace || options.fromLocation, options.fromLocation);
     client.closeDrawer();
     document.body.classList.add('in-desk');
+    if (section==='inbox' || !before) wasInbox=section==='inbox';
+    inbox.select(section === 'inbox', id);
     panel.hidden = false;
     nav.querySelector('[aria-current]')?.removeAttribute('aria-current');
     const parent =
@@ -420,7 +433,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     nav.querySelector('[data-section="' + parent + '"]')?.setAttribute('aria-current', 'page');
     byId('desk-back').hidden = !sequence.length && !id;
     byId('desk-title').textContent = label[section];
-    byId('desk-heading').textContent = id || label[section];
+    byId('desk-heading').textContent = section === 'inbox' ? label.inbox : id || label[section];
     const content = byId('desk-content');
     if (!refreshing) { content.replaceChildren(); panel.scrollTop = 0; }
     content.inert = true;
@@ -436,7 +449,7 @@ window.createLoomDesk = function createLoomDesk(client) {
       content.inert = false;
       notice(options.message || options.confirmation || '', !!options.message);
       restorePosition(restore);
-      if (!options.replace && !refreshing) byId('desk-heading').focus({ preventScroll: true });
+      if (section !== 'inbox' && !options.replace && !refreshing) byId('desk-heading').focus({ preventScroll: true });
     } catch (e) {
       if (turn === revision) {
         notice(e.message, true);
@@ -461,7 +474,7 @@ window.createLoomDesk = function createLoomDesk(client) {
     'click',
     () => current && open(current.section, current.id, { replace: true, position: panel.scrollTop }),
   );
-  byId('desk-chat').addEventListener('click', client.showChat);
+  byId('desk-chat').addEventListener('click', returnToChats);
 
   const ident = (name = 'id', title = '标识', value = '') =>
     field(name, title, value, 'text', { required: true });
@@ -2088,7 +2101,9 @@ window.createLoomDesk = function createLoomDesk(client) {
   const deviceApps = window.createLoomDeviceApps({
     client, node, button, open, link, edit, field, controls, facts, editor, getActor: () => identity,
   });
+  const inbox = window.createLoomChat(client, node, open);
   const views = {
+    inbox: inbox.view,
     overview: overviewView,
     discover: deviceApps.discover,
     devices: deviceApps.devices,
@@ -2113,5 +2128,5 @@ window.createLoomDesk = function createLoomDesk(client) {
     reply: async (id) => [data('回复与交付状态', await activeRead('replies/' + eid(id)), true)],
   };
   connect(null);
-  return { reset, connect, open, close, imageBlock, configureAgent };
+  return { reset, connect, open, close, imageBlock, configureAgent, inbox };
 };

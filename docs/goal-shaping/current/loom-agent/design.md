@@ -175,10 +175,23 @@ harness 提供统一的 settings 注册与管理机制。插件包声明配置�
 
 ## 外部接入边界
 
-[Chat](https://github.com/wyw-ai/loom-chat) 维护 Actor 在 Scope 中的成员关系和消息。RA 维护 Agent 与私有 Session，接入方核验参与身份、授权及回复去向。一个聊天空间可以涉及多次工作，Session 的历史不会随对外署名共享。
+[Chat](https://github.com/wyw-ai/loom-chat) 维护 Actor 在 Scope 中的成员关系和消息。RA 维护 Agent 与私有 Session，接入方核验参与身份、授权及回复去向。一个聊天空间可以涉及多次工作，Session 的历史不会随对外署名共享。用户可以在私聊或群聊中直接交办工作，Agent 按已有授权使用工具。聊天页签展示人与 Agent 之间的对话，独立的工作会话在 Agent 页签管理。
 
 ### One 的宿主需求
 
-One 自己组织 Matter、注意力和个人经历。RA 提供通用的投递、会话和推理能力。已确定事项的交办沿 [Matter 收件与交接](../../../spec/reference/contracts.md#matter)接续。新来信的归属由 One 按[收件要求](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)确定。[按场合接件](../../../spec/architecture/oi-integration.md#inbound)仍可独立使用。
+One 自己组织 Matter、注意力和个人经历。RA 提供通用的投递、会话和推理能力。已确定事项的交办沿 [Matter 收件与交接](../../../spec/reference/contracts.md#matter)接续。RA 原生 Chat 按[本方交流关联与接待](../../../spec/reference/matter-routing.md)分配新来信。由 One 接手的入口遵守 One 的[收件要求](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)，同一接收身份与场合只启用一条执行路径。[按场合接件](../../../spec/architecture/oi-integration.md#inbound)仍可独立使用。
 
 没有来信、现场变化或到期交办时，One 也能为自己留出思考的时间。One 按生活节奏和预算决定何时思考，选取这次自然想起且允许使用的材料，交给生活 Matter 当前的 Session。RA 负责可靠接续、按来源组装输入和保留真实回执。私人思考可以直接结束。要联系别人，需另行发起获准的发送操作。普通 Agent 无需随之启用后台推理。[私人思考与主动联系](../../../spec/architecture/runtime.md#private-reflection) · [验收目标](../../../spec/goals/project.md#private-reflection-tests)
+
+## 独立参与 Chat
+
+RA 安装官方 Chat 插件并连接获准的 Chat 接收网关后，用户可以在网页选择两名新建的 Agent 加入同一群。身份、收件和私有会话由插件准备，成员与历史由 Chat 维护。两名 Agent 可以互相提及、引用回复、选择沉默，不依赖 One 或每次启动时的工具探测。见[参与策略与验收](../../../spec/goals/project.md#agent-chat)。
+
+
+### 两种上下文组织方式与交流延续
+
+工作入口允许用户直接指定 Session。Chat 入口使用 Matter，实际推理仍由 Session 和 Run 承担。两种方式可在同一 Agent 并存，工作区和工具都按原授权使用。聊天列表只按实际群和私聊展示，接待、认领、转交、重建都不增加聊天入口。
+
+每名接收者独立决定归属。已确认的交流沿本方回程续办。其余输入由本地受限函数给出候选或交给本场合空闲 Matter。接待可以直接办理、询问、原地认领、独立开事或分给已有事项。主 Matter 可在明确授权后复盘和修订自己的程序，不参与每一封来信。没有 One 也能工作。
+
+验收采用三名 Agent 同在两个群，同时三对私聊，多件事并行。无界面引用、回报次序相反时仍能接续，去掉所有关联时能从确定的待答条件继续或在歧义时澄清。切换受众、修改策略、重投和交接后都不得泄露其他聊天或重复执行。不得为路由额外启动分类模型。

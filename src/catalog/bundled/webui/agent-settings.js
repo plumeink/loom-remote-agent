@@ -179,6 +179,9 @@ window.LoomAgentSettings = function({agent, actor, client, node, read, initial =
     ];
     const extra = [
       ['name', '名称'], ['avatar', '头像'], ['model', '模型'], ['inference', '推理参数'],
+      ['matter.routing', '事项路由', agent.matter?.main_id
+        ? '仅允许指定的主 Matter 预览、修改和还原本 Agent 的接待规则。'
+        : '需由所有者指定主 Matter 后才能生效。其他会话无权改写接待规则。'],
     ];
     const useDefaults = !policy.fields || (!policy.enabled && !policy.fields.length);
     const original = new Set(useDefaults ? defaults.map(([id]) => id) : policy.fields);
