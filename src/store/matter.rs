@@ -2,7 +2,7 @@
 //! Session change. No business semantics are inferred from a title or message.
 use super::*;
 pub(crate) mod forks;
-mod inbox;
+pub(super) mod inbox;
 mod models;
 #[cfg(test)]
 mod tests;
@@ -33,7 +33,7 @@ fn text<'a>(body: &'a Value, key: &str, max: usize) -> Result<&'a str> {
     }
     Ok(value)
 }
-fn lookup(c: &Connection, owner: &str, agent: &str, mid: &str) -> Result<Value> {
+pub(super) fn lookup(c: &Connection, owner: &str, agent: &str, mid: &str) -> Result<Value> {
     let raw: String = c
         .query_row(
             "SELECT doc FROM matters WHERE owner=? AND agent=? AND mid=?",
@@ -44,7 +44,7 @@ fn lookup(c: &Connection, owner: &str, agent: &str, mid: &str) -> Result<Value> 
         .ok_or(StoreError::NotFound)?;
     Ok(serde_json::from_str(&raw)?)
 }
-fn current(c: &Connection, owner: &str, sid: &str) -> Result<Option<Value>> {
+pub(super) fn current(c: &Connection, owner: &str, sid: &str) -> Result<Option<Value>> {
     let raw: Option<String> = c
         .query_row(
             "SELECT doc FROM matters WHERE owner=? AND sid=?",
@@ -154,7 +154,7 @@ fn target(
     )?;
     Ok(sid)
 }
-fn bind(c: &Connection, owner: &str, agent: &str, request: &Value) -> Result<Value> {
+pub(super) fn bind(c: &Connection, owner: &str, agent: &str, request: &Value) -> Result<Value> {
     keys(request, &["matter_id", "session_id", "title", "goal"])?;
     let mid = text(request, "matter_id", 160)?;
     if !mid
@@ -233,6 +233,12 @@ impl Store {
             if active(c,owner,old)? {return Err(conflict("current Session has an unfinished Run"))}
             let sid=target(c,owner,agent,request,field(&matter,"title")?)?;
             if active(c,owner,&sid)?{return Err(conflict("next Session has an unfinished Run"))}
+            if load(c,owner,"session",old)?["chat_route"]==true {
+                if c.query_row("SELECT EXISTS(SELECT 1 FROM history WHERE owner=? AND session=?)",[owner,&sid],|r|r.get::<_,bool>(0))? && request.get("session_id").is_some(){
+                    return Err(conflict("Chat handoff requires a fresh Session"))
+                }
+                super::chat::mark_chat_session(c,owner,&sid)?;
+            }
             if let Some(note)=request.get("opening"){
                 let input=opening(c,owner,agent,mid,rev+1,note)?;
                 append_history(c,owner,&sid,&format!("handoff:{mid}:{}",rev+1),&input)?;
@@ -279,7 +285,7 @@ impl Store {
     pub fn matter_receipt(&self, owner: &str, agent: &str, mid: &str, eid: &str) -> Result<Value> {
         self.read(|c| self.matter_receipt_in(c, owner, agent, mid, eid))
     }
-    fn matter_receipt_in(
+    pub(super) fn matter_receipt_in(
         &self,
         c: &Connection,
         owner: &str,

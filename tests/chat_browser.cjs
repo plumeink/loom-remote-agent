@@ -13,6 +13,11 @@ const me = actor('me');
 const member = actor => ({actor,permissions:['read','send'],revision:1});
 const everyone = ['read','send','invite','remove','manage'];
 const events = [], errors = [], scopes = [], history = [];
+const workSessions = [
+  {owner:'qa',agent_id:'agent-a',id:'qa-work',title:'检查发布日志',created_at:1730358000},
+  {owner:'qa',agent_id:'agent-a',id:'qa-hidden',title:'内部私聊推理',chat_route:true},
+  {owner:'other',agent_id:'agent-b',id:'someone',title:'另一个账号'}
+];
 let enabled = false, offline = false;
 async function serve(route) {
   const req = route.request();
@@ -30,11 +35,18 @@ async function serve(route) {
   if (dest === 'agents') return send(agents);
   if (dest === 'openapi.json') return send({paths:{}});
   if (dest==='sessions' && offline) return send([]);
-  if (dest==='sessions') return send([
-    {owner:'qa',agent_id:'agent-a',id:'qa-work',title:'检查发布日志',created_at:1730358000},
-    {owner:'qa',agent_id:'agent-a',id:'qa-hidden',title:'内部私聊推理',chat_route:true},
-    {owner:'other',agent_id:'agent-b',id:'someone',title:'另一个账号'}
-  ]);
+  if (dest==='agents/agent-a') return send(agents[0]);
+  if (dest==='sessions' && req.method()==='POST') {
+    const session={...req.postDataJSON(),owner:'qa',title:'新的工作记录'};
+    workSessions.push(session);
+    return send(session);
+  }
+  if (dest==='sessions') {
+    events.push({action:'listSessions',agent:url.searchParams.get('agent_id')});
+    return send(workSessions);
+  }
+  if (dest==='sessions/qa-work/context/items')
+    return send([{role:'user',content:'上次查到了第 7 行。'}]);
   if (dest !== 'chat') return send([]);
   if (offline) return route.fulfill({status:502,json:{error:'Chat offline'}});
   events.push(req.method()==='POST' ? req.postDataJSON() : {action:'index'});
@@ -43,6 +55,7 @@ async function serve(route) {
     return {...s,last_position:m?.position||0,last_message:m && {...m,preview:m.content}};
   }),agents:agents.map(a=>({
     agent_id:a.id,name:a.name,actor:actor(a.id),policy:'default',scopes:{},self_manage:false,
+    expected_replies:a.id==='agent-b',
   }))});
   const {action, arguments:args} = events.at(-1);
   const room = scopes.find(s=>s.scope_id===args.scope_id);
@@ -97,16 +110,34 @@ async function test(page) {
   await page.goto(base+'#view=inbox');
   await page.locator('#chat-inbox').click();
   await page.locator('.lc-directory').waitFor();
-  await page.locator('[data-kind=工作会话] .lc-open').waitFor();
-  assert.equal(await page.locator('#chat-recents .lc-recent').count(),3);
+  const recents=page.locator('#chat-recents');
+  const chatOnly=async()=>{
+    assert.equal(await recents.locator('.lc-recent:not([data-kind="私聊"],[data-kind="群聊"])').count(),0);
+    assert.equal(await recents.locator('.lc-new-work,.lc-work-mark').count(),0);
+    assert.doesNotMatch(await recents.innerText(),/检查发布日志|新的工作记录|内部私聊推理|另一个账号/);
+  };
+  await recents.getByText('小明',{exact:true}).waitFor();
+  await chatOnly();
+  assert.equal(await recents.locator('.lc-recent').count(),2);
+  assert.ok(!events.some(e=>e.action==='listSessions'),'Chat should not fetch work sessions');
   await page.locator('#chat-work').click();
   await page.locator('.agent-directory').waitFor();
   await page.locator('#chat-inbox').click();
   await snap('chat-home');
   await button('唤醒策略').click();
+  const exact = page.getByRole('checkbox',{name:'小明 的精确短答唤醒'});
+  assert.equal(await exact.isChecked(),false);
+  assert.equal(await page.getByRole('checkbox',{name:'小红 的精确短答唤醒'}).isChecked(),true);
   await page.locator('dialog.lc-dialog input[type=checkbox]').first().check();
   await page.locator('.lc-dialog').getByText('已保存').waitFor();
-  assert.equal(events.at(-1).arguments.self_manage,true);
+  const lastPolicy = () => events.filter(e=>e.action==='set_policy').at(-1).arguments;
+  assert.deepEqual(lastPolicy(),{agent_id:'agent-a',policy:'default',self_manage:true,expected_replies:false});
+  await exact.check();
+  await page.locator('.lc-dialog').getByText('已保存').waitFor();
+  assert.deepEqual(lastPolicy(),{agent_id:'agent-a',policy:'default',self_manage:true,expected_replies:true});
+  await exact.uncheck();
+  await page.locator('.lc-dialog').getByText('已保存').waitFor();
+  assert.deepEqual(lastPolicy(),{agent_id:'agent-a',policy:'default',self_manage:true,expected_replies:false});
   await page.keyboard.press('Escape');
   await page.locator('#chat-new-group').click();
   await page.locator('#chat-group-title').fill('Loom 开发组');
@@ -154,6 +185,11 @@ async function test(page) {
   const receipt=page.locator('.lc-receipt');
   assert.equal(await receipt.innerText().then(s=>s.replace(/\s+/g,'')),'已发送给小明');
   await snap('chat-sent');
+  await chatOnly();
+  await button('私聊设置').click();
+  await page.locator('dialog.lc-dialog').waitFor();
+  assert.equal(await button('新建工作会话').count(),0);
+  await page.keyboard.press('Escape');
   await button('邀请其他 Agent 建群').click();
   assert.equal(await page.getByRole('checkbox',{name:'小明'}).isChecked(),true);
   await page.keyboard.press('Escape');
@@ -200,6 +236,7 @@ async function test(page) {
   await page.locator('#sidebar').waitFor({state:'hidden'});
   await button('群成员与设置').click();
   await page.getByLabel('小红 的唤醒策略').selectOption('active');
+  assert.equal(await page.getByRole('checkbox',{name:/精确短答唤醒/}).count(),0);
   await page.locator('.lc-dialog').getByText('已保存').waitFor();
   assert.deepEqual(events.filter(e=>e.action==='set_policy').at(-1).arguments,
     {agent_id:'agent-b',scope_id:'group1',policy:'active'});
@@ -243,13 +280,34 @@ async function test(page) {
   assert.equal(events.filter(e=>e.action==='open_dm').length,1);
   assert.equal(history.at(-1).scope_id,'dm1');
   assert.equal(history.at(-1).mentions,undefined);
+
+  // Work stays with the Agent, even after creating and resuming sessions.
+  await page.setViewportSize({width:1280,height:800});
+  await page.locator('#chat-work').click();
+  await page.locator('.agent-row[data-agent-id=agent-a]').click();
+  const work=page.locator('#session-list');
+  const old=work.getByRole('button',{name:'检查发布日志'});
+  await old.waitFor();
+  assert.equal(await work.locator('.session-button').count(),1);
+  assert.equal(events.find(e=>e.action==='listSessions')?.agent,'agent-a');
+  await page.locator('.agent-new-session[data-agent-id=agent-a]').click();
+  await work.getByRole('button',{name:'新的工作记录'}).waitFor();
+  assert.equal(workSessions.at(-1).agent_id,'agent-a');
+  await old.click();
+  await page.locator('.message-user').filter({hasText:'上次查到了第 7 行。'}).waitFor();
+  await page.locator('#prompt:enabled').waitFor();
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get('session'),'qa-work');
+  await page.locator('#chat-inbox').click();
+  await recents.getByText('小明',{exact:true}).waitFor();
+  await chatOnly();
+  assert.equal(await recents.locator('.lc-recent').count(),2);
   assert.deepEqual(errors,[]);
 }
 (async()=>{
   const browser=await chromium.launch({headless:true,executablePath:process.env.LOOM_BROWSER_EXECUTABLE || undefined});
   const page=await browser.newPage({viewport:{width:1280,height:800}});
   page.setDefaultTimeout(6200);
-  try { await test(page); console.log('PASS Chat mixed list, DM, group, handoff draft, unread, search, history, membership, mobile and disabled state'); }
+  try { await test(page); console.log('PASS Chat-only recents, Agent work sessions, DM, group, handoff draft, unread, search, history, membership, mobile and disabled state'); }
   catch(err) { console.error(errors,events.slice(-4),await page.locator('body').innerText().then(t=>t.slice(-350))); throw err; }
   finally { await browser.close(); }
 })().catch(err=>{console.error(err);process.exitCode=1;});

@@ -7,6 +7,7 @@
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
 | 在 RA 网页拉两个 Agent 进群，谁收件、谁决定是否参与？ | [目标和验收](goals/project.md#agent-chat) · [官方 Chat 插件](reference/chat.md) |
+| 多群和私聊交叉时，如何接待、续办和修订判断规则？ | [Matter 路由与自我管理](reference/matter-routing.md) · [无引用验收](reference/chat.md#交流延续与归属) |
 | 去掉 Service 后，Agent 和 Session 怎样按应用或设备选择能力？ | [实例选择与验收](goals/oi-http-workspaces.md#app-selection) · [选择器](goals/webui.md#capability-picker) · [领域概念](concepts/domain.md#external-capabilities) · [插件与数据流](architecture/oi-integration.md#instance-catalog) · [选择、Env 和迁移契约](reference/oi-http-workspaces.md#app-selection)。已确认的目标，待实现。 |
 | 两台电脑都有同名项目和 Browser，怎样确认操作落在哪一台？ | [环境目录](reference/oi-http-workspaces.md#environment) · [工具名与目标参数](reference/oi-http-workspaces.md#tool-exposure) · [双 Host 交叉验收](goals/oi-http-workspaces.md#environment-targets) |
 | 从网页给 Agent 添加一台 Windows 电脑 | [目标](goals/oi-http-workspaces.md#device-join) · [插件边界](architecture/oi-integration.md#device-join) · [接口与权限](reference/oi-http-workspaces.md#device-join) |
@@ -30,7 +31,7 @@
 | Agent 怎样调整自己，怎样通过 OI 管理 RA？什么情况下才编辑 YAML？ | [最小接入与验收](goals/agent-management.md) · [工具、Action 与生效时间](reference/agent-management.md) · [管理数据流](architecture/oi-integration.md#ra-management) · [已有 Agent 与权限边界](reference/agent-management.md#migration) |
 | 怎样从官方或第三方 AgentTemplate 创建 Agent，核验实际权限和插件效果？ | [模板、包清单与插件配置](reference/home.md#agent-templates) · [授权与真实调用验收](goals/v1.md#agent-template-acceptance) |
 | 受限 Lua 插件、模型提交的程序与 OI 工具怎样分工？ | [Rust 宿主与 Lua 插件](architecture/runtime.md#rust-宿主与-lua-插件) · [工具来源与固定修订](reference/tool-sources.md) |
-| Chat 发来的消息会进入哪个 Session？ | [按场合交办与定向投递](architecture/oi-integration.md#inbound) · [One 按原事项接手](architecture/oi-integration.md#one-handoff) · [收件扩展的状态](reference/event-catalog.md#one-inbox) |
+| Chat 发来的消息会进入哪个 Session？ | [原生接待](reference/matter-routing.md) · [按场合交办与定向投递](architecture/oi-integration.md#inbound) · [One 按原事项接手](architecture/oi-integration.md#one-handoff) · [收件扩展的状态](reference/event-catalog.md#one-inbox) |
 | RA 的推理与 App 的单次模型请求怎样分工和核对用量？ | [模型执行路径与逐次核准](architecture/oi-integration.md#model-use) · [跨仓验收目标](goals/project.md#oi-interop) |
 | 怎样让模型直接看、听，换模型或副本后如何接手？ | [选模、按需回读与动作边界](architecture/runtime.md#multimodal) · [媒体缺口、喊停与换模联验](goals/project.md#multimodal-tests)（目标，待实现） |
 | 工作 Agent 怎样持续观察、操作电脑、等回复并及时遵守改口？ | [Worker Session 与执行池的分工](architecture/runtime.md#continuous-session) · [一起在 MC 盖桥](goals/project.md#continuous-session-tests)（目标，待联验） |

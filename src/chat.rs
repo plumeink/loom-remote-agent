@@ -24,7 +24,7 @@ struct Site {
 }
 pub(crate) struct Gateway {
     pub owners: Vec<String>,
-    site: String,
+    pub(crate) site: String,
     issuer: String,
     endpoint: String,
     channel: String,
@@ -68,7 +68,30 @@ fn strval<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("missing Chat {k}"))
 }
+fn audience(info: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut rows: Vec<_> = info["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| json!([m["actor"], m["revision"]]).to_string())
+        .collect();
+    rows.sort();
+    format!(
+        "{:x}",
+        Sha256::digest(
+            json!([info["audience_revision"], info["notify_after"], rows])
+                .to_string()
+                .as_bytes()
+        )
+    )
+}
 impl Gateway {
+    async fn receipt(&self, b: &Binding, plan: &Value) -> Result<Value> {
+        ensure!(b.bound, "inactive Chat account");
+        self.invoke("chat_as",json!({"subject":b.subject,"action":"get_receipt",
+            "arguments":{"scope_id":plan["scope"],"idempotency_key":plan["op"],"allow_missing":true}})).await
+    }
     pub fn load() -> Result<Option<Self>> {
         let Some(raw) = std::env::var_os("LOOM_CHAT_JSON") else {
             return Ok(None);
@@ -231,6 +254,13 @@ fn change_policy(app: &App, b: &Binding, args: &Value, by_agent: bool) -> Result
         ensure!(v.is_boolean(), "expected boolean");
         next["self_manage"] = v.clone();
     }
+    if !by_agent && let Some(v) = args.get("expected_replies") {
+        ensure!(
+            v.is_boolean() && scope.is_none(),
+            "expected_replies is an owner-wide boolean for this Agent"
+        );
+        next["expected_replies"] = v.clone();
+    }
     if let Some(scope) = scope {
         if mode == "inherit" {
             next["scopes"]
@@ -267,7 +297,7 @@ pub(crate) async fn api(app: &App, who: &Identity, method: &str, body: &Value) -
         for a in rows.as_array().context("invalid Agent list")? {
             let id = strval(a, "id")?;
             let b = g.bind(app, owner, &format!("a:{id}")).await?;
-            agents.push(json!({"agent_id":id,"name":a["name"].as_str().unwrap_or(id),"actor":g.actor(&b),"policy":b.policy["default"],"scopes":b.policy["scopes"],"self_manage":b.policy["self_manage"]}));
+            agents.push(json!({"agent_id":id,"name":a["name"].as_str().unwrap_or(id),"actor":g.actor(&b),"policy":b.policy["default"],"scopes":b.policy["scopes"],"self_manage":b.policy["self_manage"],"expected_replies":b.policy["expected_replies"]==true}));
         }
         return Ok(
             json!({"enabled":true,"agents":agents,"me":g.actor(&me),"scopes":g.scopes(&me).await?}),

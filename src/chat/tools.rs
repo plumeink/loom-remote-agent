@@ -62,8 +62,8 @@ impl Gateway {
         for (action, description, props, required) in [
             (
                 "send_message",
-                "Send as yourself. Use scope_id to continue a conversation, reply_to to reply, or to for a DM. Find Agent contacts via search_tools(query='chat_list_contacts') and pass the exact actor object as to. For group mentions use member actor objects, not @name text.",
-                json!({"scope_id":{"type":"string"},"reply_to":{"type":"string"},"to":actor,"content":{"type":"string","minLength":1},"mentions":{"type":"array","items":actor,"minItems":1,"uniqueItems":true}}),
+                "Send as yourself. Use scope_id alone for a response in the current conversation. For a new DM prefer to_name (unique exact Agent name in the current group), or to for a verified contact. Find Agent contacts via search_tools(query='chat_list_contacts') and pass the exact actor object as to. For group mentions use member actor objects, not @name text. Continuing the current exchange is automatic. Use new_topic for unrelated work, continue_from for one of several current inputs, expected_answers for exact short choices.",
+                json!({"scope_id":{"type":"string"},"to_name":{"type":"string","minLength":1,"description":"Exact current group Agent name for a private message. Use alone instead of scope_id or to."},"new_topic":{"type":"boolean"},"continue_from":{"type":"string"},"expected_answers":{"type":"array","uniqueItems":true,"minItems":1,"maxItems":8,"items":{"type":"string","minLength":1,"maxLength":100}},"reply_to":{"type":"string"},"to":actor,"content":{"type":"string","minLength":1},"mentions":{"type":"array","items":actor,"minItems":1,"uniqueItems":true}}),
                 vec!["content"],
             ),
             (
@@ -152,6 +152,7 @@ pub(crate) async fn tool(
     name: &str,
     args: &Value,
     call_id: &str,
+    run: &Value,
 ) -> Result<Value> {
     let g = app.catalog.chat_gateway(owner).context("Chat disabled")?;
     let b = g.bind(app, owner, &format!("a:{agent}")).await?;
@@ -184,7 +185,7 @@ pub(crate) async fn tool(
     if action == "send_message" {
         ensure!(
             args.is_object()
-                && ["reply_to", "scope_id", "to"]
+                && ["reply_to", "scope_id", "to", "to_name"]
                     .iter()
                     .any(|k| !args[k].is_null()),
             "choose scope_id, reply_to or to"
@@ -193,6 +194,112 @@ pub(crate) async fn tool(
     if matches!(action, "send_message" | "create_group" | "invite_member") {
         ensure!(input.is_object(), "expected Chat arguments");
         input["idempotency_key"] = json!(call_id);
+    }
+    if action == "send_message" {
+        if let Some(name) = input["to_name"].as_str() {
+            ensure!(
+                ["scope_id", "reply_to", "to"]
+                    .iter()
+                    .all(|k| input.get(k).is_none()),
+                "Use to_name alone for a private message"
+            );
+            let (origin, aud) = app
+                .db
+                .chat_origin(&b, run)?
+                .context("Select a contact by actor outside Chat")?;
+            let room = g.call(&b, "get_scope", &json!({"scope_id":origin})).await?;
+            ensure!(audience(&room) == aud, "Chat audience changed");
+            let members = room["members"].as_array().context("missing members")?;
+            let mut matches = Vec::new();
+            for binding in app.db.chat_list(&g.site)? {
+                if !binding.bound || binding.owner != owner || binding.subject == b.subject {
+                    continue;
+                }
+                let Some(peer) = binding.agent() else {
+                    continue;
+                };
+                let actor = g.actor(&binding);
+                if !members.iter().any(|x| x["actor"] == actor) {
+                    continue;
+                }
+                if let Ok(a) = app.catalog.get_agent(owner, false, peer)
+                    && a["enabled"] != false
+                    && a["name"].as_str().unwrap_or(peer) == name
+                {
+                    matches.push(actor);
+                }
+            }
+            ensure!(
+                matches.len() == 1,
+                "No unique group member by this name. Ask for clarification or select a verified contact."
+            );
+            input.as_object_mut().unwrap().remove("to_name");
+            input["to"] = matches.pop().unwrap();
+        }
+        ensure!(
+            !(input["new_topic"] == true
+                && (input.get("reply_to").is_some() || input.get("continue_from").is_some())),
+            "A new topic cannot continue an earlier input"
+        );
+        let scope = if let Some(s) = input["scope_id"].as_str() {
+            s.to_owned()
+        } else if let Some(msg) = input["reply_to"].as_str() {
+            strval(
+                &g.call(&b, "get_message", &json!({"message_id":msg}))
+                    .await?,
+                "scope_id",
+            )?
+            .to_owned()
+        } else {
+            strval(
+                &g.call(&b, "open_dm", &json!({"peer":input["to"]})).await?,
+                "scope_id",
+            )?
+            .to_owned()
+        };
+        let info = g.call(&b, "get_scope", &json!({"scope_id":scope})).await?;
+        input["expected_audience_revision"] = json!(strval(&info, "audience_revision")?);
+        // Only the host can attest that this send continues an input.
+        ensure!(
+            args.get("continuation_of").is_none(),
+            "Use continue_from to choose an input"
+        );
+        let peers = if info["kind"] == "dm" {
+            info["members"]
+                .as_array()
+                .context("missing DM peers")?
+                .iter()
+                .map(|m| m["actor"].clone())
+                .filter(|a| *a != g.actor(&b))
+                .collect::<Vec<_>>()
+        } else {
+            input["mentions"].as_array().cloned().unwrap_or_default()
+        };
+        if let Some(peer) = input.get("to") {
+            ensure!(
+                info["kind"] == "dm" && peers.contains(peer),
+                "DM peer and conversation disagree"
+            );
+        }
+        let plan =
+            app.db
+                .prepare_chat_send(&b, run, &scope, &audience(&info), call_id, &peers, args)?;
+        for name in ["new_topic", "continue_from", "expected_answers"] {
+            input.as_object_mut().unwrap().remove(name);
+        }
+        input["scope_id"] = json!(scope);
+        if plan["continuation_of"].is_string() {
+            input["continuation_of"] = plan["continuation_of"].clone();
+        }
+        let res = match g.call(&b, action, &input).await {
+            Ok(res) => res,
+            Err(err) => match g.receipt(&b, &plan).await {
+                Ok(res) if res["found"] != false => res,
+                _ => return Err(err),
+            },
+        };
+        app.db.finish_chat_send(&b, &plan, &res)?;
+        return Ok(res);
     }
     g.call(&b, action, &input).await
 }

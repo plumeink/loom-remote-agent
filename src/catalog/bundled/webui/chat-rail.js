@@ -1,12 +1,12 @@
-// The recents list combines the signed-in user's Chat scopes and RA work sessions.
+// Chat lists the user's conversations and contacts. Work sessions live in the Agent tab.
 // Message bodies and drafts stay in memory. Only local read positions and room IDs persist.
 window.createChatRail = function createChatRail(client, node, {show, drafts, dialog}) {
   const el = id => document.getElementById(id);
   const list = el('chat-recents'), nav = el('chat-nav'), state = el('chat-state');
   const same = (a,b) => a?.issuer === b?.issuer && a?.subject === b?.subject;
   const actorKey = a => JSON.stringify([a.issuer,a.subject]);
-  const work = new Map(), positions = new Map(), rows = new Map();
-  let identity, scope, data, controller, timer, pending, queued, lastAgents, generation = 0;
+  const positions = new Map(), rows = new Map();
+  let scope, data, controller, timer, pending, queued, lastAgents, generation = 0;
   let saved, observe;
   let entries = [], previous = '';
   const active = () => !!controller && !controller.signal.aborted;
@@ -66,7 +66,7 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
       group.append(...members.map(avatar));
       return group;
     }
-    return {nameOf,agentFor,label,avatar,others,title,faces,agents};
+    return {nameOf,agentFor,label,avatar,others,title,faces};
   }
   function timeLabel(t) {
     if (!t) return '';
@@ -80,7 +80,7 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     return (time.getMonth()+1)+'/'+time.getDate();
   }
   function describe(d) {
-    const {title,others,faces,agents,label,agentFor,avatar} = personDirectory(d);
+    const {title,others,faces,label,avatar} = personDirectory(d);
     const contacts = new Map(d.agents.map(a=>[actorKey(a.actor),a]));
     const result = [];
     for (const s of d.scopes) {
@@ -101,23 +101,14 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
       result.push({
         id, name:title(s), kind:group?'群聊':'私聊', image:()=>faces(s),
         detail: text || (group?others(s).map(label).join('、') || '仅自己':'发起私聊'),
-        members:group?others(s).map(label).join(' '):'', agent:peer && agentFor(peer)?.agent_id,
+        members:group?others(s).map(label).join(' '):'',
         draft:draft?.body?.trim(), position:pos, unread: Math.max(0,pos-positions.get(id)),
         time:Date.parse(last?.created_at) || 0, selected:scope===id, open:()=>show(id)
       });
     }
     for (const a of contacts.values()) {
-      result.push({id:'peer:'+actorKey(a.actor),name:label(a.actor),agent:a.agent_id,kind:'私聊',
+      result.push({id:'peer:'+actorKey(a.actor),name:label(a.actor),kind:'私聊',
         image:()=>avatar(a.actor), detail:'发起私聊',open:()=>direct(a.actor)});
-    }
-    for (const s of work.values()) {
-      const agent=agents.get(s.agent_id);
-      if (!agent || s.chat_route || s.owner !== identity.owner) continue;
-      result.push({id:'work:'+s.id,kind:'工作会话',name:client.sessionTitle(s) || agent.name || agent.id,
-        image:()=>client.agentAvatar(agent),time:s.activity || 1000*(s.updated_at || s.created_at || 0),
-        detail:(agent.name || agent.id)+' · '+(s.preview || s.first_user_preview || '工作会话'),
-        selected:!document.body.classList.contains('in-desk') && s.id===client.currentSession(),
-        open:()=>client.chat(s.agent_id,s.id)});
     }
     const focus = store('last');
     return result.sort((a,b) => {
@@ -139,20 +130,13 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     }
     let cursor = list.firstElementChild;
     for (const entry of entries) {
-      const {id,name,kind,detail,draft,agent,unread,selected} = entry;
+      const {id,name,kind,detail,draft,unread,selected} = entry;
       let row = rows.get(id);
       if (!row) {
         row = node('div','lc-recent');
         const b = node('button','lc-open');
         b.type = 'button';
         row.append(b);
-        if (agent) {
-          const add = node('button','icon-button lc-new-work');
-          add.type = 'button';
-          add.append(node('span','icon icon-plus'));
-          add.onclick = () => client.newChat(agent);
-          row.append(add);
-        }
         rows.set(id,row);
       }
       row.dataset.kind = kind;
@@ -160,18 +144,12 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
       b.onclick = () => { if (!entry.selected || !scope) entry.open(); else client.closeDrawer(); };
       b.setAttribute('aria-label',kind+' · '+name+(unread?'，有新消息':''));
       if (selected) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current');
-      if (row.children[1]) {
-        const action = row.children[1];
-        action.title = '为 '+name+' 新建工作会话';
-        action.setAttribute('aria-label',action.title);
-      }
       const showDraft = selected ? '' : draft;
       const version = JSON.stringify([name,time,detail,entry.members,entry.position,unread,showDraft,lastAgents]);
       if (row.rendered !== version) {
         row.rendered = version;
         const face = node('span','lc-face'), copy = node('span','lc-copy'), head = node('span','lc-row-title');
         face.append(entry.image());
-        if (kind==='工作会话') face.append(node('span','lc-work-mark','›_'));
         head.append(node('strong','',name),node('time','',time));
         const preview = node('span','lc-summary');
         if (showDraft) preview.append(node('em','','草稿 '));
@@ -244,8 +222,7 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     clearInterval(timer);
     pending = data = scope = null;
     previous = lastAgents = '';
-    identity = user;
-    work.clear(); positions.clear(); rows.clear(); list.replaceChildren();
+    positions.clear(); rows.clear(); list.replaceChildren();
     entries=[]; drafts.clear(); state.textContent='';
     document.body.classList.toggle('lc-enabled',!!user);
     nav.hidden = !user;
@@ -256,12 +233,6 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     const poll = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange',poll,{signal});
     timer=setInterval(poll,6500);
-    // One fetch for all work sessions. Never open each Agent to obtain a title.
-    client.request('sessions?include=preview',{signal}).then(sessions=>{
-      if (signal.aborted) return;
-      for (const s of sessions) if (!work.has(s.id) && !s.chat_route && s.owner===user.owner) work.set(s.id,s);
-      paint();
-    }).catch(()=>{ /* Individual work sessions can still load independently. */ });
     refresh();
   }
   async function direct(peer) {
@@ -288,7 +259,7 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     }
     const last = store('last');
     const id = d?.scopes.find(s=>s.scope_id===last)?.scope_id;
-    const latest = entries.find(e=>e.time && e.kind!=='工作会话');
+    const latest = entries.find(e=>e.time);
     return show(id || latest?.id,true);
   }
   function select(inbox,id) {
@@ -296,6 +267,7 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     generation++;
     scope = inbox ? id : undefined;
     if (inbox) tab(false);
+    else if (active() && !document.body.classList.contains('in-desk')) tab(true);
     el('chat-heading').replaceChildren();
     paint();
   }
@@ -306,16 +278,6 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     lastAgents = agents;
     if (changed) refresh(true);
     else paint();
-  }
-  function sessionsChanged(sessions) {
-    if (!active()) return;
-    for (const s of sessions) if (!s.chat_route && s.owner===identity.owner)
-      work.set(s.id,{...work.get(s.id),...s});
-    paint();
-  }
-  function updateSession(s,preview,stamp) {
-    if (!active() || s.chat_route || work.get(s.id)?.preview===preview) return;
-    sessionsChanged([{...s,preview,activity:1000*(Number(stamp)||s.updated_at||s.created_at||0)}]);
   }
   function seen(id,pos) {
     if (active() && data && scope===id) {
@@ -331,7 +293,7 @@ window.createChatRail = function createChatRail(client, node, {show, drafts, dia
     s.last_message = {position:m.position,author:m.author,preview:text.slice(0,120),created_at:m.created_at};
     paint();
   }
-  return {connect,saveDrafts,watch:fn=>{observe=fn;},select,newGroup,agentsChanged,sessionsChanged,updateSession,personDirectory,direct,
+  return {connect,saveDrafts,watch:fn=>{observe=fn;},select,newGroup,agentsChanged,personDirectory,direct,
     enabled:active,items:()=>entries,refresh,paint,resume,seen,received,
     opened:id=>store('last',id),snapshot:()=>data,signal:()=>controller?.signal};
 };

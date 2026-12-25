@@ -16,18 +16,19 @@ pub(crate) fn descriptor(name: &str) -> Value {
         return forks::descriptor(name);
     }
     let refs = json!({"type":"array","maxItems":32,"items":{"type":"string"},"description":"IDs of supporting Events visible in the source Session. Use [] if none."});
+    let retain = json!({"type":"boolean","description":"For a split Chat request keep the reply here and give the other Matter internal work only. By default the first handoff takes the reply."});
     let event = json!({"type":"string","minLength":1});
     let (description, fields, required) = match name {
         "start_matter" => (
             "Claim this Session for an ongoing Matter, or open a separate Session for part of an actual input. For separate use an input event_id and put only that recipient's instructions in goal.",
             json!({"title":{"type":"string","minLength":1,"maxLength":256},"goal":{"type":"string","minLength":1,"maxLength":16384},
-                "placement":{"type":"string","enum":["current","separate"]},"event_id":event,"evidence_refs":refs,
+                "retain_reply":retain,"placement":{"type":"string","enum":["current","separate"]},"event_id":event,"evidence_refs":refs,
                 "initial_model":{"type":"object","properties":{"model":{"type":"string"},"fallbacks":{"type":"array","items":{"type":"string"}}},"required":["model"],"additionalProperties":false}}),
             json!(["title", "goal", "evidence_refs"]),
         ),
         "forward_to_matter" => (
             "Transfer an input to an existing Matter of this Agent. Only instruction is delivered. Omit attention to queue silently, use {} to flag or add a note up to 15 graphemes.",
-            json!({"matter_id":event,"event_id":event,"instruction":{"type":"string","minLength":1,"maxLength":16384},"evidence_refs":refs,
+            json!({"matter_id":event,"event_id":event,"instruction":{"type":"string","minLength":1,"maxLength":16384},"evidence_refs":refs,"retain_reply":retain,"continue_exchange":{"type":"boolean","description":"Assign follow-ups of this Chat exchange to that same Matter. Default transfers one input only."},
             "attention":{"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}}),
             json!(["matter_id", "event_id", "instruction"]),
         ),
@@ -146,8 +147,15 @@ fn start(c: &Connection, owner: &str, agent: &str, sid: &str, request: &Value) -
     if !separate {
         spec["session_id"] = json!(sid)
     }
+    if !separate
+        && let Some(m) = current(c, owner, sid)?
+        && m["reception"] == true
+    {
+        return super::super::chat::claim(c, owner, agent, m, request);
+    }
     let matter = bind(c, owner, agent, &spec)?;
     if separate {
+        super::super::chat::transfer(c, owner, agent, sid, &matter, request, true)?;
         inbox::enqueue(
             c,
             owner,
@@ -238,7 +246,7 @@ impl Store {
                 return Err(conflict("Matter call is not pending"));
             }
             let args = &call["arguments"];
-            let result = match name {
+            let mut result = match name {
                 "context.fork" | "context.join" => {
                     let receipt = self.context_action(c, &mut run, &call)?;
                     save(c, "run", &run)?;
@@ -278,6 +286,9 @@ impl Store {
                     request.as_object_mut().unwrap().remove("matter_id");
                     request["source_session_id"] = json!(sid);
                     let m = lookup(c, owner, agent, mid)?;
+                    super::super::chat::transfer(c, owner, agent, sid, &m, args, false)?;
+                    request.as_object_mut().unwrap().remove("continue_exchange");
+                    request.as_object_mut().unwrap().remove("retain_reply");
                     inbox::enqueue(c, owner, &m, &request)?;
                     self.admit_inbox(c, owner, &m, max_rounds)?;
                     self.matter_receipt_in(c, owner, agent, mid, field(args, "event_id")?)?
@@ -290,6 +301,17 @@ impl Store {
                     receipt
                 }
             };
+            if run["chat_input"] == true
+                && (name == "forward_to_matter"
+                    || (name == "start_matter" && args["placement"] == "separate"))
+            {
+                let here = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_receipts WHERE eid=? AND reply_mid=?)",
+                    [field(&run, "chat_event_id")?, field(&run, "matter_id")?],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                result["chat_reply_here"] = here.into();
+            }
             call["status"] = "completed".into();
             call["result"] = result.clone();
             save(c, "tool_call", &call)?;

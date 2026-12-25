@@ -66,8 +66,6 @@
     currentAgent,
     listAgents: () => account?.agents || [],
     canChat: agentId => !!account?.chatAgents.some(agent => agent.id === agentId),
-    currentSession: () => thread?.session.id,
-    sessionTitle: titleFor,
     configureAgent,
     draftWithAgent: draftWithAgent,
     async reloadAgents(saved) {
@@ -484,7 +482,6 @@
           (content.some(isChatImage) ? '图片' : '');
       }
       const preview = previewLine(text);
-      if (preview && thread) desk.inbox.updateSession(thread.session, preview, items[i].created_at);
       if (!preview) continue;
       if (account.agentPreviews.get(agent.id) !== preview) {
         account.agentPreviews.set(agent.id, preview);
@@ -645,7 +642,6 @@
 
   function renderSessions() {
     const agentId = workspace.agent.id;
-    desk.inbox.sessionsChanged(workspace.sessions);
     sessionList.replaceChildren(...workspace.sessions.map(s => {
       const item = document.createElement('li');
       const button = element('button', 'session-button', titleFor(s));

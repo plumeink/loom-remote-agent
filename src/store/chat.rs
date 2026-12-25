@@ -1,5 +1,11 @@
 use super::*;
 use crate::chat::{Binding, Progress};
+mod outgoing;
+#[cfg(test)]
+#[path = "chat/tests.rs"]
+mod reception_tests;
+mod routing;
+pub(super) use routing::{claim, mark_chat_session, return_address, transfer};
 
 fn parse(row: (String, String, String, String, i64)) -> Result<Binding> {
     Ok(Binding {
@@ -77,6 +83,13 @@ impl Store {
                 "UPDATE chat_bindings SET bound=? WHERE subject=?",
                 params![if enabled { 1i64 } else { 0 }, b.subject],
             )?;
+            if !enabled {
+                // A later activation must not resurrect pre-revocation links,
+                // the old reception or an unconfirmed outgoing assignment.
+                c.execute("DELETE FROM chat_links WHERE subject=?", [&b.subject])?;
+                c.execute("UPDATE chat_matters SET audience='closed:' || mid, reception=0 WHERE subject=?", [&b.subject])?;
+                c.execute("DELETE FROM chat_outgoing WHERE subject=? AND json_extract(doc,'$.message') IS NULL", [&b.subject])?;
+            }
             Ok(())
         })
     }
@@ -106,6 +119,13 @@ impl Store {
         event: Option<Value>,
         rounds: Option<u64>,
     ) -> Result<bool> {
+        let decision = event
+            .as_ref()
+            .map(|ev| {
+                self.read(|c| routing::snapshot(c, b, scope, ev))
+                    .map(|s| s.decide())
+            })
+            .transpose()?;
         self.tx(|c| {
             if progress(c, &b.subject, scope)? != *prior {
                 return Ok(false);
@@ -121,29 +141,16 @@ impl Store {
             if !authorized {
                 return Ok(false);
             }
-            if let Some(event) = event {
-                let key =
-                    json!(["chat", &b.subject, scope, field(&event, "message_id")?]).to_string();
-                let event = create_event(c, &b.owner, event)?;
-                // Target the private Session even on the first message. An
-                // Agent-only target would also appear in events.search from
-                // unrelated work Sessions belonging to that same Agent.
-                let agent = b.agent().ok_or(StoreError::NotFound)?;
-                let sid = match &prior.session {
-                    Some(sid) => sid.clone(),
-                    None => {
-                        let draft =
-                            delivery::session_draft(self.catalog.as_ref(), &b.owner, agent)?;
-                        let mut session = create_session_in(c, &b.owner, draft)?;
-                        session["chat_route"] = json!(true);
-                        save(c, "session", &session)?;
-                        field(&session, "id")?.to_owned()
-                    }
-                };
-                let target = json!({"agent_id":agent,"session_id":sid});
-                let result = self.deliver_to_session(c, &event, target, &key, rounds)?;
-                next.session = Some(field(&result, "session_id")?.to_string());
-                next.delivery = Some(field(&result, "id")?.to_string());
+            if let Some(event) = event.as_ref() {
+                self.admit_chat_message(
+                    c,
+                    b,
+                    scope,
+                    next,
+                    event,
+                    rounds,
+                    decision.as_ref().unwrap(),
+                )?;
             }
             c.execute(
                 "INSERT INTO chat_routes(subject,scope,state) VALUES(?,?,?)
@@ -190,7 +197,7 @@ mod tests {
         assert_eq!(next.session, following.session);
         assert_ne!(next.delivery, following.delivery);
         let receipt = db.get("u", "delivery", following.delivery.as_ref().unwrap())?;
-        assert_eq!(receipt["action"], "add_input");
+        assert_eq!(receipt["status"], "queued");
         assert!(db.chat_admit(&b, "other", &first, &mut retry, message("m3"), None)?);
         assert_ne!(retry.session, following.session);
         Ok(())

@@ -1,5 +1,6 @@
 //! An Agent's editable view is always derived from the authenticated Run.
 //! Only the owner can grant fields. Bindings are selections within live grants.
+use super::matter_routing as routing;
 use super::*;
 use loom_core::db::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -10,7 +11,7 @@ const DEFAULTS: &[&str] = &[
     "default_selection",
     "extensions",
 ];
-const EXTRA: &[&str] = &["name", "avatar", "model", "inference"];
+const EXTRA: &[&str] = &["name", "avatar", "model", "inference", routing::FIELD];
 
 pub(super) fn descriptor(name: &str) -> Value {
     let patch = json!({"type":"object","minProperties":1,"description":"Only writable fields returned by self_get. Use {instructions:{self:...}} to change your working instructions."});
@@ -43,8 +44,10 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!(["revision", "expected_revision"]),
         ),
         "context.preview" => (
-            "Inspect the assembled context and tools for debugging or preview a self_update patch. Changes nothing and calls no model.",
-            json!({"patch":patch}),
+            "Preview context or a self_update patch. In the authorized main Matter, compare a routing draft against current policy by supplying routing_cases. No model or delivery.",
+            json!({"patch":patch,"routing_cases":{"type":"array","minItems":1,"maxItems":16,
+                "items":{"type":"object","required":["message","candidates"],
+                "description":"One snapshot with message {source,text}, candidates [{slot:1,exact_ref?,expected_form?,...}], incomplete?, conflict?."}}}),
             json!([]),
         ),
         _ => unreachable!(),
@@ -126,6 +129,11 @@ pub(super) fn normalized(mut a: Value) -> R<Value> {
 }
 
 pub(super) fn owner_patch(a: &mut Value, p: &mut Value) -> R<()> {
+    if let Some(matter) = p.get("matter").filter(|v| v.is_object()) {
+        let mut old = a.get("matter").cloned().unwrap_or_else(|| json!({}));
+        merge(&mut old, matter);
+        p["matter"] = old;
+    }
     if let Some(part) = p.get("instructions") {
         if !part.is_object() {
             return Err("invalid: instructions".into());
@@ -153,6 +161,14 @@ pub(super) fn self_fields(a: &Value) -> Vec<&str> {
         return fields.iter().filter_map(Value::as_str).collect();
     }
     DEFAULTS.to_vec()
+}
+
+fn fields_for_run<'a>(db: &Connection, a: &'a Value, run: &Value) -> R<Vec<&'a str>> {
+    let mut fields = self_fields(a);
+    if fields.contains(&routing::FIELD) && !routing::writable(db, a, run)? {
+        fields.retain(|f| *f != routing::FIELD);
+    }
+    Ok(fields)
 }
 
 pub(super) fn record_edit(
@@ -302,12 +318,13 @@ pub(crate) fn receipt(a: &Value, patch: &Value) -> Value {
     let mut when = json!({});
     if let Some(fields) = patch.as_object() {
         for field in fields.keys() {
-            let key = if field == "instructions" {
-                "instructions.self"
-            } else {
-                field
+            let key = match field.as_str() {
+                "instructions" => "instructions.self",
+                "matter" => routing::FIELD,
+                field => field,
             };
             when[key] = json!(match key {
+                routing::FIELD => "next_admission",
                 "name" | "avatar" | "description" => "immediate",
                 "default_selection" => "new_session",
                 "tools" | "instructions.self" => "next_run_or_refresh",
@@ -359,7 +376,11 @@ impl Catalog {
         }
         let mut change = json!({});
         for &field in fields {
-            if field == "instructions.self" {
+            if field == routing::FIELD {
+                if old["matter"]["routing"] != a["matter"]["routing"] {
+                    change["matter"] = json!({"routing":old["matter"]["routing"]});
+                }
+            } else if field == "instructions.self" {
                 if old["instructions"]["self"] != a["instructions"]["self"] {
                     change["instructions"] =
                         json!({"self":old["instructions"]["self"].as_str().unwrap_or("")});
@@ -520,6 +541,32 @@ impl Catalog {
         Ok(next)
     }
 
+    // Keep routing out of limited_patch: it is also used by HOME and OI.
+    // An agent can publish this one nested field only from its own main Matter.
+    fn self_patch(&self, a: &Value, patch: &Value, fields: &[&str], restoring: bool) -> R<Value> {
+        let Some(matter) = patch.get("matter") else {
+            return self.limited_patch(a, patch, fields, restoring);
+        };
+        if !fields.contains(&routing::FIELD)
+            || matter
+                .as_object()
+                .is_none_or(|m| m.len() != 1 || !m.contains_key("routing"))
+        {
+            return Err(
+                "forbidden: only matter.routing in the authorized main Matter is writable".into(),
+            );
+        }
+        let mut other = patch.clone();
+        other.as_object_mut().unwrap().remove("matter");
+        let mut next = if other == json!({}) {
+            a.clone()
+        } else {
+            self.limited_patch(a, &other, fields, restoring)?
+        };
+        next["matter"]["routing"] = matter["routing"].clone();
+        routing::validate(&next, Some(a))?;
+        Ok(next)
+    }
     pub(crate) fn proposed_self(&self, a: &Value, patch: &Value) -> R<Value> {
         self.limited_patch(a, patch, &self_fields(a), false)
     }
@@ -597,12 +644,50 @@ impl Catalog {
         match name {
             "self.get" => {
                 let mut result = project(a.clone(), &args["fields"]);
-                result["writable_fields"] = json!(self_fields(&a));
+                let fields = fields_for_run(&self.db()?, &a, run)?;
+                if fields.contains(&routing::FIELD)
+                    && (args["fields"].is_null()
+                        || includes(&args["fields"], "matter")
+                        || includes(&args["fields"], routing::FIELD))
+                {
+                    result["matter"] = a["matter"].clone();
+                    if args["fields"].is_array() {
+                        result["matter"]["default_code"] = json!(routing::DEFAULT);
+                        if let Some(gateway) = self.chat_gateway(owner)
+                            && let Some(metrics) =
+                                routing::chat_metrics(&self.db()?, &gateway.site, &a)?
+                        {
+                            result["matter"]["chat_metrics"] = metrics;
+                        }
+                    }
+                }
+                result["writable_fields"] = json!(fields);
                 result["run_revision"] = run["agent_snapshot"]["revision"].clone();
                 return Ok(result);
             }
             "self.capabilities" => return self.capabilities(&a, args, run, dir),
             "self.history" => return history(&self.db()?, agent, args),
+            "context.preview" => {
+                let fields = fields_for_run(&self.db()?, &a, run)?;
+                if !fields.contains(&routing::FIELD) {
+                    return Err(
+                        "forbidden: routing preview requires the authorized main Matter".into(),
+                    );
+                }
+                let mut draft = a.clone();
+                if let Some(patch) = args.get("patch") {
+                    if patch
+                        .as_object()
+                        .is_none_or(|m| m.len() != 1 || !m.contains_key("matter"))
+                    {
+                        return Err(
+                            "invalid: routing preview accepts a matter.routing patch only".into(),
+                        );
+                    }
+                    draft = self.self_patch(&a, patch, &fields, false)?;
+                }
+                return routing::preview(&a, &draft, &args["routing_cases"]);
+            }
             "self.update" | "self.restore" => {}
             _ => return Err("invalid: unknown self operation".into()),
         }
@@ -631,7 +716,7 @@ impl Catalog {
             return Err("conflict: stale revision, reload self.get".into());
         }
         let restoring = name == "self.restore";
-        let fields = self_fields(&a);
+        let fields = fields_for_run(&tx, &a, run)?;
         if fields.is_empty() {
             return Err("forbidden: self modification disabled".into());
         }
@@ -640,10 +725,14 @@ impl Catalog {
         } else {
             args["patch"].clone()
         };
-        let next = self.limited_patch(&a, &patch, &fields, restoring)?;
+        let next = self.self_patch(&a, &patch, &fields, restoring)?;
         let path = self.agent_path(agent)?;
         let mut audit = json!({"source":name,"actor":agent,"request_id":request,"reason":args["reason"],"restored_from":args["revision"]});
         audit["fields"] = receipt(&a, &patch)["effective"].clone();
+        if patch.get("matter").is_some() {
+            audit["matter_id"] = run["matter_id"].clone();
+            audit["session_id"] = run["session_id"].clone();
+        }
         let saved = Self::save_agent_locked(&tx, agent, Some(expect), &path, next, audit)?;
         let result = receipt(&saved, &patch);
         tx.execute(

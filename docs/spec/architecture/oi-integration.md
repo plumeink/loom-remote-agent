@@ -363,4 +363,4 @@ sequenceDiagram
 
 ### 官方 Chat 插件
 
-[参与和接管](../reference/chat.md)由插件连接受信 Chat 网关，沿 OIS 订阅可见事件。订阅和补读在后台进行，模型不能选择接收身份。Chat 保存可见范围，插件按接收者与 Scope 合并消息，由宿主事务复用 Delivery 和 Session。只给派生工具开放当前身份的 Chat 动作，不把网关管理权限加入模型工具目录。
+[参与和接管](../reference/chat.md)由插件连接受信 Chat 网关，沿 OIS 订阅可见事件。订阅和补读在后台进行，模型不能选择接收身份。Chat 保存可见范围，插件按接收者与 Scope 合并同步通知，依可读历史逐条交给 [Matter 接待](../reference/matter-routing.md)。宿主在同一事务内登记原始输入、投递到当前承办 Session 并推进进度。只给派生工具开放当前身份的 Chat 动作，不把网关管理权限加入模型工具目录。

@@ -55,7 +55,11 @@ async function run() {
       await page.locator('.lc-line-msg').nth(6).waitFor();
       assert.equal(await msg.inputValue(),'稍后补充发布说明。');
       await msg.clear();
-      assert.equal(await page.locator('#chat-recents .lc-recent').count(),3);
+      const recents=page.locator('#chat-recents');
+      assert.equal(await recents.locator('.lc-recent').count(),3);
+      assert.equal(await recents.locator('[data-kind=群聊]').count(),1);
+      assert.equal(await recents.locator('[data-kind=私聊]').count(),2);
+      assert.equal(await recents.locator('.lc-new-work,.lc-work-mark').count(),0);
       assert.deepEqual(errors,[]);
       if (process.env.CHAT_LAB_SCREENSHOT) {
         await page.evaluate(()=>Promise.all(document.getAnimations().filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{}))));

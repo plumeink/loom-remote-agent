@@ -99,27 +99,34 @@ window.createLoomChat = function createLoomChat(client, node, open) {
       const autonomous = node('input');
       autonomous.type = 'checkbox';
       autonomous.checked = !!a.self_manage;
-      choice.onchange = autonomous.onchange = async () => {
-        choice.disabled = autonomous.disabled = true;
+      const expected = node('input');
+      expected.type = 'checkbox';
+      expected.checked = a.expected_replies === true;
+      expected.setAttribute('aria-label', label(a.actor) + ' 的精确短答唤醒');
+      choice.onchange = autonomous.onchange = expected.onchange = async () => {
+        choice.disabled = autonomous.disabled = expected.disabled = true;
         notice.textContent = '正在保存…';
         try {
-          await read('set_policy',{agent_id:a.agent_id,scope_id:scope,policy:choice.value,
-            self_manage:scope ? undefined : autonomous.checked});
+          await read('set_policy',{agent_id:a.agent_id,policy:choice.value,
+            ...(scope ? {scope_id:scope} : {self_manage:autonomous.checked,expected_replies:expected.checked})});
           if (scope && choice.value === 'inherit') delete a.scopes?.[scope];
           else if (scope) (a.scopes ||= {})[scope] = choice.value;
-          else { a.policy = choice.value; a.self_manage = autonomous.checked; }
+          else { a.policy = choice.value; a.self_manage = autonomous.checked; a.expected_replies = expected.checked; }
           saved = choice.value;
           notice.className = 'lc-note';
           notice.textContent = '已保存';
         } catch (err) {
           choice.value = saved;
           autonomous.checked = !!a.self_manage;
+          expected.checked = a.expected_replies === true;
           notice.className = 'lc-error';
           notice.textContent = err.message;
-        } finally { choice.disabled = autonomous.disabled = false; }
+        } finally { choice.disabled = autonomous.disabled = expected.disabled = false; }
       };
       return panel('div','lc-policy',choice,!scope && panel('label','lc-auto',
-        autonomous,muted('允许此 Agent 自行调整各聊天的参与方式')),notice);
+        autonomous,muted('允许此 Agent 自行调整各聊天的参与方式')),
+        !scope && panel('label','lc-auto',expected,
+          muted('精确短答唤醒 · 仅当被提问者的回复与 Agent 发问时声明的短答完全一致，才可在群里免 @ 唤醒。')),notice);
     }
     function policiesDialog() {
       const {dialog} = popup('Agent 唤醒策略');
@@ -168,10 +175,6 @@ window.createLoomChat = function createLoomChat(client, node, open) {
         }
       }
       if (group) dialog.append(command('退出群聊','leave_group',{},'确认退出「'+title(s)+'」？','desk-link lc-danger'));
-      if (!group && agentFor(others(s)[0])) {
-        const a = agentFor(others(s)[0]);
-        dialog.append(button('新建工作会话',()=>{dialog.close();client.newChat(a.agent_id);}));
-      }
       dialog.showModal();
     }
 

@@ -43,10 +43,6 @@
 .lc-summary em { flex:none; font-style:normal; color:var(--danger); }
 .lc-unread { flex:none; width:8px; height:8px; border-radius:50%; margin-left:auto; background:var(--accent); }
 .lc-summary:has(.lc-unread) { color:var(--ink); }
-.lc-new-work { position:absolute; right:5px; top:5px; opacity:0; width:28px; height:28px; pointer-events:none; }
-.lc-recent:is(:hover,:focus-within) .lc-new-work { opacity:1; pointer-events:auto; }
-.lc-recent:has(.lc-new-work):is(:hover,:focus-within) .lc-row-title { padding-right:26px; }
-.lc-recent:has(.lc-new-work):is(:hover,:focus-within) time { display:none; }
 .lc-copy strong, .lc-copy small, .lc-summary span, .lc-title strong, .lc-item strong {
   display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
 }
@@ -69,8 +65,6 @@
 .lc-faces[data-count="3"] > :last-child { left:22%; top:0; }
 .lc-faces[data-count="4"] { display:grid; grid-template-columns:1fr 1fr; gap:1px; }
 .lc-faces[data-count="4"] > * { position:static; width:100%; height:100%; min-height:0; min-width:0; }
-.lc-work-mark { position:absolute; bottom:-1px; right:-2px; border-radius:6px; background:var(--secondary); color:white;
-  font:600 12px/15px var(--mono); width:19px; height:16px; text-align:center; box-shadow:0 0 0 1.5px white; }
 
 /* Start a conversation or adjust an existing one. */
 .lc-line, .lc-profile, .lc-item, .lc-pick, .lc-tools, .lc-field {
@@ -232,12 +226,8 @@
   .lc-new .dialog-actions { flex-wrap:wrap; }
   .lc-new .dialog-actions small { font-size:11px; }
 }
-@media (hover:none) {
-  .lc-new-work { pointer-events:auto; opacity:1; }
-  .lc-recent:has(.lc-new-work) .lc-row-title { padding-right:24px; }
-}
 @media (prefers-reduced-motion:no-preference) {
-  .lc-open, .lc-send, .lc-composer, .lc-filter button, .lc-pick, .lc-byline :is(time,button), .lc-new-work {
+  .lc-open, .lc-send, .lc-composer, .lc-filter button, .lc-pick, .lc-byline :is(time,button) {
     transition:background-color .17s, border-color .17s, box-shadow .17s, opacity .16s, color .16s;
   }
   .lc-face, .lc-to-dm, .lc-access, .lc-send { transition:transform .18s var(--loom-ease), background-color .17s; }
