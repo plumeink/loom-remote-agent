@@ -26,6 +26,29 @@ class BuildReleaseTests(unittest.TestCase):
                 other = "loom-harness.exe" if target == "linux" else "loom-harness"
                 self.assertFalse((out / other).exists())
 
+    def test_cross_target_requires_target_rust_binaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.write_bytes(b"binary")
+            target_os = "windows" if build_release.HOST_OS != "windows" else "linux"
+            target_arch = (
+                "arm64" if build_release.HOST_ARCH != "arm64" else "amd64"
+            )
+            out = root / "release"
+            with self.assertRaisesRegex(RuntimeError, "--ra-bin"):
+                build_release.build(out, None, target_os=target_os, target_arch=target_arch)
+            self.assertFalse(out.exists())
+            with self.assertRaisesRegex(RuntimeError, "--mode-bin"):
+                build_release.build(
+                    out,
+                    root,
+                    source,
+                    target_os=target_os,
+                    target_arch=target_arch,
+                )
+            self.assertFalse(out.exists())
+
     def test_linux_package_is_independent_of_build_host(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary)

@@ -17,11 +17,22 @@ HOST_ARCH = {
 
 
 def build(out, oi, ra_bin=None, mode_bin=None, target_os=None, target_arch=None):
-    out.mkdir(parents=True, exist_ok=True)
-    core = RA.parent / "loom-core"
     target_os = target_os or HOST_OS
     target_arch = target_arch or HOST_ARCH
     ext = ".exe" if target_os == "windows" else ""
+    if (target_os, target_arch) != (HOST_OS, HOST_ARCH):
+        missing = []
+        if ra_bin is None:
+            missing.append("--ra-bin")
+        if oi is not None and mode_bin is None:
+            missing.append("--mode-bin")
+        if missing:
+            raise RuntimeError(
+                "building Rust binaries for a non-native target requires "
+                + " and ".join(missing)
+            )
+    out.mkdir(parents=True, exist_ok=True)
+    core = RA.parent / "loom-core"
     if not ra_bin:
         subprocess.run(["cargo", "build", "--locked", "--release"], cwd=RA, check=True)
         ra_bin = (
