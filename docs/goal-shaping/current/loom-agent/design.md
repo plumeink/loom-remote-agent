@@ -182,3 +182,7 @@ harness 提供统一的 settings 注册与管理机制。插件包声明配置�
 One 自己组织 Matter、注意力和个人经历。RA 提供通用的投递、会话和推理能力。已确定事项的交办沿 [Matter 收件与交接](../../../spec/reference/contracts.md#matter)接续。新来信的归属由 One 按[收件要求](https://github.com/wyw-ai/loom-one/blob/main/docs/architecture/session-inbox.md)确定。[按场合接件](../../../spec/architecture/oi-integration.md#inbound)仍可独立使用。
 
 没有来信、现场变化或到期交办时，One 也能为自己留出思考的时间。One 按生活节奏和预算决定何时思考，选取这次自然想起且允许使用的材料，交给生活 Matter 当前的 Session。RA 负责可靠接续、按来源组装输入和保留真实回执。私人思考可以直接结束。要联系别人，需另行发起获准的发送操作。普通 Agent 无需随之启用后台推理。[私人思考与主动联系](../../../spec/architecture/runtime.md#private-reflection) · [验收目标](../../../spec/goals/project.md#private-reflection-tests)
+
+## 独立参与 Chat
+
+RA 安装官方 Chat 插件并连接获准的 Chat 接收网关后，用户可以在网页选择两名新建的 Agent 加入同一群。身份、收件和私有会话由插件准备，成员与历史由 Chat 维护。两名 Agent 可以互相提及、引用回复、选择沉默，不依赖 One 或每次启动时的工具探测。见[参与策略与验收](../../../spec/goals/project.md#agent-chat)。

@@ -97,6 +97,7 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
     let mut routes = PUBLIC.to_vec();
     if !who.source {
         routes.push(("agents/{id}/interpret", "post"));
+        routes.push(("chat", "get post"));
     }
     if !who.source || who.admin {
         routes.push(("sessions/{id}/wakeups", "get post"));
@@ -252,6 +253,20 @@ pub(super) fn document(mut paths: Value, who: &crate::config::Identity) -> Value
             if path == "oi/local" {
                 op["summary"] =
                     json!("Find OIS instances on the RA host and indicate existing connections");
+            }
+            if path == "chat" {
+                if method == "get" {
+                    op["summary"] =
+                        json!("Chat availability, own identity, Agents and conversations");
+                } else {
+                    op["summary"] = json!(
+                        "Act as the signed-in Chat user or manage an owned Agent's participation"
+                    );
+                    op["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{
+                        "type":"object","required":["action","arguments"],"additionalProperties":false,
+                        "properties":{"action":{"type":"string"},"arguments":{"type":"object"}}
+                    }}}});
+                }
             }
             if path == "oi/connect" {
                 op["summary"] = json!("Connect an OIS by origin or start a scoped OIS approval");

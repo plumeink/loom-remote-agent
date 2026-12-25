@@ -187,7 +187,10 @@ async fn handle(
             StatusCode::OK
         };
     let mut out = (status, Json(response)).into_response();
-    if let ["agents", _, "device-invitations" | "device-apps", ..] = parts.as_slice() {
+    if matches!(
+        parts.as_slice(),
+        ["chat"] | ["agents", _, "device-invitations" | "device-apps", ..]
+    ) {
         out.headers_mut()
             .insert("cache-control", "no-store".parse().unwrap());
     }
@@ -204,6 +207,27 @@ async fn route(
 ) -> ApiResult {
     let o = who.owner.as_str();
     let db = &app.db;
+    if p == ["chat"] {
+        if who.source {
+            return Err(deny());
+        }
+        if app.catalog.chat_gateway(o).is_none() {
+            return if method == "GET" {
+                Ok(json!({"enabled":false}))
+            } else {
+                Err(deny())
+            };
+        }
+        return crate::chat::api(app, who, method, &body)
+            .await
+            .map_err(|err| {
+                eprintln!("Chat request: {err}");
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    "Chat 请求失败，请检查权限、成员和网关状态".into(),
+                )
+            });
+    }
     if let ["agents", agent, "device-apps", rest @ ..] = p {
         if !who.admin {
             return Err(deny());
@@ -239,7 +263,7 @@ async fn route(
     match (method, p) {
         ("GET", ["console", "overview"]) => Ok(db.console_overview(o)?),
         ("GET", ["identity"]) => Ok(
-            json!({"owner":o,"subject":who.subject.as_deref().unwrap_or(o),"admin":who.admin,"approve":who.approve,"source":who.source}),
+            json!({"chat_enabled":!who.source && app.catalog.chat_gateway(o).is_some(),"owner":o,"subject":who.subject.as_deref().unwrap_or(o),"admin":who.admin,"approve":who.approve,"source":who.source}),
         ),
         ("GET", ["catalog", "packages"]) => {
             if !who.admin {

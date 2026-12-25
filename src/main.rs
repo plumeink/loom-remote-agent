@@ -2,6 +2,7 @@ mod api;
 mod attachments;
 mod bus;
 mod catalog;
+mod chat;
 mod config;
 mod context;
 mod database;
@@ -87,6 +88,7 @@ async fn main() -> Result<()> {
     let (stop, draining) = tokio::sync::watch::channel(false);
     let mut steps = tokio::task::JoinSet::new();
     if cfg.role != "api" {
+        chat::start(app.clone(), draining.clone());
         tokio::spawn(dispatch::wakeup_pump(app.clone()));
         tokio::spawn(dispatch::pump(app.clone(), dispatch::retry_schedule()?));
         for i in 0..cfg.workers {

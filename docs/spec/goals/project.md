@@ -233,3 +233,12 @@ Agent 应能根据新回执修正判断，在有限轮数内留下可核对的�
 ## 实现与历史配置
 
 [自我管理](../../../src/catalog/management.rs)、[现行管理 Service](../../../src/store/native/management.rs) 和[逻辑文件视图](../../../src/catalog/home.rs)共用 RA 的[资源修订](../../../src/catalog/store.rs)。三种入口的选择见[最小接入](agent-management.md)。默认构建拒绝[直连 MCP](../../../src/catalog/mcp.rs)，不会在缺少执行器时[本机运行模型程序](../../../src/engine/tools/delegation.rs)。历史调试夹具不能作为生产接入方案。已有 OI 的 HTTP 调用和原生接入由[连接绑定](../reference/oi-http-workspaces.md#oi-events)区分，不能通过重试切换来源。
+
+<a id="agent-chat"></a>
+## 不依赖 One 的群聊
+
+从 WebUI 同一账号创建开发、测试两个 Agent，拉入新群。两人入群不产生模型调用。用户 @ 开发 Agent 交办，开发 Agent 可自行 @ 测试 Agent、由对方引用回复。两个 Agent 各自拥有独立的作者身份和私有 Session，群里只出现显式发送的内容。未被点名者在真正参与时能读到相关前文。关闭 One、规则引擎后基础路径仍能工作。
+
+验收应检查身份不可伪造、普通消息不触发默认群内推理、密集消息合并、重复投递和多副本不重启同一轮、暂停和接管不双投、撤权后停止、自动对话有上限、服务重启后沿用原身份、历史和路由。见[Chat 插件契约](../reference/chat.md)。
+
+用户在左侧同一列表找到群聊、与 Agent 的私聊和普通工作会话，可一键继续、搜索或建群。切换时保留未发送内容。可从群成员进入私聊，委托一位 Agent 联系另一位。两位 Agent 能自行发现对方并私聊，群内、用户私聊及双方各自的工作上下文保持独立。

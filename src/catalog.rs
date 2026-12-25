@@ -54,6 +54,7 @@ pub(crate) use oi_workspace::selectors;
 pub struct Catalog {
     home: Arc<PathBuf>,
     models: Arc<BTreeSet<String>>,
+    pub(crate) chat: Option<Arc<crate::chat::Gateway>>,
     host_tools: Arc<host_tools::HostTools>,
     builtin_limits: Arc<BTreeMap<String, BTreeSet<String>>>,
     http: reqwest::Client,
@@ -240,6 +241,7 @@ impl Catalog {
             http.clone()
         };
         let catalog = Self {
+            chat: crate::chat::Gateway::load().map_err(err)?.map(Arc::new),
             host_tools: Arc::new(host_tools::HostTools::load(&home)?),
             home: Arc::new(home),
             builtin_limits: Arc::new(builtin_limits()?),
@@ -292,6 +294,19 @@ impl Catalog {
             }
         }
         Ok(json!(result))
+    }
+    pub(crate) fn chat_gateway(&self, owner: &str) -> Option<&crate::chat::Gateway> {
+        let gateway = self.chat.as_deref()?;
+        if !gateway.owners.iter().any(|o| o == owner) {
+            return None;
+        }
+        let p = self.get("plugin", "chat").ok()?;
+        (p["enabled"] == true
+            && p["package"] == "chat"
+            && self
+                .package_for(&p)
+                .is_ok_and(|pkg| bundled::is_official(&pkg)))
+        .then_some(gateway)
     }
     pub fn list_agents(&self, owner: &str, admin: bool) -> R<Value> {
         Ok(json!(
@@ -678,6 +693,18 @@ impl Catalog {
             }
         }
         self.host_tools.add_authorized(a, &mut tools)?;
+        if let Some(gateway) = a["owner"]
+            .as_str()
+            .and_then(|owner| self.chat_gateway(owner))
+        {
+            for tool in gateway.tools() {
+                let name = string(&tool, "id")?.to_owned();
+                automatic.insert(name.clone());
+                if tools.insert(name, tool).is_some() {
+                    return Err("conflict: reserved Chat tool name".into());
+                }
+            }
+        }
         if let Some(tool) = device_apps::descriptor(&a["grants"]) {
             tools.insert(device_apps::NAME.into(), tool);
             automatic.insert(device_apps::NAME.into());

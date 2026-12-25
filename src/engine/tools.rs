@@ -465,6 +465,7 @@ async fn invoke(app: &App, w: &Work, dir: &[Value], call: &Value) -> Result<Valu
             return Ok(pending(s(call,"id")?))
         }
         match id{
+            name if tool["source"]=="chat"=>crate::chat::tool(app,owner,agent,name,args,s(call,"id")?).await,
             "device_apps" if tool["source"]=="builtin"=>device_apps::execute(app,w,call).await,
             "set_wakeup" if tool["source"]=="builtin"=>Ok(app.db.set_wakeup_tool(w,s(call,"id")?)?),
             name if tool["source"]=="builtin" && crate::store::matter::NAMES.contains(&name)=>Ok(app.db.matter_tool(w,s(call,"id")?,app.cfg.max_rounds)?),

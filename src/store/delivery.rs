@@ -35,6 +35,25 @@ pub(super) fn clear_lease(c: &Connection, rid: &str, ready: bool) -> Result<()> 
     Ok(())
 }
 
+/// New directed conversations start with the Agent's normal resource selection.
+pub(super) fn session_draft(
+    catalog: Option<&crate::catalog::Catalog>,
+    owner: &str,
+    agent_id: &str,
+) -> Result<Value> {
+    let mut draft = json!({"agent_id":agent_id});
+    if let Some(catalog) = catalog {
+        let agent = catalog
+            .get_agent(owner, false, agent_id)
+            .map_err(StoreError::Invalid)?;
+        let choices = catalog
+            .prepare_selection(&agent, None, &draft)
+            .map_err(StoreError::Invalid)?;
+        draft["selection"] = choices["selection"].clone();
+    }
+    Ok(draft)
+}
+
 impl Store {
     // call_agent, send_message and host wakeups share the same admission transaction.
     pub(super) fn deliver_to_session(
@@ -297,18 +316,7 @@ pub(super) fn apply_delivery(
     let session = match asked_session {
         Some(s) => Some(load(c, owner, "session", s)?),
         None if action == "start_run" => {
-            let mut draft = json!({"agent_id":asked_agent});
-            if let (Some(catalog), Some(id)) = (catalog, asked_agent) {
-                let agent = catalog
-                    .get_agent(owner, false, id)
-                    .map_err(StoreError::Invalid)?;
-                let choices = catalog
-                    .prepare_selection(&agent, None, &draft)
-                    .map_err(StoreError::Invalid)?;
-                for key in ["selection"] {
-                    draft[key] = choices[key].clone();
-                }
-            }
+            let draft = session_draft(catalog, owner, field(target, "agent_id")?)?;
             Some(create_session_in(c, owner, draft)?)
         }
         None => None,

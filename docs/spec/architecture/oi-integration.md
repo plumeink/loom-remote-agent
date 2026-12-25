@@ -360,3 +360,7 @@ sequenceDiagram
 - **区分接入能力。** 支持普通 Action 的 OIS 未必支持受限委托。发现执行器时单独核实相关能力。跨 OIS 返回结果还需来源共享授权。[多凭据与执行器配置](../../../deploy/README.md#一个-ois-上有多组消费凭据)
 
 [可发布的管理 Action](../reference/agent-management.md#actions)按入口分别开放，默认不发布全部 Agent 或任意 Session 访问权。收件回执不等待最终答复。[跨仓验收](../goals/project.md#oi-interop)
+
+### 官方 Chat 插件
+
+[参与和接管](../reference/chat.md)由插件连接受信 Chat 网关，沿 OIS 订阅可见事件。订阅和补读在后台进行，模型不能选择接收身份。Chat 保存可见范围，插件按接收者与 Scope 合并消息，由宿主事务复用 Delivery 和 Session。只给派生工具开放当前身份的 Chat 动作，不把网关管理权限加入模型工具目录。

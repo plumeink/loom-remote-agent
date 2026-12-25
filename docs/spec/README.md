@@ -6,6 +6,7 @@
 
 | 读者要解决的问题 | 从哪里开始 |
 | --- | --- |
+| 在 RA 网页拉两个 Agent 进群，谁收件、谁决定是否参与？ | [目标和验收](goals/project.md#agent-chat) · [官方 Chat 插件](reference/chat.md) |
 | 去掉 Service 后，Agent 和 Session 怎样按应用或设备选择能力？ | [实例选择与验收](goals/oi-http-workspaces.md#app-selection) · [选择器](goals/webui.md#capability-picker) · [领域概念](concepts/domain.md#external-capabilities) · [插件与数据流](architecture/oi-integration.md#instance-catalog) · [选择、Env 和迁移契约](reference/oi-http-workspaces.md#app-selection)。已确认的目标，待实现。 |
 | 两台电脑都有同名项目和 Browser，怎样确认操作落在哪一台？ | [环境目录](reference/oi-http-workspaces.md#environment) · [工具名与目标参数](reference/oi-http-workspaces.md#tool-exposure) · [双 Host 交叉验收](goals/oi-http-workspaces.md#environment-targets) |
 | 从网页给 Agent 添加一台 Windows 电脑 | [目标](goals/oi-http-workspaces.md#device-join) · [插件边界](architecture/oi-integration.md#device-join) · [接口与权限](reference/oi-http-workspaces.md#device-join) |

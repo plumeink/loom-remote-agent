@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod chat;
 mod compaction;
 mod continuation;
 mod delivery;
@@ -164,6 +165,11 @@ fn save(c: &Connection, kind: &str, doc: &Value) -> Result<()> {
 }
 fn create_session_in(c: &Connection, owner: &str, mut body: Value) -> Result<Value> {
     expect_object(&body)?;
+    if body.get("chat_route").is_some() {
+        return Err(StoreError::Invalid(
+            "Chat routes are assigned by the host".into(),
+        ));
+    }
     // Agent selection can precede this transaction. Fence concurrent retirement
     // here, including for branches and explicitly supplied resource sets.
     if let Some(agent) = body["agent_id"].as_str()
@@ -250,9 +256,10 @@ fn add_session_previews(c: &Connection, owner: &str, sessions: &mut [Value]) -> 
          AND json_type(doc,'$.content') IN ('text','array') ORDER BY seq",
     )?;
     for session in sessions {
-        if session["title"]
-            .as_str()
-            .is_some_and(|title| !title.trim().is_empty())
+        if session["chat_route"] == true
+            || session["title"]
+                .as_str()
+                .is_some_and(|title| !title.trim().is_empty())
         {
             continue;
         }
@@ -344,6 +351,7 @@ impl Store {
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         let migration = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         initialize_shared_schema(&migration)?;
+        migration.execute_batch(include_str!("store/chat.sql"))?;
         migration.execute_batch("
             CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,owner TEXT NOT NULL,session TEXT NOT NULL,
               origin TEXT NOT NULL,doc TEXT NOT NULL,UNIQUE(owner,session,origin));
