@@ -76,7 +76,6 @@ fn open_app(home: &Path, endpoint: &str) -> App {
         note_threshold: 16384,
         note_budget: 65536,
         notification_targets: Vec::new(),
-        workspace_service: None,
     };
     App {
         cfg: Arc::new(cfg),
@@ -90,7 +89,12 @@ fn open_app(home: &Path, endpoint: &str) -> App {
     }
 }
 
-async fn start_run(app: &App, agent: &Value, session: &str, content: &str) -> anyhow::Result<String> {
+async fn start_run(
+    app: &App,
+    agent: &Value,
+    session: &str,
+    content: &str,
+) -> anyhow::Result<String> {
     let event = app.db.post_event("u", json!({"content":content}), None)?;
     let delivery = app.db.deliver(
         "u",
@@ -122,7 +126,8 @@ fn ok(result: ApiResult) -> anyhow::Result<Value> {
 }
 
 #[tokio::test]
-async fn routes_committed_by_another_process_reach_every_inference_entrance() -> anyhow::Result<()> {
+async fn routes_committed_by_another_process_reach_every_inference_entrance() -> anyhow::Result<()>
+{
     let home = tempfile::tempdir()?;
     let (first, first_seen) = endpoint().await;
     let (second, second_seen) = endpoint().await;

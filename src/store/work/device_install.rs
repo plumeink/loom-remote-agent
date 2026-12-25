@@ -1,5 +1,5 @@
 //! A device install is already committed externally. This transaction only
-//! selects its verified Service, advances the current Run and records one result.
+//! selects its verified instance, advances the current Run and records one result.
 use super::*;
 
 #[cfg(test)]
@@ -22,7 +22,7 @@ fn check_review(call: &Value, run: &Value, selection: &Value, receipt: &Value) -
     }
     if review["agent_id"] != run["agent_id"]
         || review["session_id"] != run["session_id"]
-        || field(review, "service_id")? != field(receipt, "service_id")?
+        || field(review, "instance_ref")? != field(receipt, "instance_ref")?
         || field(review, "agent_revision")? != field(selection, "agent_revision")?
         || call["tool_directory_revision"]
             != json!(run["tool_directory_revision"].as_u64().unwrap_or(0))
@@ -32,14 +32,14 @@ fn check_review(call: &Value, run: &Value, selection: &Value, receipt: &Value) -
     expect_object(&receipt["refresh"])
 }
 
-// Reject withdrawn publications, non-device Services and name collisions that
-// would leave the Run without any callable member of the reviewed Service.
-fn check_publication(c: &Connection, service: &str, selection: &Value) -> Result<()> {
+// Reject withdrawn publications, non-device instances and name collisions that
+// would leave the Run without any callable member of the reviewed instance.
+fn check_publication(c: &Connection, toolset: &str, selection: &Value) -> Result<()> {
     let document: Option<String> = c
         .query_row(
             "SELECT document FROM catalog_current JOIN catalog_versions USING(kind,id,rev)
          WHERE kind='toolset' AND id=?",
-            [service],
+            [toolset],
             |row| row.get(0),
         )
         .optional()?;
@@ -54,7 +54,7 @@ fn check_publication(c: &Connection, service: &str, selection: &Value) -> Result
         })
     {
         return Err(StoreError::Conflict(
-            "installed Service is not available in this Run".into(),
+            "installed instance is not available in this Run".into(),
         ));
     }
     Ok(())
@@ -92,16 +92,9 @@ impl Store {
             check_review(&call, &run, selection, &receipt)?;
             let current = load(c, owner, "session", sid)?;
             if current["agent_id"] != agent
-                || [
-                    "id",
-                    "agent_id",
-                    "workspace",
-                    "workspaces",
-                    "services",
-                    "_selection_version",
-                ]
-                .iter()
-                .any(|k| current[*k] != session[*k])
+                || ["id", "agent_id", "selection", "_selection_version"]
+                    .iter()
+                    .any(|k| current[*k] != session[*k])
             {
                 return Err(StoreError::Conflict(
                     "Session changed during device install".into(),
@@ -115,34 +108,26 @@ impl Store {
             if tool["source"] != "builtin" {
                 return Err(StoreError::NotFound);
             }
-            let service = field(&receipt, "service_id")?;
-            let mut proposed = current.clone();
-            if proposed["services"].is_null() {
-                proposed["services"] = catalog
-                    .legacy_services(owner, agent)
-                    .map_err(StoreError::Conflict)?;
-            }
-            let services = proposed["services"]
-                .as_array_mut()
-                .ok_or_else(|| StoreError::Invalid("invalid Session services".into()))?;
-            if !services.contains(&receipt["service_id"]) {
-                services.push(json!(service));
-            }
-            // Recheck against the committed local catalog only. Never contact
-            // the device, rerun the installer or trust a supplied tool list.
-            let (live, _) = catalog
-                .reselect_oi(&run, &proposed, directory)
+            let review = &call["install_review"];
+            let (updated, live, _, _) = catalog
+                .preview_device_install(&run, &current, review, directory)
                 .map_err(StoreError::Conflict)?;
             if &live != selection {
                 return Err(StoreError::Conflict(
                     "device install bindings changed".into(),
                 ));
             }
-            check_publication(c, service, selection)?;
-            let patch = json!({"services":proposed["services"]});
+            let key = catalog
+                .device_toolset_id(field(review, "instance")?, field(review, "instance_ref")?)
+                .map_err(StoreError::Conflict)?;
+            check_publication(c, &key, selection)?;
+            let patch = json!({"selection":selection["selection"]});
             Self::select_resources_in(c, owner, sid, &current, &patch)?;
-            run["services"] = proposed["services"].take();
+            run["selection"] = selection["selection"].clone();
             refresh_tools(c, &mut run, cid, selection, &mut receipt["refresh"])?;
+            catalog
+                .save_install_agent(c, &updated, review)
+                .map_err(StoreError::Conflict)?;
             save(c, "run", &run)?;
             complete_refresh(c, &run, call, receipt)
         })

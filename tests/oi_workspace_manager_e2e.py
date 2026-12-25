@@ -14,7 +14,6 @@ import sys
 import tempfile
 import threading
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 from acceptance_internal_tools import FILES, SHELL, SKILLS, OiPeer
 from harness import Instance, free_port
@@ -73,7 +72,7 @@ def run(bundle, folder, stack, browser=False):
     assert not managers()
     launch(stack, bundle / ("oic" + ext), folder / "oic.yaml", env, folder)
     manager = eventually(lambda: next((m for m in managers() if m["ready"]), None))
-    prefix = "workspace-managers/" + manager["instance"] + "/" + manager["service"] + "/"
+    prefix = "workspace-managers/" + manager["instance"] + "/" + manager["instance_ref"] + "/"
 
     def manage(action, key=None, **args):
         return ra.api("POST", prefix + action, args, token=admin, key=key)
@@ -88,19 +87,23 @@ def run(bundle, folder, stack, browser=False):
     listing = manage("list_workspaces")["workspaces"]
     assert len(listing) == 2, listing
 
+    def directory():
+        return ra.api("GET", "agents/primary/workspaces?all=true", token=admin)
+
     def choices():
-        rows = ra.api("GET", "agents/primary/workspaces")
+        rows = directory()
         if len(rows) == 2 and all(len(p["actions"]) == 11 for p in rows):
-            return {p["alias"]: {k: p[k] for k in ("instance", "workspace_ref")} for p in rows}
+            return {p["alias"]: p for p in rows}
 
     options = eventually(choices)
-    both = [options["loom-one"], options["loom-oi"]]
+    targets = {alias: p["target"] for alias, p in options.items()}
+    both = [{"ref": options[alias]["ref"]} for alias in ("loom-one", "loom-oi")]
     assert both[0] != both[1]
-    ra.api("PATCH", "agents/primary", {"default_workspaces": both}, token=admin)
-    sessions = [ra.api("POST", "sessions", {"agent_id": "primary", "workspaces": [p]})["id"] for p in both]
+    ra.api("PATCH", "agents/primary", {"allowed_selection": both, "default_selection": both}, token=admin)
+    sessions = [ra.api("POST", "sessions", {"agent_id": "primary", "selection": [p]})["id"] for p in both]
     multi = ra.api("POST", "sessions", {"agent_id": "primary"})
-    assert multi["workspaces"] == both and multi["workspace"] is None
-    assert not ra.api("POST", "sessions", {"agent_id": "primary", "workspaces": []})["workspaces"]
+    assert multi["selection"] == both
+    assert not ra.api("POST", "sessions", {"agent_id": "primary", "selection": []})["selection"]
     print("Two independent projects, one package installation, three sessions", flush=True)
 
     def invoke(sid, name, args):
@@ -111,7 +114,7 @@ def run(bundle, folder, stack, browser=False):
         assert len(calls) == 1 and calls[0]["status"] == "completed", (name, [(c.get("status"), c.get("error")) for c in calls])
         call = calls[0]
         assert call["oi_call_id"].startswith("call_"), call.get("result")
-        assert call["binding"]["service"] == "workspace-" + options[call["binding"]["workspace"]["alias"]]["workspace_ref"]
+        assert call["binding"]["instance_ref"] == options[call["binding"]["workspace"]["alias"]]["instance_ref"]
         result = call["result"]
         assert not result.get("isError"), result
         return result["structuredContent"]
@@ -119,24 +122,26 @@ def run(bundle, folder, stack, browser=False):
     for sid, alias, tag in zip(sessions, ("loom-one", "loom-oi"), ("ONE-A", "OI-B")):
         cmd = (f"[IO.File]::WriteAllText((Join-Path $PWD 'result.txt'), \"{tag}`n\")" if os.name == "nt"
                else f"printf '{tag}\\n' > result.txt")
-        result = invoke(sid, alias + "_exec_command", {"cmd": cmd})
+        result = invoke(sid, "exec_command", {"cmd": cmd})
         assert result["exit_code"] == 0, result
     for sid, alias, tag in [(sessions[1], "loom-oi", "OI-B"), (sessions[0], "loom-one", "ONE-A")]:
         for active in (sid, multi["id"]):
-            assert invoke(active, alias + "_read_file", {"path": "result.txt"})["text"] == tag + "\n"
+            assert invoke(active, "read_file", {"target": targets[alias], "path": "result.txt"})["text"] == tag + "\n"
         assert (projects / alias[5:] / "result.txt").read_bytes() == (tag + "\n").encode()
         offered = {t["function"]["name"] for t in model.models[-1]["tools"]}
-        assert {p + "_" + a for p in options for a in FILES + SHELL + SKILLS} <= offered
+        assert set(FILES + SHELL + SKILLS) <= offered
     print("Verified project-bound Shell writes and interleaved file reads in single and multi selections", flush=True)
     # Check exactly what reached the provider, including the continuation path.
     functions = {t["function"]["name"]: t["function"] for t in model.models[-1]["tools"]}
     for action in ("exec_command", "write_stdin"):
-        function = functions["loom-one_" + action]
+        function = functions[action]
+        assert set(function["parameters"]["properties"]["target"]["enum"]) == set(targets.values())
+        assert "target" in function["parameters"]["required"]
         wait = function["parameters"]["properties"]["yield_time_ms"]
         assert (wait["minimum"], wait["maximum"]) == (0, 30000)
         assert "session_id" in function["description"] and 'chars=""' in function["description"]
     sid = multi["id"]
-    bad = ra.send(sid, "use " + json.dumps(["loom-one_exec_command", {"cmd": "echo invalid", "yield_time_ms": 60000}]))
+    bad = ra.send(sid, "use " + json.dumps(["exec_command", {"target": targets["loom-one"], "cmd": "echo invalid", "yield_time_ms": 60000}]))
     assert ra.wait(bad["run_id"])["status"] == "completed"
     rejected, = ra.api("GET", "runs/" + bad["run_id"] + "/tool-calls")
     assert rejected["status"] == "failed" and not rejected.get("oi_call_id")
@@ -145,29 +150,30 @@ def run(bundle, folder, stack, browser=False):
     history = ra.api("GET", f"sessions/{sid}/context/items")
     steps = [item for item in history if item["role"] == "tool"]
     assert {(item["tool_scope"], item["tool_id"].split(".")[-1]) for item in steps} >= {
-        ("loom-one", "read_file"), ("loom-oi", "read_file"), ("loom-one", "exec_command")}
+        (targets["loom-one"], "read_file"), (targets["loom-oi"], "read_file"),
+        (targets["loom-one"], "exec_command")}
     assert steps[-1]["tool_id"] == rejected["tool_id"] and "directory" not in steps[-1]
     cmd = "Start-Sleep -Seconds 1; Write-Output ready" if os.name == "nt" else "sleep 1; echo ready"
-    started = invoke(sid, "loom-one_exec_command", {"cmd": cmd, "yield_time_ms": 0})
-    finished = invoke(sid, "loom-one_write_stdin", {
-        "session_id": started["session_id"], "chars": "", "yield_time_ms": 30000})
+    started = invoke(sid, "exec_command", {"target": targets["loom-one"], "cmd": cmd, "yield_time_ms": 0})
+    finished = invoke(sid, "write_stdin", {
+        "target": targets["loom-one"], "session_id": started["session_id"], "chars": "", "yield_time_ms": 30000})
     assert finished["exit_code"] == 0 and "ready" in finished["output"], finished
     print("Verified wait guidance, pre-dispatch validation, continued execution and scoped history", flush=True)
     ra.stop()
     ra.start()
     eventually(choices)
     for sid, alias, tag in zip(sessions, ("loom-one", "loom-oi"), ("ONE-A", "OI-B")):
-        assert invoke(sid, alias + "_read_file", {"path": "result.txt"})["text"] == tag + "\n"
+        assert invoke(sid, "read_file", {"target": targets[alias], "path": "result.txt"})["text"] == tag + "\n"
     print("Original Sessions reopened after RA restart without remapping", flush=True)
     refs = {}
     for alias, tag in [("loom-one", "ONE-SKILL-A"), ("loom-oi", "OI-SKILL-B")]:
-        skills = invoke(multi["id"], alias + "_list_skills", {})["items"]
+        skills = invoke(multi["id"], "list_skills", {"target": targets[alias]})["items"]
         assert {s["name"] for s in skills} == {"workspace-check", "shared-check"}, skills
         ref = next(s["ref"] for s in skills if s["name"] == "workspace-check")
         refs[alias] = ref
-        contents = invoke(multi["id"], alias + "_read_skill", {"ref": ref})
+        contents = invoke(multi["id"], "read_skill", {"target": targets[alias], "ref": ref})
         assert tag in json.dumps(contents)
-    denied = ra.send(multi["id"], "use " + json.dumps(["loom-oi_read_skill", {"ref": refs["loom-one"]}]))
+    denied = ra.send(multi["id"], "use " + json.dumps(["read_skill", {"target": targets["loom-oi"], "ref": refs["loom-one"]}]))
     ra.wait(denied["run_id"])
     receipt, = ra.api("GET", "runs/" + denied["run_id"] + "/tool-calls")
     assert receipt["status"] == "failed" or receipt["result"].get("isError"), receipt
@@ -176,63 +182,43 @@ def run(bundle, folder, stack, browser=False):
     if browser:
         subprocess.run(["node", str(Path(__file__).with_name("oi_workspace_manager_browser.cjs"))],
                        env={**os.environ, "LOOM_BROWSER_BASE": ra.base,
-                            "LOOM_BROWSER_TRACE_SESSION": multi["id"], "LOOM_BROWSER_TRACE_ID": rejected["tool_id"]}, check=True)
+                            "LOOM_BROWSER_TRACE_SESSION": multi["id"], "LOOM_BROWSER_TRACE_ID": rejected["tool_id"],
+                            "LOOM_BROWSER_TARGETS": json.dumps(targets)}, check=True)
         rows = manage("list_workspaces")["workspaces"]
         created = next(p for p in rows if p["name"] == "loom-browser-updated")
         assert sorted(created["apps"]) == sorted(apps) and created["directory"] == "browser"
-        expected = {created["workspace_id"], both[1]["workspace_ref"]}
-        assert any({w["workspace_ref"] for w in s["workspaces"]} == expected
+        expected = {created["workspace_id"], options["loom-oi"]["workspace_ref"]}
+        assert any({w["ref"].rsplit(":", 1)[-1] for w in s["selection"]} == expected
                    for s in ra.api("GET", "sessions"))
         manage("delete_workspace", workspace_id=created["workspace_id"])
-    # A third, unselected project supplies two independent ordinary members.
-    # One ordinary Service also re-exports a selected project's exact instance.
+    # A third workspace is published independently, then enabled a few actions at a time.
     shared = manage("create_workspace", name="Shared", alias="shared", apps=["filesystem", "skills"],
                     environment="projects", directory="shared")
-    def sources():
-        catalog = request(url + "/api/v1/consumer/services", token=env["TEST_CONSUMER"])
-        rows = {s.get("workspace_id"): s["actions"] for s in catalog["services"]}
-        return rows if shared["workspace_id"] in rows else None
-
-    rows = eventually(sources)
-    def action(ref, name, export):
-        source = next(m["source"] for m in rows[ref] if m["name"] == name)
-        return {"name": export, "source": source}
-
-    def publish(service, members):
-        body = json.dumps({"actions": members, "publish": {"mcp": False}}).encode()
-        req = Request(url + "/api/v1/services/" + service, method="PUT", data=body,
-                      headers={"Authorization": "Bearer " + env["TEST_ADMIN"], "Content-Type": "application/json"})
-        with urlopen(req, timeout=10) as response:
-            assert 200 <= response.status < 300
-        ra.api("POST", "plugins/" + manager["instance"] + "/refresh", {}, token=admin)
-
-    x, y = [manager["instance"] + "." + s for s in ("library", "guides")]
-    publish("library", [action(both[0]["workspace_ref"], "read_file", "duplicate"),
-                        action(shared["workspace_id"], "list_directory", "browse")])
-    publish("guides", [action(shared["workspace_id"], "list_skills", "lookup")])
-    ra.api("PATCH", "agents/primary", {"grants": {"toolsets": [x, y]},
-           "tools": [{"toolset": x}, {"toolset": y}], "default_services": []}, token=admin)
+    extra = eventually(lambda: next((p for p in directory() if p["workspace_ref"] == shared["workspace_id"]), None))
     sid = multi["id"]
-    ra.api("PATCH", "sessions/" + sid, {"services": [x]})
-    preview = ra.api("POST", "agents/primary/tools/preview", {"session_id": sid})
-    names = {t["model_name"] for t in preview if t["source"] == "oi"}
-    assert "library_browse" in names and "library_duplicate" not in names and "guides_lookup" not in names
-    assert invoke(sid, "loom-one_read_file", {"path": "result.txt"})["text"] == "ONE-A\n"
-    ra.api("PATCH", "sessions/" + sid, {"services": [x, y]})
-    for alias, service in [("library_browse", "library"), ("guides_lookup", "guides")]:
-        rid = ra.send(sid, "use " + json.dumps(["search_tools", {"query": alias}]))["run_id"]
-        assert ra.wait(rid)["status"] == "completed"
-        calls = ra.api("GET", f"runs/{rid}/tool-calls")
-        assert any(c["tool_id"] == "code_exec" for c in calls)
-        call, = [c for c in calls if c.get("oi_call_id")]
-        assert call["status"] == "completed" and call["binding"]["service"] == service, call
-        assert not call["result"].get("isError"), call["result"]
-        assert not {"library_browse", "guides_lookup", "library_duplicate"} & {
-            t["function"]["name"] for t in model.models[-1]["tools"]}
-    ra.api("PATCH", "sessions/" + sid, {"services": []})
+    options["shared"] = extra
+    limited = {"ref": extra["ref"], "actions": ["list_directory", "list_skills"]}
+    ra.api("PATCH", "agents/primary", {"allowed_selection": both + [limited]}, token=admin)
+
+    def select(items):
+        path = "sessions/" + multi["id"]
+        ra.api("PATCH", path, {"selection": items, "expected_revision": ra.api("GET", path)["revision"]})
+        preview = ra.api("POST", "agents/primary/tools/preview", {"session_id": multi["id"]})
+        return {t["binding"]["member"] for t in preview if t["source"] == "oi" and t["target"] == extra["target"]}
+
+    assert select(both + [{"ref": extra["ref"], "actions": ["list_directory"]}]) == {"list_directory"}
+    invoke(sid, "list_directory", {"target": extra["target"], "path": "."})
+    assert invoke(sid, "read_file", {"target": targets["loom-one"], "path": "result.txt"})["text"] == "ONE-A\n"
+    assert select(both + [limited]) == {"list_directory", "list_skills"}
+    invoke(sid, "list_skills", {"target": extra["target"]})
+    offered = [t["function"] for t in model.models[-1]["tools"]]
+    for action, visible in (("read_file", set(targets.values())), ("list_skills", set(targets.values()) | {extra["target"]})):
+        function, = [f for f in offered if f["name"] == action]
+        assert set(function["parameters"]["properties"]["target"]["enum"]) == visible
+    assert not select(both)
     manage("delete_workspace", workspace_id=shared["workspace_id"])
-    print("Verified ordinary Service deduplication, search and Code Mode dispatch", flush=True)
-    first = both[0]["workspace_ref"]
+    print("Verified workspace publication, action limits and deduplicated targets", flush=True)
+    first = options["loom-one"]["workspace_ref"]
     item = manage("get_workspace", workspace_id=first)
     manage("update_workspace", workspace_id=first, revision=item["revision"], changes={"apps": ["filesystem"]})
     eventually(lambda: any(p["workspace_ref"] == first and len(p["actions"]) == len(FILES)
@@ -241,12 +227,12 @@ def run(bundle, folder, stack, browser=False):
     eventually(lambda: len(ra.api("GET", "agents/primary/workspaces")) == 1)
     stopped = next(p for p in manage("list_workspaces")["workspaces"] if p["workspace_id"] == first)
     assert {s["id"] for s in stopped["sessions"]} == {sessions[0], multi["id"]}
-    assert invoke(multi["id"], "loom-oi_read_file", {"path": "result.txt"})["text"] == "OI-B\n"
+    assert invoke(multi["id"], "read_file", {"target": targets["loom-oi"], "path": "result.txt"})["text"] == "OI-B\n"
     manage("start_workspace", workspace_id=first)
     eventually(lambda: len(ra.api("GET", "agents/primary/workspaces")) == 2)
     manage("delete_workspace", workspace_id=first)
     assert (projects / "one/result.txt").is_file()
-    assert ra.api("GET", "sessions/" + multi["id"])["workspaces"] == both
+    assert ra.api("GET", "sessions/" + multi["id"])["selection"] == both
     print("Verified update, stop, start, delete and unaffected sibling", flush=True)
 
 

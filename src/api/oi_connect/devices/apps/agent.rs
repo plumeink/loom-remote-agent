@@ -105,11 +105,8 @@ fn agent_route(host: &str, action: &str, body: &Value) -> Result<String, ApiErro
                     .is_none_or(|n| n.as_u64().is_some_and(|i| (1..=100).contains(&i)))
         }
         "plan_install" => {
-            only(
-                body,
-                &["source", "version", "sha256", "instance", "publish"],
-            ) && registry_app(&body["source"])
-                && body["publish"] == true
+            only(body, &["source", "version", "sha256", "instance"])
+                && registry_app(&body["source"])
                 && only(&body["instance"], &["name"])
                 && (body["instance"].get("name").is_none()
                     || resource_id(&body["instance"], "name").is_ok())
@@ -169,7 +166,14 @@ pub(crate) async fn agent_device_action(
             .is_some_and(|rows| rows.len() == 1),
         "设备离线、未接入当前 Agent 或尚未授权此操作。"
     );
-    let v = device_request(app, &site, &path, false, body)
+    // The delegated install tool requires use in this Session. Only this
+    // server-side path can request a signed grant after validating the
+    // delegation. The model cannot supply the grant flag or recipient.
+    let mut request = body.clone();
+    if action == "plan_install" {
+        request["grant"] = json!(true);
+    }
+    let v = device_request(app, &site, &path, false, &request)
         .await
         .map_err(agent_error)?;
     let mut out = agent_result(host, action, body, &v["result"]).map_err(agent_error)?;

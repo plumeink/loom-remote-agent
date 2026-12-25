@@ -1,7 +1,7 @@
-"""Exercise two real OI services and Harness through their public interfaces.
+"""Run a real workspace, Skills and deferred computer-use through RA and OIS.
 
-Supply built OIS/OIC executables and the four OI App manifests. The local model
-discovers ordinary Service tools and calls their published aliases through Lua.
+Pass --ois, --oic and the four app.yaml paths. LOOM_TEST_REDIS_URL must point
+to an isolated Redis used by RA and OIS for native Code Mode dispatch.
 """
 
 import argparse
@@ -18,7 +18,6 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
-from urllib.request import Request, urlopen
 
 from harness import Instance, free_port
 
@@ -52,8 +51,7 @@ class Model(BaseHTTPRequestHandler):
             ]
         tool_result = json.loads(last["content"]) if last["role"] == "tool" else None
         found = tool_result.get("items", []) if isinstance(tool_result, dict) else []
-        if found:
-            assert any(item["name"] == tool for item in found), (tool, found)
+        if found and any(item.get("name") == tool for item in found if isinstance(item, dict)):
             function = {"name": "code_exec", "arguments": json.dumps({
                 "code": f"return tools.call({lua_literal(tool)}, {lua_literal(args)})",
             })}
@@ -61,7 +59,10 @@ class Model(BaseHTTPRequestHandler):
             function = None
         else:
             self.server.offered = [row["function"]["name"] for row in body["tools"]]
-            function = {"name": "search_tools", "arguments": json.dumps({"query": tool})}
+            if tool in self.server.offered and getattr(self.server, "direct", False):
+                function = {"name": tool, "arguments": json.dumps(args)}
+            else:
+                function = {"name": "search_tools", "arguments": json.dumps({"query": tool})}
         if function is None:
             message = {"role": "assistant", "content": "Completed"}
         else:
@@ -144,92 +145,24 @@ def run(cli, folder, stack):
     origin = f"http://127.0.0.1:{free_port()}"
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
-    for key in (
-        "CHANNEL_TOKEN",
-        "ADMIN_TOKEN",
-        "DIRECTORY_TOKEN",
-        "CREATOR_TOKEN",
-        "WORKBENCH_TOKEN",
-    ):
+    from oi_onboarding_e2e import request
+    for key in ("CHANNEL_TOKEN", "ADMIN_TOKEN", "WORKBENCH_TOKEN", "TEST_LINK"):
         env[key] = secrets.token_hex(24)
-    admin_file = folder / "oi-admin.secret"
-    admin_file.write_text(env["ADMIN_TOKEN"], encoding="ascii")
-
-    def member(app, action, name=None):
-        return {
-            "name": name or action,
-            "source": {"channel": "host-a", "app": app, "action": action},
-        }
-
-    manage = [
-        member("loom-oi", action)
-        for action in (
-            "list_hosts",
-            "list_apps",
-            "list_actions",
-            "list_services",
-            "get_service",
-            "apply_service",
-            "delete_service",
-        )
-    ]
-    base_actions = [
-        member("computer-use", "screenshot", "capture_a"),
-        member("filesystem", "view_image", "view_on_a"),
-    ]
-    skill_actions = [member("skills", "list_skills"), member("skills", "read_skill")]
-
-    def service(actions, cred):
-        return {
-            "access": {"credential_env": cred},
-            "actions": actions,
-            "publish": {"mcp": True},
-        }
-
-    services = {
-        "oi-catalog": service([member("loom-oi", "list_services")], "DIRECTORY_TOKEN"),
-        "oi-admin": service(manage, "CREATOR_TOKEN"),
-        "workbench": service(base_actions, "WORKBENCH_TOKEN"),
-    }
-    write(
-        folder / "ois.yaml",
-        {
-            "version": 1,
-            "state_dir": "./ois",
-            "admin": {"token_env": "ADMIN_TOKEN"},
-            "server": {
-                "listen": origin.split("//")[1],
-                "public_url": origin,
-                "data_file": "./ois/config.json",
-            },
-            "channels": {
-                "host-a": {
-                    "expected_host_id": "host-a",
-                    "credential_env": "CHANNEL_TOKEN",
-                }
-            },
-            "services": services,
-        },
-    )
-
-    def principal(svc, token):
-        return {"service": svc, "identity": f"consumer:{svc}:{token}"}
-
-    catalog = {
-        **principal("oi-catalog", "DIRECTORY_TOKEN"),
-        "visible_services": list(services),
-    }
-    creator = {
-        **principal("oi-admin", "CREATOR_TOKEN"),
-        "hosts": ["host-a"],
-        "sources": [m["source"] for m in base_actions + skill_actions],
-        "visible_services": list(services),
-        "managed_services": ["workbench"],
-    }
-    project, home, exchange = (
-        folder / name for name in ("project", "home", "exchange")
-    )
-    exchange.mkdir()
+    env["TEST_REDIS"] = os.environ["LOOM_TEST_REDIS_URL"]
+    realm = "workspace-" + secrets.token_hex(8)
+    grants = [{"access": {"credential_env": "WORKBENCH_TOKEN"}, "channel": "host-a", "app": app,
+               "actions": [action]} for app, action in (("code-mode", "execute"), ("computer-use", "screenshot"))]
+    write(folder / "ois.yaml", {
+        "version": 1, "state_dir": "./ois", "admin": {"token_env": "ADMIN_TOKEN"},
+        "server": {"listen": origin.split("//")[1], "public_url": origin, "data_file": "./ois/config.json"},
+        "channels": {"host-a": {"expected_host_id": "host-a", "credential_env": "CHANNEL_TOKEN",
+                                "delegate_actions": ["code-mode.execute"]}},
+        "core": {"realm": realm, "endpoint": "ois", "redis_url_env": "TEST_REDIS",
+                 "peers": {"ra": {"key_env": "TEST_LINK", "consumer_token_env": "WORKBENCH_TOKEN"}}},
+        "instance_grants": grants, "workspaces": {"credential_env": "WORKBENCH_TOKEN"},
+    })
+    project, home = folder / "project", folder / "home"
+    exchange = project
     for root in (project, home):
         for product in ("agents", "codex"):
             pkg = root / ("." + product) / "skills" / "sample"
@@ -250,32 +183,20 @@ def run(cli, folder, stack):
             "channel": {"id": "host-a"},
             "ois": {"url": origin, "credential_env": "CHANNEL_TOKEN"},
             "app_config": {
-                "loom-oi": {
-                    "base_url": origin,
-                    "admin_token_file": str(admin_file),
-                    "callers": [catalog, creator],
-                },
-                "skills": {
-                    "workspace": str(project),
-                    "home": str(home),
-                    "allowed_callers": [principal("workbench", "WORKBENCH_TOKEN")],
-                },
-                "filesystem": {"root": str(exchange), "read_only": True},
+                "skills": {"home": str(home)}, "filesystem": {"read_only": True},
                 "computer-use": {"output_root": str(exchange)},
+                "code-mode": {"state_dir": str(folder / "programs")},
+            },
+            "workspace_manager": {
+                "packages": {"skills": str(cli.skills), "filesystem": str(cli.filesystem)},
+                "environments": {"projects": str(folder)},
+                "default": {"name": "workbench", "alias": "workbench", "directory": project.name,
+                            "environment": "projects", "apps": ["filesystem", "skills"]},
             },
         },
     )
-
-    def oi_get(path):
-        req = Request(
-            origin + "/api/v1/" + path,
-            headers={"Authorization": "Bearer " + env["ADMIN_TOKEN"]},
-        )
-        with urlopen(req, timeout=3) as response:
-            return json.load(response)
-
     launch(stack, cli.ois, folder / "ois.yaml", env, folder)
-    eventually(lambda: oi_get("services"))
+    identity = eventually(lambda: request(origin + "/.well-known/loom-oi"))["instance_id"]
     launch(stack, cli.oic, folder / "oic.yaml", env, folder)
     cmd = [str(cli.oic), "--config", str(folder / "oic.yaml")]
     eventually(
@@ -286,7 +207,7 @@ def run(cli, folder, stack):
             == 0
         )
     )
-    for manifest in (cli.management, cli.skills, cli.capture, cli.filesystem):
+    for manifest in (cli.code_mode, cli.capture):
         result = subprocess.run(
             cmd + ["load", str(manifest)],
             env=env,
@@ -296,9 +217,17 @@ def run(cli, folder, stack):
         )
         if result.returncode:
             raise RuntimeError(result.stderr.decode(errors="replace"))
-    eventually(lambda: "list_skills" in json.dumps(oi_get("actions")))
+    def executor():
+        rows = request(origin + "/api/v1/consumer/instances", token=env["WORKBENCH_TOKEN"])["instances"]
+        return next((r["id"] for r in rows if r["ready"] and r["app"] == "code-mode"), None)
+
+    peer = {"realm": realm, "endpoint": "ois", "peer": "ra", "origin": origin,
+            "key_env": "TEST_LINK", "redis_url_env": "TEST_REDIS", "consumer_token_env": "WORKBENCH_TOKEN",
+            "executor": {"instance_ref": eventually(executor), "action": "execute",
+                         "expected_source": {"channel": "host-a", "app": "code-mode", "action": "execute"}}}
 
     model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    model.direct = True
     stack.callback(model.server_close)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     stack.callback(model.shutdown)
@@ -317,20 +246,17 @@ def run(cli, folder, stack):
             "images": False,
         }
     henv = {"LOOM_MODEL_ROUTES": json.dumps(routes), "LOOM_DEFAULT_MODEL": "test"}
-    for ref, token in [
-        ("DIR", "DIRECTORY_TOKEN"),
-        ("MGR", "CREATOR_TOKEN"),
-        ("WORK", "WORKBENCH_TOKEN"),
-    ]:
-        henv["LOOM_MCP_CREDENTIAL_" + ref] = env[token]
+    henv.update({k: env[k] for k in ("TEST_LINK", "TEST_REDIS", "WORKBENCH_TOKEN")})
+    henv.update(LOOM_OI_LOCAL_URL=origin, LOOM_OI_LOCAL_INSTANCE_ID=identity,
+                LOOM_OI_LOCAL_WORKSPACE_TOKEN=env["WORKBENCH_TOKEN"], LOOM_OI_LOCAL_OWNER="qa",
+                LOOM_OI_PEERS=json.dumps({identity: peer}), LOOM_NAMESPACE=realm)
     app = stack.enter_context(Instance(env=henv))
 
-    def browser(phase, **trace):
+    def browser(**trace):
         subprocess.run(
             ["node", str(Path(__file__).with_name("oi_workspace_browser.cjs"))],
             env={
                 **os.environ,
-                "LOOM_BROWSER_PHASE": phase,
                 "LOOM_BROWSER_BASE": app.base,
                 **trace,
             },
@@ -341,75 +267,37 @@ def run(cli, folder, stack):
     def admin(method, path, data=None):
         return app.api(method, path, data, token="admin-token")
 
-    admin(
-        "POST",
-        "plugins",
-        {
-            "id": "office",
-            "package": "internal-tools",
-            "version": "1.0.0",
-            "enabled": True,
-        },
-    )
-    admin(
-        "PATCH",
-        "settings/office",
-        {
-            "base_url": origin,
-            "catalog_service": "oi-catalog",
-            "catalog_credential_ref": "dir",
-            "consumer_credential_ref": "work",
-            "refresh_interval_secs": 6,
-            "service_credentials": {"oi-admin": "mgr", "oi-catalog": "dir"},
-        },
-    )
-    admin("POST", "plugins/office/refresh", {})
+    admin("POST", "agents", {"id": "reader"})
 
-    def agent(name, svc):
-        group = "office." + svc
-        admin(
-            "POST",
-            "agents",
-            {
-                "id": name,
-                "tools": []
-                if cli.browser and name == "reader"
-                else [{"toolset": group}],
-                "grants": {"operations": ["context.preview"]}
-                if cli.browser and name == "reader"
-                else {"toolsets": [group]},
-                "model": "test",
-            },
-        )
-        return app.api("POST", "sessions", {"agent_id": name})["id"]
+    def available():
+        rows = admin("GET", "agents/reader/capabilities?all=true")
+        selected = {r["app"]: r for r in rows if not r["management"] and r["app"] in ("workspace", "computer-use")}
+        return selected if len(selected) == 2 else None
 
-    author, reader = agent("author", "oi-admin"), agent("reader", "workbench")
+    choices = eventually(available)
+    workspace = choices["workspace"]
+    assert not any(t["source"] == "oi" for t in app.api("GET", "agents/reader/tools"))
+    selection = [{"ref": row["ref"]} for row in choices.values()]
+    admin("PATCH", "agents/reader", {"allowed_selection": selection, "default_selection": selection})
+    reader = app.api("POST", "sessions", {"agent_id": "reader"})["id"]
     trace = {}
 
     def invoke(sid, name, args):
-        svc = "oi-admin" if sid == author else "workbench"
-        model.choice = (svc + "_" + name, args)
+        model.choice = (name, args)
         rid = app.send(sid, "Call " + name)["run_id"]
-        r = app.wait(rid, timeout=30)
-        assert r["status"] == "completed", (
-            r["status"],
-            r.get("error"),
-            r.get("stop_reason"),
-        )
-        calls = app.api("GET", "runs/" + rid + "/tool-calls")
-        c = next((c for c in calls if c["tool_id"].endswith("." + name)), None)
-        assert c and c["status"] == "completed", (
-            name,
-            model.offered,
-            [(i["tool_id"], i["status"], i.get("error")) for i in calls],
-        )
-        assert {"search_tools", "code_exec"} <= set(model.offered)
-        assert model.choice[0] not in model.offered and name not in model.offered
-        assert any(c["tool_id"] == "search_tools" for c in calls)
-        assert c["oi_call_id"].startswith("call_") and c["binding_revision"], name
-        assert c["binding"]["service"] in ("oi-admin", "workbench"), c["binding"]
-        trace.update(run=rid, call=c["id"], oi=c["oi_call_id"])
-        return c["result"]
+        run = app.wait(rid)
+        assert run["status"] == "completed", run.get("error")
+        calls = app.api("GET", f"runs/{rid}/tool-calls")
+        call, = [c for c in calls if c.get("oi_call_id") and (c.get("binding") or {}).get("member") not in (None, "execute")]
+        assert call["status"] == "completed" and call["binding_revision"], call.get("error")
+        if name == capture_name:
+            assert name not in model.offered
+            assert {"code_exec", "search_tools"} <= {c["tool_id"] for c in calls}
+            assert call["binding"]["instance_ref"] == choices["computer-use"]["instance_ref"]
+        else:
+            assert name in model.offered and call["binding"]["instance_ref"] == workspace["instance_ref"]
+        trace.update(run=rid, call=call["id"], oi=call["oi_call_id"])
+        return call["result"]
 
     def data(result):
         if "structuredContent" in result:
@@ -418,37 +306,7 @@ def run(cli, folder, stack):
             return json.loads(result["content"][0]["text"])
         return result
 
-    assert "host-a" in json.dumps(invoke(author, "list_hosts", {}))
-    assert "skills" in json.dumps(invoke(author, "list_apps", {"host_id": "host-a"}))
-    assert "read_skill" in json.dumps(
-        invoke(author, "list_actions", {"host_id": "host-a", "app": "skills"})
-    )
-    old = data(invoke(author, "get_service", {"id": "workbench"}))
-    assert old["id"] == "workbench" and {a["name"] for a in old["actions"]} == {
-        "capture_a",
-        "view_on_a",
-    }
-    updated = {k: old[k] for k in ("actions", "access", "publish")}
-    updated["actions"] = old["actions"] + skill_actions
-    invoke(
-        author,
-        "apply_service",
-        {
-            "id": "workbench",
-            "service": updated,
-        },
-    )
-    # The user shouldn't need an explicit refresh when OI changes the Service.
-    eventually(
-        lambda: any(
-            t["id"] == "office.workbench.list_skills"
-            for t in admin("GET", "catalog/tools")
-        ),
-        timeout=50,
-    )
-    if cli.browser:
-        assert not any(t["source"] == "oi" for t in app.api("GET", "agents/reader/tools"))
-        browser("bind")
+    capture_name = next(a["model_name"] for a in choices["computer-use"]["actions"] if a["id"] == "screenshot")
     original = data(invoke(reader, "list_skills", {}))["items"]
     rows = data(invoke(reader, "list_skills", {"product": "codex"}))["items"]
     assert len(original) == 4 and len(rows) == 2
@@ -458,17 +316,15 @@ def run(cli, folder, stack):
         invoke(reader, "read_skill", {"ref": ref, "resource": "details.txt"})
     )
     if cli.live_text:
-        skill_tools = [
-            "office.workbench." + name for name in ("list_skills", "read_skill")
-        ]
+        skill_tools = ["list_skills", "read_skill"]
+        scope = [{"ref": workspace["ref"], "actions": skill_tools}]
         admin(
             "POST",
             "agents",
             {
                 "id": "live-reader",
                 "model": "live",
-                "tools": [{"toolset": "office.workbench"}],
-                "grants": {"tools": skill_tools},
+                "allowed_selection": scope, "default_selection": scope,
             },
         )
         sid = app.api("POST", "sessions", {"agent_id": "live-reader"})["id"]
@@ -483,18 +339,18 @@ def run(cli, folder, stack):
             and "E2E-project-codex" in completed["output"]
         ), (completed["status"], completed.get("error"), completed.get("output"))
         calls = app.api("GET", "runs/" + rid + "/tool-calls")
-        assert {c["tool_id"] for c in calls if c.get("oi_call_id")} == set(skill_tools)
+        assert {c["binding"]["member"] for c in calls if c.get("oi_call_id")} == set(skill_tools)
         recorded = app.api("GET", "runs/" + rid + "/model-calls")
         assert all(c["model"] == "live" for c in recorded)
         assert all(
             not any(
-                k["function"]["name"] in {"capture_a", "view_on_a"} for k in c["tools"]
+                k["function"]["name"] in {capture_name, "view_image"} for k in c["tools"]
             )
             for c in recorded
         )
-    capture = data(invoke(reader, "capture_a", {}))
+    capture = data(invoke(reader, capture_name, {}))
     model.images = []
-    image = invoke(reader, "view_on_a", {"path": capture["path"]})
+    image = invoke(reader, "view_image", {"path": capture["path"]})
     part = next(p for p in image["content"] if p["type"] == "image")
     assert model.images == [base64.b64decode(part["data"], validate=True)]
     capture_path = exchange / capture["path"]
@@ -507,14 +363,15 @@ def run(cli, folder, stack):
     image_trace = trace.copy()
     if cli.browser:
         browser(
-            "trace",
+            LOOM_BROWSER_INSTANCE=workspace["instance"],
+            LOOM_BROWSER_WORKSPACE=workspace["instance_ref"],
             LOOM_BROWSER_TRACE_RUN=trace["run"],
             LOOM_BROWSER_TRACE_CALL=trace["call"],
             LOOM_BROWSER_OI_CALL=trace["oi"],
         )
-    invoke(author, "delete_service", {"id": "workbench"})
-    admin("POST", "plugins/office/refresh", {})
-    assert not any(t["source"] == "oi" for t in app.api("GET", "agents/reader/tools"))
+    admin("PATCH", "agents/reader", {"allowed_selection": [], "default_selection": []})
+    preview = app.api("POST", "agents/reader/tools/preview", {"session_id": reader})
+    assert not any(t["source"] == "oi" for t in preview)
     assert (
         app.api("GET", "tool-calls/" + image_trace["call"])["oi_call_id"]
         == image_trace["oi"]
@@ -522,7 +379,7 @@ def run(cli, folder, stack):
     print(
         json.dumps(
             {
-                "service": "workbench",
+                "instance_ref": workspace["instance_ref"],
                 "skill_roots": len(original),
                 "codex_roots": len(rows),
                 "capture_size": (exchange / capture["path"]).stat().st_size,
@@ -548,13 +405,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--browser",
         action="store_true",
-        help="exercise WebUI binding and trace through Playwright",
+        help="exercise WebUI trace through Playwright",
     )
-    for name in ("ois", "oic", "management", "skills", "capture", "filesystem"):
+    for name in ("ois", "oic", "code-mode", "skills", "capture", "filesystem"):
         parser.add_argument(
             "--" + name, required=True, type=lambda p: Path(p).resolve(strict=True)
         )
     args = parser.parse_args()
+    if not os.environ.get("LOOM_TEST_REDIS_URL"):
+        parser.error("Set LOOM_TEST_REDIS_URL to an isolated Redis instance")
     if args.live_text and not os.environ.get("DEEPSEEK_API_KEY"):
         parser.error("--live-text requires DEEPSEEK_API_KEY")
     with (

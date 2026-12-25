@@ -80,7 +80,6 @@ pub struct Config {
     pub note_threshold: usize,
     pub note_budget: usize,
     pub notification_targets: Vec<String>,
-    pub workspace_service: Option<String>,
 }
 
 pub enum EventBusConfig {
@@ -191,18 +190,6 @@ impl Config {
         {
             bail!("configured default model is not available")
         }
-        let workspace_service = env::var("LOOM_WORKSPACE_SERVICE")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
-        if workspace_service.as_ref().is_some_and(|value| {
-            value.len() > 64
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        }) {
-            bail!("LOOM_WORKSPACE_SERVICE must be a Service id")
-        }
         Ok(Self {
             home,
             bind,
@@ -229,7 +216,6 @@ impl Config {
             note_threshold: number("LOOM_NOTE_THRESHOLD", 8192)?,
             note_budget: number("LOOM_NOTE_READ_BUDGET", 65536)?,
             notification_targets: serde_json::from_str(&value("LOOM_NOTIFICATION_TARGETS", "[]"))?,
-            workspace_service,
         })
     }
 }

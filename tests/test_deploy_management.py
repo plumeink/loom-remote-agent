@@ -38,7 +38,8 @@ class DeploymentManagement(unittest.TestCase):
 
     def test_no_implicit_grant(self):
         config = self.init()
-        self.assertEqual(set(config["services"]), {"code-mode"})
+        self.assertEqual([g["app"] for g in config["instance_grants"]], ["code-mode"])
+        self.assertNotIn("services", config)
         self.assertEqual(self.entries(), [])
         self.assertIn("redis_url_env", config["core"]["peers"]["ra-main"])
         with self.assertRaises(ValueError):
@@ -61,19 +62,14 @@ class DeploymentManagement(unittest.TestCase):
         entries = self.entries()
         self.assertEqual(len(entries), len(POLICY["actions"]) + 3)
         for item in entries:
-            service = config["services"][item["service"]]
-            self.assertIn(
-                {"name": item["action"], "source": item["expected_source"]},
-                service["actions"],
-            )
-            self.assertEqual(
-                item["principal"],
-                "consumer:"
-                + item["service"]
-                + ":"
-                + service["access"]["credential_env"],
-            )
-            if item["service"] == "remote-agent":
+            source = item["expected_source"]
+            grant, = [g for g in config["instance_grants"]
+                      if (g["channel"], g["app"]) == (source["channel"], source["app"])]
+            self.assertEqual(item["action"], source["action"])
+            self.assertIn(item["action"], grant["actions"])
+            self.assertEqual(item["instance_ref"], deploy.local_ref(source["channel"], source["app"]))
+            self.assertEqual(item["principal"], "consumer:" + item["instance_ref"] + ":" + grant["access"]["credential_env"])
+            if source["app"] == "remote-agent":
                 self.assertIn(item["action"], POLICY["actions"])
                 self.assertEqual(item["caller_peer"], "ra-main")
                 for field in ("caller_agents", "fields", "agents"):
@@ -84,7 +80,7 @@ class DeploymentManagement(unittest.TestCase):
     def test_existing_ois_cannot_supply_a_missing_publication_policy(self):
         config = self.init()
         self.exports.unlink()
-        config["services"]["ra-home"] = {"access": {"credential_env": "OI_ACCESS"}}
+        config["instance_grants"].append({"app": "ra-home", "access": {"credential_env": "OI_ACCESS"}})
         self.ois.write_text(json.dumps(config))
         for flags in ({}, {"home": True}, {"management": POLICY}):
             with self.subTest(flags=flags):
@@ -110,7 +106,7 @@ class DeploymentManagement(unittest.TestCase):
 
     def test_inconsistent_ois_binding_is_rejected_without_rewriting_it(self):
         config = self.init(home=True)
-        config["services"]["ra-home"]["access"]["credential_env"] = "OI_ACCESS"
+        next(g for g in config["instance_grants"] if g["app"] == "ra-home")["access"]["credential_env"] = "OI_ACCESS"
         self.ois.write_text(json.dumps(config))
         with self.assertRaisesRegex(ValueError, "does not match ois/ois.yaml"):
             self.init()

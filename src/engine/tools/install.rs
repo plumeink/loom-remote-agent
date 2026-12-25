@@ -1,4 +1,4 @@
-//! Two-phase OIC installs. Only the verified management Service can propose a
+//! Two-phase OIC installs. Only the verified management instance can propose a
 //! plan. Model arguments reference the proposal but cannot supply grant data.
 use super::*;
 
@@ -42,7 +42,7 @@ pub(crate) fn receipt(tool: &Value, out: &mut Value, patch: &mut Value) {
         let packages = artifacts(data);
         patch["oi_install_plan"] = json!({"plan_id":data["plan_id"],"host":data["host"],"channel":data["channel"],
             "instance":tool["instance"],"settings_revision":tool["settings_revision"],
-            "toolset":tool["toolset"],"packages":packages,"instances":targets(data)});
+            "management_ref":tool["capability_ref"],"packages":packages,"instances":targets(data)});
     }
     if manager(tool, "install_app") {
         if out.pointer("/_meta/ra_install_ready") == Some(&Value::Bool(true)) {
@@ -61,21 +61,19 @@ pub(crate) fn receipt(tool: &Value, out: &mut Value, patch: &mut Value) {
 fn targets(data: &Value) -> Vec<Value> {
     objects(&data["instances"])
         .iter()
-        .map(|i| json!({"name":i["name"],"package":i["package"],"service":i["service"]}))
+        .map(|i| json!({"name":i["name"],"package":i["package"],"exports":i["exports"]}))
         .collect()
 }
 
 /// Returns whether to suspend the invocation for a single combined approval.
 pub(super) fn prepare(app: &App, w: &Work, tool: &Value, call: &Value) -> Result<bool> {
-    if tool["source"] != "oi" || tool["binding"]["workspace"].is_object() {
+    if tool["source"] != "oi" {
         return Ok(false);
     }
     let owner = s(&w.run, "owner")?;
     let session = app.db.get(owner, "session", s(&w.run, "session_id")?)?;
-    if (session["services"].is_array() || tool["binding"]["host_manager"] == true)
-        && !objects(&session["services"]).contains(&tool["toolset"])
-    {
-        bail!("Service is not selected in this Session")
+    if !selected_in_session(tool, &session) {
+        bail!("Action is not selected in this Session")
     }
     if !manager(tool, "install_app") {
         return Ok(false);
@@ -90,7 +88,7 @@ pub(super) fn prepare(app: &App, w: &Work, tool: &Value, call: &Value) -> Result
                 && matches_host(tool, p)
                 && p["instance"] == tool["instance"]
                 && p["settings_revision"] == tool["settings_revision"]
-                && p["toolset"] == tool["toolset"]
+                && p["management_ref"] == tool["capability_ref"]
         })
         .ok_or_else(|| anyhow!("Run plan_install on this Host in this Run before installing"))?;
     let review = app
@@ -165,10 +163,10 @@ pub(crate) async fn verify(app: &App, tool: &Value, review: &Value, data: &Value
         || json!(artifacts(data)) != review["packages"]
         || !objects(&data["instances"])
             .iter()
-            .any(|i| i["service"].is_object())
+            .any(|i| i["exports"].is_object())
         || objects(&data["instances"])
             .iter()
-            .any(|i| i["service"].is_object() && i["ready"] != true)
+            .any(|i| i["exports"].is_object() && i["ready"] != true)
     {
         return false;
     }
@@ -190,12 +188,12 @@ pub(crate) async fn verify(app: &App, tool: &Value, review: &Value, data: &Value
         }
         if expected
             .iter()
-            .filter(|i| i["service"].is_object())
+            .filter(|i| i["exports"].is_object())
             .all(|i| {
-                state["services"].as_array().is_some_and(|services| {
-                    services
-                        .iter()
-                        .any(|s| s["service"] == i["service"]["name"] && s["ready"] == true)
+                state["instances"].as_array().is_some_and(|instances| {
+                    instances.iter().any(|s| {
+                        s["instance_ref"] == i["exports"]["instance_ref"] && s["ready"] == true
+                    })
                 })
             })
         {

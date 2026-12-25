@@ -490,14 +490,14 @@
   }
 
   function selectedResources(w) {
-    return thread ? resources.selected(thread.session, w.services || [], w.projects) :
-      (w.draftResources || resources.defaults(w.agent, w.services || [], w.projects));
+    return thread ? resources.selected(thread.session) :
+      (w.draftResources || resources.defaults(w.agent));
   }
 
   function preview(w) {
     const path = 'agents/' + pathId(w.agent.id) + '/tools';
     const signal = w.controller.signal;
-    // Omission lets the server apply both defaults, even before discovery
+    // Omission lets the server apply defaults, even before discovery
     // finishes. Empty arrays are an explicit request to omit all resources.
     const body = thread ? {session_id:thread.session.id} : w.draftResources || {};
     return request(account, path + '/preview', {body, signal});
@@ -505,31 +505,57 @@
 
   async function readCatalog(identity, agent, signal) {
     const path = 'agents/' + pathId(agent.id);
-    const [projects, services] = await Promise.all([
-      request(identity, path + '/workspaces', {signal}),
-      request(identity, path + '/oi-services', {signal}),
-    ]);
-    return {projects, services};
+    const capabilities = await request(identity, path + '/capabilities', {signal});
+    return {capabilities};
   }
 
+  // Resolve the running directory on demand. A new selection or a catalog
+  // refresh does not retroactively alter tools already offered to the model.
+  const runDirectory = el('run-directory');
+  async function renderRunTools() {
+    const active = thread?.active;
+    const output = el('run-tools');
+    const current = () => thread?.active?.id === active?.id &&
+      thread?.active?.tool_directory_revision === active?.tool_directory_revision;
+    runDirectory.hidden = !active;
+    if (!active) runDirectory.open = false;
+    if (!active || !runDirectory.open) { output.replaceChildren(); return; }
+    output.textContent = '正在读取本轮工具…';
+    try {
+      const tools = await request(account, 'runs/' + pathId(active.id) + '/tools', {signal:thread.controller.signal});
+      if (!current()) return;
+      const rows = tools.map(tool => {
+        const source = tool.binding?.source;
+        const target = [tool.target, tool.binding?.instance, source?.channel, source?.app].filter(Boolean);
+        return element('div', '', [tool.model_name || tool.id, ...target].join(' · '));
+      });
+      output.replaceChildren(...rows);
+      if (!rows.length) output.textContent = '本轮尚无生效工具。';
+    } catch (error) {
+      if (current()) output.textContent = '本轮工具读取失败，重新展开可重试。';
+    }
+  }
+  runDirectory.addEventListener('toggle', renderRunTools);
+
   function renderProjectPicker(w) {
+    renderRunTools();
     const selected = selectedResources(w);
-    const {projects, services} = resources.indexCatalog({projects:w.projects || [], services:w.services || []});
-    const names = selected.workspaces.map(p => projects.get(resources.projectKey(p)))
-      .filter(Boolean).map(resources.projectLabel);
-    const serviceNames = selected.services.map(id => services.get(id)).filter(Boolean)
-      .map(s => s.name || s.service || s.id);
-    const missing = selected.workspaces.length + selected.services.length - names.length - serviceNames.length;
+    const rows = resources.byRef(w.capabilities || []);
+    const labels = selected.selection.map(item => rows.get(item.ref)).filter(Boolean).filter(row => row.ready);
+    const names = labels.map(resources.label);
+    const missing = w.capabilities && resources.missing(w, selected).length;
     const scope = thread?.active ? '下次运行' : thread ? '本会话' : '新会话';
-    const configured = selected.workspaces.length || selected.services.length;
-    const summary = [];
-    if (names.length) summary.push('工作区 ' + names.join('、'));
-    if (serviceNames.length) summary.push('服务 ' + serviceNames.join('、'));
-    if (missing) summary.push(missing + ' 项不可用');
+    const configured = selected.selection.length;
+    const summary = selected.selection.map(item => {
+      const row = rows.get(item.ref);
+      if (!row?.ready) return '原选择已不可用';
+      const count = item.actions ? ' · 指定 ' + item.actions.length + ' 项' : ' · 整项';
+      return (row.target || resources.label(row)) + count;
+    });
     el('workspace-picker').hidden = false;
-    let caption = scope + '未选工作区或服务';
-    if (configured) caption = names.length || serviceNames.length ? scope + '可用' : scope;
-    if (!w.projects) caption = w.catalogFailed ? '工作区与服务加载失败' : '正在读取工作区与服务…';
+    let caption = scope + '未选外部能力';
+    if (configured) caption = names.length ? scope + '已选' : scope;
+    if (!w.capabilities) caption = w.catalogFailed ? '能力目录加载失败' : '正在读取能力目录…';
     el('workspace-scope').textContent = caption;
     el('workspace-projects').hidden = !names.length;
     el('workspace-names').replaceChildren(names[0] || '');
@@ -540,15 +566,13 @@
         element('span', 'compact-count', '+' + (names.length - 1)),
         element('span', 'wide-count', names.length > 2 ? '+' + (names.length - 2) : ''));
     }
-    el('workspace-services').hidden = !serviceNames.length;
-    el('workspace-service-count').textContent = serviceNames.length + ' 个服务';
-    el('workspace-warning').hidden = !w.projects || !missing;
+    el('workspace-warning').hidden = !w.capabilities || !missing;
     el('workspace-warning').textContent = missing + ' 项不可用';
-    const action = w.projects ? (configured ? '更改' : '选择') : (w.catalogFailed ? '重试' : '');
+    const action = w.capabilities ? (configured ? '更改' : '选择') : (w.catalogFailed ? '重试' : '');
     el('workspace-action').textContent = action;
-    projectPicker.title = w.projects ? summary.join(' · ') : '';
-    projectPicker.setAttribute('aria-label', w.projects ?
-      [action + scope + '的工作区与服务', projectPicker.title].filter(Boolean).join('，') : caption + action);
+    projectPicker.title = w.capabilities ? summary.join(' · ') : '';
+    projectPicker.setAttribute('aria-label', w.capabilities ?
+      [action + scope + '的外部能力', projectPicker.title].filter(Boolean).join('，') : caption + action);
   }
 
   async function loadProjects(w) {
@@ -562,7 +586,7 @@
       if (workspace === w && w.projectRequest === current) {
         w.catalogFailed = true;
         renderProjectPicker(w);
-        setStatus('无法读取工作区与服务。' + e.message, 'error');
+        setStatus('无法读取外部能力。' + e.message, 'error');
       }
     }
   }
@@ -584,12 +608,12 @@
     updateControls();
     try {
       const saved = await request(account, 'sessions/' + pathId(t.session.id), {
-        method:'PATCH', body:patch, signal:w.controller.signal
+        method:'PATCH', body:{...patch, expected_revision:t.session.revision}, signal:w.controller.signal
       });
-      for (const key of ['workspaces', 'workspace', 'services']) t.session[key] = saved[key];
+      Object.assign(t.session, saved);
       if (thread === t) {
         loadHints(w);
-        setStatus('工作区与服务已更新，从下一次运行生效。');
+        setStatus('外部能力已更新，从下一次运行生效。');
       }
     } catch (e) {
       if (thread === t) setStatus('未能调整会话工具。' + e.message, 'error');
@@ -665,8 +689,9 @@
         }
         if (tool.source !== 'oi' || !tool.binding?.source) continue;
         const name = tool.model_name || tool.binding.member;
-        const usage = tool.direct ? '请用 ' + name :
-          '请通过 search_tools 查找 ' + name + '，再用 Code Mode 调用它，';
+        const route = tool.target ? '，指定 target="' + tool.target + '"' : '';
+        const usage = (tool.direct ? '请用 ' + name :
+          '请通过 search_tools 查找 ' + name + '，再用 Code Mode 调用它') + route + '，';
         if (tool.binding.source.app === 'loom-oi' && tool.binding.source.action === 'list_hosts') {
           contributed.push([tool.id, '查看在线主机', usage + ' 查看我能访问的主机和在线状态。']);
         }
@@ -820,8 +845,8 @@
     try {
       let session;
       try {
-        // Omit both sets so the server applies the Agent's defaults at creation.
-        // An explicit draft, including two empty sets, always takes precedence.
+        // Omit selection so the server applies the Agent's defaults at creation.
+        // An explicit draft, including an empty list, always takes precedence.
         const body = {id, agent_id:w.agent.id};
         if (!inherit) Object.assign(body, selection);
         session = await request(identity, 'sessions', {body});
@@ -829,9 +854,9 @@
         if (e.status !== 409) throw e;
         session = await request(identity, 'sessions/' + pathId(id));
         if (session.agent_id !== w.agent.id) throw e;
-        if (!resources.equal(resources.selected(session, w.services || [], w.projects), selection)) {
+        if (!resources.equal(resources.selected(session), selection)) {
           w.newSessionId = null;
-          throw Error('上次创建的会话使用了不同的工作区或服务。请重新选择后再试。');
+          throw Error('上次创建的会话使用了不同的外部能力。请重新选择后再试。');
         }
       }
       if (w !== workspace) return;
@@ -972,30 +997,27 @@
       (!editing || (originalThread === thread && source === workspace)) &&
       (!sendFirstMessage || (source === workspace && !thread && el('desk-panel').hidden));
     let catalog, selected, preferred, poll, previous, catalogVersion = 0;
+    const viewState = {};
     const render = () => {
       resources.choices(sessionProject, catalog, selected, preferred, (next, missing) => {
         selected = next;
-        const stale = missing.workspaces.length || missing.services.length;
-        // A saved Session may keep its offline resources while changing the
-        // rest. A new binding, including a newly selected default, must resolve.
-        const invalid = !!stale && (!previous ||
-          missing.workspaces.some(p => !previous.workspaces.some(w => resources.projectKey(p) === resources.projectKey(w))) ||
-          missing.services.some(id => !previous.services.includes(id)));
+        const saved = resources.byRef(previous?.selection || []);
+        const invalid = missing.some(item => !resources.subset(item, saved.get(item.ref)));
         create.disabled = invalid;
         hint.classList.toggle('error', invalid);
         manage.hidden = !identity.identity.admin;
-        hint.textContent = invalid ? '有已选项目不可用，请移除或重新选择。' :
-          stale ? '有不可用的项目，可先保留。其他项目仍可正常使用。' :
-          catalog.projects.length || catalog.services.length ?
-            (previous ? '仅影响本会话，从下一次运行生效。' : '可多选，也可留空。之后可在输入框下方更改。') :
-            '暂无可用工作区或服务，可以直接对话。新项目上线后会自动同步。';
-      });
+        hint.textContent = invalid ? '有选择已失效，请移除后再保存。' :
+          missing.length ? '原选择中有不可用项，可保留或移除。' :
+          catalog.capabilities.length ? (previous ? '仅影响本会话，从下次运行生效。' :
+            '可多选，也可留空。之后可以在对话中调整。') :
+            '暂无可用能力，仍可直接对话。';
+      }, viewState);
     };
     async function load({automatic = false} = {}) {
       const version = ++catalogVersion;
       // Follow changed Agent defaults only while the new Session is untouched.
       // Existing Sessions and explicit draft selections keep their own choices.
-      const followDefaults = !draft && !(editing && originalThread) && (!selected || resources.equal(selected, preferred));
+      const followDefaults = !viewState.touched && !draft && !(editing && originalThread) && (!selected || resources.equal(selected, preferred));
       const keep = !followDefaults && selected;
       catalog = undefined;
       create.disabled = true;
@@ -1003,7 +1025,7 @@
       manage.hidden = retry.hidden = true;
       sessionProject.replaceChildren();
       hint.classList.remove('error');
-      hint.textContent = '正在读取可用工作区和服务…';
+      hint.textContent = '正在读取可用外部能力…';
       try {
         const [fresh, options] = await Promise.all([
           request(identity, 'agents/' + pathId(agent.id), {signal}), readCatalog(identity, agent, signal),
@@ -1011,14 +1033,14 @@
         if (!current() || version !== catalogVersion) return;
         catalog = options;
         el('new-session-agent').replaceChildren(agentAvatar(fresh), fresh.name || fresh.id);
-        preferred = resources.defaults(fresh, catalog.services, catalog.projects);
-        previous = editing && originalThread ? resources.selected(originalThread.session, catalog.services, catalog.projects) : undefined;
+        preferred = resources.defaults(fresh);
+        previous = editing && originalThread ? resources.selected(originalThread.session) : undefined;
         selected = keep || previous || draft || preferred;
         // Explicit creation offers the available workspaces before binding a
         // Session. Sending an existing draft never needs a second confirmation.
-        if (automatic && !showPicker && (sendFirstMessage || !catalog.projects.length)) {
-          const missing = resources.indexCatalog(catalog).missing(selected);
-          if (!missing.workspaces.length && !missing.services.length) {
+        if (automatic && !showPicker && (sendFirstMessage || !catalog.capabilities.length)) {
+          const missing = resources.missing(catalog, selected);
+          if (!missing.length) {
             return {selection:selected, inherit:!draft};
           }
         }
@@ -1042,7 +1064,7 @@
       } catch (e) {
         if (!current()) return;
         hint.classList.add('error');
-        hint.textContent = '无法读取 Agent 的工作区与服务。' + e.message;
+        hint.textContent = '无法读取 Agent 的外部能力。' + e.message;
       } finally {
         if (current()) access.disabled = false;
       }
@@ -1075,7 +1097,7 @@
         if (choice) return choice;
       }
       el('new-session-title').textContent = editing ?
-        (originalThread ? '本会话的工作区与服务' : '新会话的工作区与服务') : '新建会话';
+        (originalThread ? '本会话的外部能力' : '新会话的外部能力') : '新建会话';
       el('new-session-agent').replaceChildren(agentAvatar(agent), agent.name || agent.id);
       create.textContent = editing ? '保存' : !sendFirstMessage ? '创建' : prompt.value.trim() ? '创建并发送' : '创建并运行';
       sessionDialog.returnValue = '';
@@ -1090,7 +1112,7 @@
       if (sessionDialog.returnValue === 'manage' && !manage.hidden)
         desk.open('workspaces', undefined, {root:true, agentId:agent.id});
       if (sessionDialog.returnValue === 'create' && !create.disabled)
-        return {selection:selected, inherit:!editing && !draft && resources.equal(selected, preferred)};
+        return {selection:selected, inherit:!viewState.touched && !editing && !draft && resources.equal(selected, preferred)};
     } finally {
       // Refresh the visible names and availability even if the user cancelled.
       // Never apply unsaved checkbox changes to the conversation.
@@ -1222,7 +1244,7 @@
     }
     const group = t.work;
     const key = item.tool_call_id || item.event_id || String(group.entries.size);
-    const name = resources.toolLabel(item, workspace.projects);
+    const name = resources.toolLabel(item);
     group.entries.set(key,name);
     group.title.textContent = '调用了 ' + group.entries.size + ' 个工具';
     group.names.textContent = [...new Set(group.entries.values())].join('、');
@@ -1279,7 +1301,7 @@
       try {
         const call = await request(account, 'tool-calls/' + pathId(item.tool_call_id), {signal: t.controller.signal});
         if (t !== thread) return;
-        describe(resources.toolLabel(call, workspace.projects), call.status);
+        describe(resources.toolLabel(call), call.status);
         args.textContent = '调用参数\n' + JSON.stringify(call.arguments ?? {}, null, 2);
       } catch (e) {
         if (t === thread) args.textContent = '无法读取调用详情。' + e.message;
@@ -1458,7 +1480,7 @@
     if (t.question || current?.status === 'awaiting_approval') dot.classList.add('paused');
     const description = t.question ? '等待你的回答'
       : current?.status === 'awaiting_approval' ? '等待审批'
-      : current ? '正在调用 ' + resources.toolLabel(current, workspace.projects)
+      : current ? '正在调用 ' + resources.toolLabel(current, )
       : t.active.status === 'running' ? '正在处理' : (runLabels[t.active.status] || t.active.status).replace(/…$/, '');
     line.append(dot,element('span','',description));
     block.append(line);
@@ -1473,7 +1495,7 @@
       action('回答问题',()=>prompt.focus());
     } else if (pending.length) {
       for (const call of pending.filter(c=>c.status==='awaiting_approval')) {
-        action(call.install_review ? '查看安装审批 · '+call.install_review.host : '查看审批 · '+resources.toolLabel(call, workspace.projects),()=>desk.open('toolcall',call.id));
+        action(call.install_review ? '查看安装审批 · '+call.install_review.host : '查看审批 · '+resources.toolLabel(call),()=>desk.open('toolcall',call.id));
       }
     }
     if (current?.status !== 'awaiting_approval' && !t.question) action('查看运行',()=>desk.open('runs',t.active.id));
@@ -1589,7 +1611,7 @@
       const active = runs.filter(r => !terminal.has(r.status)).at(-1);
       const calls = active ? await request(identity, 'runs/' + pathId(active.id) + '/tool-calls', options) : [];
       if (thread !== t || writes !== t.writes) return;
-      const activityChanged = !!t.active !== !!active;
+      const activityChanged = t.active?.id !== active?.id || t.active?.tool_directory_revision !== active?.tool_directory_revision;
       t.active = active;
       if (activityChanged) renderProjectPicker(workspace);
       t.question = calls.find(c => c.tool_id === 'ask_user' && c.status === 'awaiting_input');

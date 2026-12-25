@@ -56,16 +56,18 @@ pub(in crate::engine) fn model_result(error: &Value) -> Value {
         return json!({"error":"tool failed"});
     };
     let message = error["message"].as_str().unwrap_or_default();
-    let code = if code == "PROGRAM_ERROR"
-        && message.starts_with("request failed: \"TOOL_NOT_IN_DIRECTORY\"")
-    {
-        "TOOL_NOT_IN_DIRECTORY"
+    let code = if code == "PROGRAM_ERROR" {
+        ["TOOL_NOT_IN_DIRECTORY", "TARGET_REQUIRED", "INVALID_TARGET"]
+            .into_iter()
+            .find(|c| message.starts_with(&format!("request failed: \"{c}\"")))
+            .unwrap_or(code)
     } else {
         code
     };
     let hint = match code {
+        "INVALID_TARGET"|"TARGET_REQUIRED"=>"Choose an exact target from the tool schema. Ask if the destination is unclear.".into(),
         "TOOL_NOT_IN_DIRECTORY" => {
-            "Tool unavailable in this directory. In Lua use tools.search('keyword') or tools.describe('name'). Call search_tools only at top level if offered. Check the Session's unselected_toolsets if needed.".into()
+            "Tool unavailable in this directory. In Lua use tools.search('keyword') or tools.describe('name'). Call search_tools only at top level if offered. Check the Session selection if needed.".into()
         }
         "INVALID_ARGUMENT" | "INVALID_ARGUMENTS" => range(message).unwrap_or_else(|| {
             "Check parameter names, types and limits against the tool schema.".into()
@@ -140,7 +142,7 @@ mod tests {
                 out["error"]["message"]
                     .as_str()
                     .unwrap()
-                    .contains("unselected_toolsets")
+                    .contains("Session selection")
             );
             assert!(!out.to_string().contains("secret"));
         }
@@ -148,7 +150,7 @@ mod tests {
             &json!({"code":"PROGRAM_ERROR","message":"request failed: \"FORBIDDEN\""}),
         );
         assert!(denied.to_string().contains("FORBIDDEN"));
-        assert!(!denied.to_string().contains("unselected_toolsets"));
+        assert!(!denied.to_string().contains("Session selection"));
     }
 
     #[test]

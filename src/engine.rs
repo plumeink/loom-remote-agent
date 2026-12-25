@@ -12,9 +12,10 @@ mod discovery;
 mod model_request;
 #[cfg(test)]
 mod recovery_tests;
+mod routing;
 mod tools;
 pub(crate) use tools::install;
-pub(crate) use tools::model_name;
+pub(crate) use tools::{model_name, wire_name};
 
 /// Chat Completions providers accept images on user messages. Keep each native
 /// tool receipt paired with its assistant request and attach the image evidence
@@ -424,24 +425,20 @@ fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Valu
     let mut tools = Vec::new();
     let mut members = Vec::new();
     let progressive = discovery::progressive_hosts(catalog);
-    for tool in catalog {
-        if !discovery::shown(tool, visible, progressive) {
-            continue;
-        }
+    for group in routing::groups(
+        catalog
+            .iter()
+            .filter(|t| discovery::shown(t, visible, progressive)),
+    ) {
+        let tool = group.first();
         if tool["direct"] == true {
-            if let Some(id) = tool["id"].as_str() {
-                let name = tools::model_name(tool, id);
-                tools.push(function(
-                    &name,
-                    tool["description"].as_str().unwrap_or(""),
-                    tool["input_schema"].clone(),
-                ));
-                if tool["source"] != "oi" && !crate::catalog::Catalog::direct_only(tool) {
-                    members.push(json!({"id":id,"native":name}));
-                }
-            }
+            tools.push(function(
+                &group.name,
+                tool["description"].as_str().unwrap_or(""),
+                group.parameters(),
+            ));
         } else if tool["source"] != "oi" {
-            members.push(json!({"id":tool["id"],"description":tool["description"],"parameters":tool["input_schema"]}));
+            members.push(json!({"name":group.name,"description":tool["description"],"parameters":group.parameters()}));
         }
     }
     let discoverable = discovery::refreshable(catalog);
@@ -454,7 +451,7 @@ fn projected_schemas(catalog: &[Value], goal: bool, visible: &Value) -> Vec<Valu
         tools.push(discovery::refresh_schema());
     }
     if !catalog.is_empty() {
-        let mut description = "Run Lua. Inspect delegated tools with tools.search('keyword') or tools.describe('name'). Call by exact ID or name (ID wins): return tools.call('name', {key='value'}). Batch 1-16 calls in one array: return tools.parallel({{id='a',args={}}, {id='b',args={}}}). Check ordered results for errors. Guard optional fields with type(v)=='string' or type(v)=='table' before use. No pcall or JSON library.".to_owned();
+        let mut description = "Run Lua. Inspect delegated tools with tools.search('keyword') or tools.describe('name'). Use the exact name and copy target from its schema when required. return tools.call('name', {key='value'}). Batch 1-16 calls in one array: return tools.parallel({{id='a',args={}}, {id='b',args={}}}). Check ordered results for errors. Guard optional fields with type(v)=='string' or type(v)=='table' before use. No pcall or JSON library.".to_owned();
         if catalog.iter().any(|t| t["source"] == "oi") {
             description.push_str(" Return only needed fields of r.structuredContent. For large text pass r.note_ref unchanged to read_note with grep if authorized.");
         }
@@ -496,9 +493,9 @@ fn lua_guidance_matches_the_advertised_call_boundary() {
         assert!(
             functions
                 .iter()
-                .any(|t| t["function"]["name"] == "device_uapps")
+                .any(|t| t["function"]["name"] == "device_apps")
         );
-        assert!(!desc.contains("device_apps") && !desc.contains("device_uapps"));
+        assert!(!desc.contains("device_apps"));
         assert!(desc.contains("read_note") && desc.contains("tools.describe"));
         assert!(desc.contains("tools.search") && desc.contains("type(v)"));
         assert_eq!(desc.contains("search_tools"), discovery);
@@ -615,7 +612,12 @@ fn sections_for(
     );
     if let Some(section) = discovery::workspace_hint(directory) {
         sections.push(section);
-    } else if workspace["workspace_ref"].is_string() {
+    }
+    if workspace["workspace_ref"].is_string()
+        && !directory
+            .iter()
+            .any(|t| t["binding"]["workspace"].is_object())
+    {
         sections.push("The selected workspace is unavailable for this run. Only tasks requiring it are affected.".to_owned());
     }
     Ok(sections)
@@ -810,7 +812,8 @@ async fn step(app: &App, w: &Work) -> Result<()> {
             (tools, reason)
         }
     };
-    let prompt_directory = baseline.as_deref().unwrap_or(&directory);
+    // The current selection, schemas and target directory must advance together.
+    let prompt_directory = &directory;
     let boundary;
     let w = if !progress
         && prompt_directory.iter().any(|t| {
@@ -844,7 +847,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     } else if branch {
         projected_schemas(&directory, false, &Value::Null)
             .into_iter()
-            .filter(|t| t["function"]["name"] == "sessions_dhistory")
+            .filter(|t| t["function"]["name"] == "sessions_history")
             .collect()
     } else {
         // A nominated tool is visible for this request only. Only an actual
@@ -1289,7 +1292,7 @@ async fn step(app: &App, w: &Work) -> Result<()> {
     if branch
         && requests
             .iter()
-            .any(|req| !inspect || req["function"]["name"] != "sessions_dhistory")
+            .any(|req| !inspect || req["function"]["name"] != "sessions_history")
     {
         bail!("scope_denied: read-only context cannot execute this tool");
     }

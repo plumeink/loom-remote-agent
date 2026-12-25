@@ -126,30 +126,12 @@ pub(crate) async fn handle(
     } = site(app, who, agent).await?;
     match (method, rest) {
         ("GET", [host]) => {
-            let projects = app
+            if let Some(workspace) = app
                 .catalog
-                .workspaces_for(&who.owner, false, agent, false)
-                .map_err(catalog_err)?;
-            for w in projects.as_array().into_iter().flatten() {
-                if w["instance"] == connection && w["host"] == *host {
-                    let selection =
-                        json!({"instance":connection,"workspace_ref":w["workspace_ref"]});
-                    let tools = app
-                        .catalog
-                        .tools_for_workspace(&who.owner, false, agent, &selection)
-                        .map_err(catalog_err)?;
-                    if tools.as_array().is_some_and(|tools| {
-                        tools.iter().any(|tool| {
-                            let managed = &tool["binding"]["managed"];
-                            tool["instance"] == connection
-                                && managed["host"] == *host
-                                && managed["enrollment_subject"] == subject
-                                && managed["workspace_ref"] == w["workspace_ref"]
-                        })
-                    }) {
-                        return Ok(json!({"state":"ready","workspace":w}));
-                    }
-                }
+                .joined_workspace(&who.owner, agent, &connection, host, &subject)
+                .map_err(catalog_err)?
+            {
+                return Ok(json!({"state":"ready","workspace":workspace}));
             }
             Ok(json!({"state":"waiting"}))
         }

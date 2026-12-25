@@ -1,19 +1,15 @@
 apiVersion: loom/v1alpha1
 kind: PluginPackage
 id: internal-tools
-version: "1.0.0"
+version: "2.0.0"
 entrypoint: plugin.lua
-description: Discover OI Services and expose their published actions as direct tools.
+description: Discover authorized OI app instances and their operations.
 settings_schema:
   type: object
   additionalProperties: false
-  required: [base_url, catalog_service, catalog_credential_ref]
+  required: [base_url, transport, ois_instance_id]
   properties:
     base_url: {type: string, minLength: 1}
-    catalog_service: {type: string, minLength: 1}
-    catalog_credential_ref: {type: string, minLength: 1}
-    consumer_credential_ref: {type: string, minLength: 1}
-    service_credentials:
-      type: object
-      additionalProperties: {type: string, minLength: 1}
+    transport: {const: oi-http}
+    ois_instance_id: {type: string, minLength: 1}
     refresh_interval_secs: {type: integer, minimum: 1, maximum: 86400}

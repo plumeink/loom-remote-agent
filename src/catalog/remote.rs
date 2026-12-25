@@ -34,7 +34,7 @@ impl Catalog {
         let owner = string(entry, "owner")?;
         let fields: Vec<_> = array(&entry["fields"]).filter_map(Value::as_str).collect();
         let apply = |agent: &Value, patch: &Value, restoring: bool| {
-            // Setting a model through a Service requires both the target's
+            // Setting a model through OI requires both the target's
             // current allowance and the publisher's explicit delegation.
             if let Some(model) = patch.get("model").filter(|m| !m.is_null()) {
                 let ids = model
@@ -48,7 +48,7 @@ impl Catalog {
             }
             self.limited_patch(agent, patch, &fields, restoring)
         };
-        let audit = json!({"source":action,"request_id":request_id,"actor":actor,"principal":entry["principal"],"service":entry["service"]});
+        let audit = json!({"source":action,"request_id":request_id,"actor":actor,"principal":entry["principal"],"instance_ref":entry["instance_ref"]});
         let allowed = |a: &Value| {
             a["owner"] == owner
                 && a["id"]
@@ -76,20 +76,14 @@ impl Catalog {
                 }
                 let spec = &args["spec"];
                 let key = format!("agent-{}", uuid::Uuid::new_v4().simple());
-                // An unscoped new instance has no inherited host or service access.
+                // An unscoped new instance has no inherited host or app access.
                 let mut a = management::normalized(
                     json!({"kind":"Agent","id":key,"owner":owner,"name":name,
-                    "tools":[{"toolset":"loom.daily"},{"toolset":"loom.self"}],"workspace_policy":"none",
-                    "default_workspaces":[],"default_services":[],"grants":{},"template":{"id":"standard","source":"loom","version":"1"}}),
+                    "tools":[{"toolset":"loom.daily"},{"toolset":"loom.self"}],"allowed_selection":[],"default_selection":[],"grants":{},"template":{"id":"standard","source":"loom","version":"1"}}),
                 )?;
                 // Delegation is fixed by the publisher, never supplied in the Action body.
                 if let Some(policy) = entry.get("delegate") {
-                    for field in [
-                        "grants",
-                        "allowed_workspaces",
-                        "workspace_policy",
-                        "self_management",
-                    ] {
+                    for field in ["grants", "allowed_selection", "self_management"] {
                         if let Some(value) = policy.get(field) {
                             a[field] = value.clone();
                         }
@@ -230,15 +224,15 @@ impl Catalog {
                     Err(value) => value.into_inner(),
                 };
                 page(
-                models
-                    .iter()
-                    .filter(|m| includes(&entry["models"], m))
-                    .map(|m| json!({"id":m}))
-                    .collect(),
-                args,
+                    models
+                        .iter()
+                        .filter(|m| includes(&entry["models"], m))
+                        .map(|m| json!({"id":m}))
+                        .collect(),
+                    args,
                 )
             }
-            "list_tools" | "list_toolsets" | "list_workspaces" | "list_services" => {
+            "list_tools" | "list_toolsets" | "list_workspaces" | "list_capabilities" => {
                 if let Some(key) = args["agent_id"].as_str() {
                     check_scope(entry, "agents", key)?;
                 }
@@ -251,7 +245,7 @@ impl Catalog {
                     let key = string(a, "id")?;
                     let data = match action {
                         "list_workspaces" => self.workspaces_for(owner, false, key, false)?,
-                        "list_services" => self.services_for(owner, false, key)?,
+                        "list_capabilities" => self.capabilities_for(owner, false, key, false)?,
                         _ => {
                             let mut options = self.tool_options(owner, false, key)?;
                             if action == "list_tools" {

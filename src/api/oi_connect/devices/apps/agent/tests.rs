@@ -12,7 +12,7 @@ fn signed_plan() -> Value {
 #[test]
 fn agent_requests_are_limited_to_the_enrolled_registry_and_signed_install() {
     let preview = json!({"source":"app/lab/editor", "version":"1.0.0", "sha256":"a".repeat(64),
-        "instance":{"name":"notes"}, "publish":true});
+        "instance":{"name":"notes"}});
     let install = json!({"plan_id":signed_plan()});
     let search = json!({"keyword":"", "limit":100, "cursor":"next"});
     for (action, args) in [
@@ -90,15 +90,15 @@ fn agent_inventory_cannot_supply_a_management_command_or_use_another_host() {
 fn agent_receipts_pin_the_host_and_plan_without_exposing_private_settings() {
     let plan = signed_plan();
     let receipt = json!({"host":"desk","channel":"desk","plan_id":"a".repeat(64),"installed":true,
-        "instances":[{"instance_id":"notes","device_service":true,"ready":true,
-            "service":{"name":"editor-service","actions":["read"],"secret":"private"},
+        "instances":[{"instance_id":"notes","device_app":true,"ready":true,
+            "exports":{"instance_ref":"inst-notes","actions":["read"],"secret":"private"},
             "config":{"secret":"private"}}], "token":"private"});
     let body = json!({"plan_id":plan});
     let out =
         agent_result("desk", "install_app", &body, &receipt).unwrap_or_else(|e| panic!("{}", e.1));
     assert_eq!(out["plan_id"], plan);
-    assert_eq!(out["instances"][0]["service"]["actions"], json!(["read"]));
-    assert_eq!(out["instances"][0]["device_service"], true);
+    assert_eq!(out["instances"][0]["exports"]["actions"], json!(["read"]));
+    assert_eq!(out["instances"][0]["device_app"], true);
     assert!(!out.to_string().contains("private"));
     for (k, v) in [
         ("host", "other"),

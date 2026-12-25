@@ -173,8 +173,7 @@ impl Catalog {
     pub(super) async fn peer<'a>(&'a self, c: &'a Value) -> R<Peer<'a>> {
         if !cfg!(all(debug_assertions, feature = "legacy-fixtures")) {
             return Err(
-                "Direct MCP connections are retired. Publish the actions through an OIS Service."
-                    .into(),
+                "Direct MCP connections are retired. Register the App instance with OIS.".into(),
             );
         }
         let version = c["protocol_version"]
@@ -217,15 +216,14 @@ impl Catalog {
             }
             Ok(())
         };
-        if oi && tool["binding"]["transport"] == "http" {
+        if oi {
+            if tool["binding"]["transport"] != "http" {
+                return Err("invalid: unsupported OI transport".into());
+            }
             return self.oi_http_call(tool, args, tracking, reauthorize).await;
         }
-        let c = if oi {
-            self.oi_connection(tool)?
-        } else {
-            self.get("connection", string(tool, "connection_key")?)?
-        };
-        if !oi && c["revision"] != tool["connection_revision"] {
+        let c = self.get("connection", string(tool, "connection_key")?)?;
+        if c["revision"] != tool["connection_revision"] {
             return Err("conflict: MCP connection changed".into());
         }
         let mut peer = self.peer(&c).await?;
@@ -233,9 +231,6 @@ impl Catalog {
         let mut req = json!({"name":tool["local_id"],"arguments":args});
         if tool["effectful"] == true {
             req["_meta"] = json!({"loom.tool_call_id":string(tracking,"tool_call_id")?,"loom.idempotency_key":string(tracking,"idempotency_key")?});
-        }
-        if oi {
-            req["_meta"]["loom.expected_source"] = tool["binding"]["source"].clone();
         }
         let result = peer.message("tools/call", req, true).await.map_err(|e| {
             if e.starts_with("MCP transport:")
@@ -250,7 +245,7 @@ impl Catalog {
         if !result["content"].is_array() {
             return Err("invalid: MCP content".into());
         }
-        if result["isError"] == true && !oi {
+        if result["isError"] == true {
             return Err(format!("MCP tool error: {}", result["content"]));
         }
         Ok(result)

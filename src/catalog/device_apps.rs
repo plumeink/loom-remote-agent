@@ -1,6 +1,6 @@
 //! A device operator's grant is not an Agent grant. An administrator can
 //! delegate installation from one approved publisher per enrolled device.
-//! This is a ceiling, not a permanent grant over any OI Service or executor.
+//! This is a ceiling, not a permanent grant over any OI instance or executor.
 use super::*;
 
 pub(super) const NAME: &str = "device_apps";
@@ -77,7 +77,7 @@ impl Catalog {
         Ok((key, agent))
     }
 
-    pub(crate) fn device_service_id(&self, connection: &str, name: &str) -> R<String> {
+    pub(crate) fn device_toolset_id(&self, connection: &str, name: &str) -> R<String> {
         Ok(resources::scoped(id(connection)?, id(name)?))
     }
 }

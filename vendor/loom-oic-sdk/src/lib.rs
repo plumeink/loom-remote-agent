@@ -12,7 +12,7 @@ pub struct Source {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Publication {
-    pub service: String,
+    pub instance_ref: String,
     pub action: String,
     pub expected_source: Source,
 }
@@ -20,7 +20,7 @@ impl Publication {
     pub fn parse(body: &Value) -> Result<Self> {
         let p: Self = serde_json::from_value(body.clone())?;
         for part in [
-            &p.service,
+            &p.instance_ref,
             &p.action,
             &p.expected_source.app,
             &p.expected_source.channel,
@@ -35,7 +35,7 @@ impl Publication {
         format!("channel:{}", self.expected_source.channel)
     }
     pub fn matches(&self, body: &Value) -> bool {
-        self.service == body["service"]
+        self.instance_ref == body["instance_ref"]
             && self.action == body["action"]
             && serde_json::from_value::<Source>(body["expected_source"].clone())
                 .is_ok_and(|s| s == self.expected_source)

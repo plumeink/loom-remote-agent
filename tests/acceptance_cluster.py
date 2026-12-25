@@ -187,7 +187,7 @@ class Cluster(unittest.TestCase):
 
         sequence = iter(
             [
-                tool("write_unote", {"description": "shared", "body": "on B"}),
+                tool("write_note", {"description": "shared", "body": "on B"}),
                 answer("one copy"),
             ]
         )

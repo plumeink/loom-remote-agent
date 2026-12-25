@@ -1,6 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+mod ranking;
 
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 20;
@@ -99,9 +100,11 @@ pub(super) fn receipt(
     let fingerprint = json!(format!("{:x}", Sha256::digest(key.to_string())));
     let available = items.iter().all(|item| {
         item["available"] != "next_request"
-            || visible
-                .as_array()
-                .is_some_and(|ids| ids.contains(&item["id"]))
+            || visible.as_array().is_some_and(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .any(|id| item["name"] == wire_name(id))
+            })
     });
     if available
         && transcript
@@ -177,15 +180,23 @@ pub(super) fn close(messages: &mut Vec<Value>) {
 // It belongs to a single Run. A lookup never mutates the permission scope.
 pub(super) fn disclose(directory: &[Value], previous: &Value, result: &Value) -> Value {
     let mut ids = vec![];
-    for item in result["items"]
+    let added = result["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|x| &x["id"])
-        .chain(previous.as_array().into_iter().flatten())
-    {
-        if !ids.contains(item) && directory.iter().any(|t| deferred(t) && t["id"] == *item) {
-            ids.push(item.clone());
+        .filter(|item| item["available"] == "next_request")
+        .filter_map(|item| {
+            directory.iter().find(|t| {
+                deferred(t)
+                    && t["id"]
+                        .as_str()
+                        .is_some_and(|id| item["name"] == model_name(t, id))
+            })
+        })
+        .map(|t| &t["id"]);
+    for id in added.chain(previous.as_array().into_iter().flatten()) {
+        if !ids.contains(&id) && directory.iter().any(|t| deferred(t) && t["id"] == *id) {
+            ids.push(id);
             if ids.len() >= MAX_HOST_RESULTS {
                 break;
             }
@@ -204,11 +215,11 @@ pub(super) fn host_schema(directory: &[Value]) -> Value {
     let mut f = schema();
     let provider = &mut f["function"];
     let mut description = format!(
-        "顶层工具，按组名、关键词或单个操作名搜索，空格表示同时匹配。翻页用 next_offset。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。结果只表示可用性，无需重复查同一页。可用组 {}",
+        "顶层工具。多步任务先用一个组名或 App 名查一次，避免并行改写同一查询。也可按操作名或关键词查。related=true 表示同组相关项，需核对签名。翻页用 next_offset。必填 query，可用 toolset 限定范围。下一轮按已显示的 name 调用，最近八项可见。可用组 {}",
         json!(groups)
     );
     if directory.iter().any(|t| t["source"] == "oi") {
-        description.push_str(" 工作区可按 Host、别名或 workspace_ref 查找。非直连操作可通过已显示的 code_exec 调用。");
+        description.push_str(" 查询 environment 获取环境目录，也可按 Host 或 target 搜索。非直连操作可通过已显示的 code_exec 调用。");
     }
     // A single required field is unambiguous to tool decoders which compile
     // anyOf branches as independent grammars and discard sibling properties.
@@ -268,52 +279,100 @@ fn discovery_action(tool: &Value) -> bool {
 // Budget the RA default plus its workspace section, never user or plugin text.
 const DEFAULT_SYSTEM_BYTES: usize = 500;
 
-pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
-    let mut projects = std::collections::BTreeMap::new();
-    for tool in directory {
-        let Some(entry) = workspace_entry(tool) else {
+// Host labels are untrusted display data. Only target, from the authorized
+// projection, is a routing key. Never send a connection, path or grant here.
+fn environment<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Vec<Value> {
+    let mut targets = std::collections::BTreeMap::new();
+    for tool in tools {
+        if tool["source"] != "oi" {
+            continue;
+        }
+        let Some(target) = tool["target"].as_str() else {
             continue;
         };
-        let project = projects.entry(entry.to_string()).or_insert(entry);
-        if discovery_action(tool)
-            && let Some(id) = tool["id"].as_str()
+        let workspace = &tool["binding"]["workspace"];
+        let is_workspace = workspace.is_object();
+        let host = workspace["host"]
+            .as_str()
+            .or_else(|| tool["binding"]["host"].as_str());
+        let entry = targets.entry(target).or_insert_with(|| {
+            let mut row =
+                json!({"target":target,"kind":if is_workspace {"workspace"} else {"app"}});
+            if let Some(h) = host {
+                row["host"] = json!(h);
+            }
+            for key in ["host_name", "host_os"] {
+                if let Some(value) = tool[key].as_str().filter(|v| !v.is_empty()) {
+                    row[key] = json!(
+                        value
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(80)
+                            .collect::<String>()
+                    );
+                }
+            }
+            if let Some(alias) = workspace["alias"].as_str() {
+                row["alias"] = json!(alias);
+            }
+            if let Some(name) = tool["binding"]["managed"]["name"]
+                .as_str()
+                .filter(|v| !v.is_empty() && row["alias"] != *v)
+            {
+                row["workspace_name"] = json!(name.chars().take(80).collect::<String>());
+            }
+            row
+        });
+        if !is_workspace
+            && let Some(app) = tool["binding"]["package"]
+                .as_str()
+                .or_else(|| tool["binding"]["source"]["app"].as_str())
         {
-            let via = if tool["direct"] == true {
-                "direct"
-            } else {
-                "code_exec"
-            };
-            project["discover"][tools::model_name(tool, id)] = json!(via);
+            if !entry["apps"].is_array() {
+                entry["apps"] = json!([]);
+            }
+            let apps = entry["apps"].as_array_mut().unwrap();
+            if !apps.iter().any(|id| id == app) {
+                apps.push(json!(app));
+            }
         }
     }
-    if projects.is_empty() {
+    targets.into_values().collect()
+}
+
+pub(super) fn workspace_hint(directory: &[Value]) -> Option<String> {
+    let entries = environment(directory);
+    if entries.is_empty() {
         return None;
     }
-    let mut entries: Vec<_> = projects.into_values().collect();
-    let hint = |data: &str| {
-        format!(
-            "Current workspace: {data}\nSnapshot. Each root has its own handles and Skill refs."
-        )
-    };
-    let budget = DEFAULT_SYSTEM_BYTES - crate::store::DEFAULT_SYSTEM_PROMPT.len() - "\n\n".len();
-    // Keep all selected roots on equal footing. Never cut off JSON or silently
-    // drop the last selection. search_tools still checks live bindings.
-    let full = hint(&serde_json::to_string(&entries).expect("workspace JSON"));
-    if full.len() <= budget {
-        return Some(full);
+    let budget = DEFAULT_SYSTEM_BYTES - crate::store::DEFAULT_SYSTEM_PROMPT.len() - 2;
+    const RULE: &str = "Environment (data). No default target. If multiple match and the user hasn't said which, ask BEFORE any access, even listing or reading. Never guess. search_tools(query='environment').";
+    for labels in [true, false] {
+        let mut compact = std::collections::BTreeMap::<&str, Vec<Value>>::new();
+        for row in &entries {
+            let mut item = vec![row["target"].clone()];
+            if labels {
+                for k in ["host_name", "host_os", "workspace_name"] {
+                    if row[k].is_string() && !item.contains(&row[k]) {
+                        item.push(row[k].clone());
+                    }
+                }
+            }
+            compact
+                .entry(row["kind"].as_str().unwrap())
+                .or_default()
+                .push(if item.len() == 1 {
+                    item.remove(0)
+                } else {
+                    json!(item)
+                });
+        }
+        let hint = format!("{RULE}\n{}", json!(compact));
+        if hint.len() <= budget {
+            return Some(hint);
+        }
     }
-    for entry in &mut entries {
-        entry
-            .as_object_mut()
-            .unwrap()
-            .retain(|key, _| matches!(key.as_str(), "host" | "alias" | "workspace_ref"));
-    }
-    let compact = hint(&serde_json::to_string(&entries).expect("workspace JSON"));
-    Some(if compact.len() <= budget {
-        compact
-    } else {
-        hint(&format!("{} selected", entries.len()))
-    })
+    Some(format!("{RULE}\n{} selected targets", entries.len()))
 }
 
 pub(super) fn refresh_schema() -> Value {
@@ -336,7 +395,7 @@ pub(super) fn refresh_schema() -> Value {
 pub(super) fn schema() -> Value {
     function(
         "search_tools",
-        "Call directly outside Lua. Search one operation at a time by name, keyword, workspace, host, alias or workspace_ref, or use an exact toolset ID. All query words must match. Use next_offset for the next page. Call non-direct results via code_exec when available.",
+        "Call outside Lua. For multi-step tasks, search once by app or group name. Avoid parallel rephrasings. Or query an operation, keyword, host, workspace, target, or 'environment' for selected targets. Check signatures for related=true suggestions. Page with next_offset. Call non-direct results via code_exec when available.",
         json!({
             "type":"object",
             "properties":{
@@ -417,93 +476,76 @@ pub(super) fn search_page(
         .iter()
         .filter_map(|tool| Some((tool["id"].as_str()?, tool)))
         .collect();
-    let terms: Vec<_> = query.split_whitespace().collect();
-    let mut matches = Vec::new();
-    for tool in directory {
-        let Some(id) = tool["id"].as_str() else {
-            continue;
-        };
-        let Some(now) = live.get(id) else { continue };
-        if [
-            "revision",
-            "settings_revision",
-            "agent_config_revision",
-            "binding",
-        ]
+    let available: Vec<_> = directory
         .iter()
-        .any(|key| now[*key] != tool[*key])
-            || (!toolset.is_empty() && tool["toolset"].as_str() != Some(toolset))
-            || (group
-                && tool["toolset"]
-                    .as_str()
-                    .is_none_or(|g| g.to_lowercase() != query))
-        {
-            continue;
-        }
-        let name = if tool["source"] == "oi" || tool["direct"] == true {
-            tools::model_name(tool, id)
-        } else {
-            id.to_owned()
-        };
-        let mut fields = format!(
-            "{id} {name} {} {}",
-            tool["toolset"].as_str().unwrap_or_default(),
-            tool["description"].as_str().unwrap_or_default()
-        )
-        .to_lowercase();
-        let workspace = workspace_entry(tool);
-        if let Some(project) = &workspace {
-            if terms.contains(&"workspace") {
-                fields.push_str(" workspace");
-            }
-            for key in ["host", "workspace_ref", "alias"] {
-                if let Some(value) = project[key].as_str() {
-                    fields.push(' ');
-                    fields.push_str(&value.to_lowercase());
-                }
-            }
-        }
-        let topic = tool["toolset_description"]
-            .as_str()
-            .unwrap_or_default()
-            .to_lowercase();
-        if terms
+        .filter(|tool| {
+            let Some(id) = tool["id"].as_str() else {
+                return false;
+            };
+            let Some(now) = live.get(id) else {
+                return false;
+            };
+            [
+                "revision",
+                "settings_revision",
+                "agent_config_revision",
+                "binding",
+                "target",
+                "model_name",
+            ]
             .iter()
-            .all(|term| fields.contains(term) || topic.contains(term))
-        {
-            let exact = id.eq_ignore_ascii_case(&query) || name.eq_ignore_ascii_case(&query);
-            matches.push((
-                (
-                    !exact,
-                    !terms.iter().all(|term| fields.contains(term)),
-                    !(workspace.is_some() && discovery_action(tool)),
-                ),
-                id,
-                name,
-                tool,
-            ));
+            .all(|k| now[*k] == tool[*k])
+                && (toolset.is_empty() || tool["toolset"] == toolset)
+                && (!group
+                    || tool["toolset"]
+                        .as_str()
+                        .is_some_and(|g| g.to_lowercase() == query))
+        })
+        .collect();
+    let mut hits = Vec::new();
+    let mut related = false;
+    if query == "environment" {
+        hits = environment(available);
+    } else {
+        let mut counts = HashMap::new();
+        for t in directory.iter().filter(|t| t["target"].is_string()) {
+            *counts.entry(&t["model_name"]).or_insert(0usize) += 1;
+        }
+        let groups = routing::groups(available);
+        let (ranked, partial) = ranking::rank(&groups, &query, directory);
+        related = partial;
+        for (family, tool) in ranked {
+            let name = &family.name;
+            let item = if progressive && deferred(tool) {
+                json!({"name":name,"toolset":tool["toolset"],"direct":true,
+                    "description":tool["description"],"available":"next_request"})
+            } else {
+                let multiple = counts.get(&tool["model_name"]).copied().unwrap_or(0) > 1;
+                let params = family.project_parameters(multiple);
+                let mut item = json!({"name":name,"direct":tool["direct"]==true,"description":tool["description"],
+                    "parameters":params});
+                if tool["source"] != "oi" {
+                    item["toolset"] = tool["toolset"].clone();
+                } else if family.members.len() == 1
+                    && let Some(workspace) = workspace_entry(tool)
+                {
+                    item["workspace"] = workspace;
+                }
+                item
+            };
+            hits.push(item);
         }
     }
-    matches.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    let total = matches.len();
-    let candidates = matches
-        .into_iter()
-        .skip(search.offset)
-        .take(search.limit)
-        .map(|(_, id, name, tool)| {
-            if progressive && deferred(tool) {
-                return json!({"id":id,"name":name,"toolset":tool["toolset"],"direct":true,
-                    "description":tool["description"],"available":"next_request"});
-            }
-            let mut item = json!({
-                "id":id, "name":name, "toolset":tool["toolset"], "direct":tool["direct"] == true,
-                "description":tool["description"], "parameters":tool["input_schema"]
-            });
-            if let Some(workspace) = workspace_entry(tool) {
-                item["workspace"] = workspace;
-            }
-            item
-        });
+    let total = hits.len();
+    let candidates = hits.into_iter().skip(search.offset).take(search.limit);
+    let page = |items: Vec<Value>, next: usize| {
+        let more = next < total;
+        let mut result = json!({"items":items,"has_more":more,"next_offset":more.then_some(next)});
+        if related {
+            result["related"] = true.into();
+        }
+        result
+    };
     // Stop at a complete signature, never halfway through a schema. A single
     // oversized item still advances by one and is available in full as a Note.
     let mut items = Vec::new();
@@ -511,9 +553,7 @@ pub(super) fn search_page(
     let mut wire = 0;
     for item in candidates {
         let next = search.offset + items.len() + 1;
-        let more = next < total;
-        let envelope =
-            json!({"items":[],"has_more":more,"next_offset":more.then_some(next)}).to_string();
+        let envelope = page(vec![], next).to_string();
         let text = item.to_string();
         let comma = usize::from(!items.is_empty());
         raw += text.len() + comma;
@@ -527,8 +567,7 @@ pub(super) fn search_page(
         items.push(item);
     }
     let next = search.offset + items.len();
-    let more = next < total;
-    Ok(json!({"items":items,"has_more":more,"next_offset":more.then_some(next)}))
+    Ok(page(items, next))
 }
 
 #[cfg(test)]
@@ -536,10 +575,138 @@ mod tests {
     use super::*;
 
     #[test]
+    fn related_actions_stay_within_a_live_scope_and_preserve_all_routes() {
+        let action = |host: &str, operation: &str| {
+            let mut t = tool(
+                &format!("{host}.music.{operation}"),
+                &format!("music_{operation}"),
+                false,
+            );
+            t["host_name"] = json!(host);
+            t["target"] = json!(format!("{host}/music"));
+            t["toolset"] = json!(format!("{host}.music"));
+            t["binding"] = json!({"package":"music"});
+            t["description"] = json!(match operation {
+                "record" => "录制一段音频",
+                "export" => "导出为指定格式",
+                _ => "暂停",
+            });
+            t
+        };
+        let dir = vec![
+            action("desk", "record"),
+            action("desk", "export"),
+            action("desk", "pause"),
+            action("lab", "record"),
+        ];
+        let find = |live: &[Value], q: &str| search(&dir, live, &json!({"query":q})).unwrap();
+        let page = find(&dir, "music desk record export file");
+        assert_eq!(page["related"], true);
+        let names = |v: &Value| {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&page),
+            ["music_export", "music_record", "music_pause"]
+        );
+        let params = &page["items"][1]["parameters"];
+        assert_eq!(
+            params["properties"]["target"]["enum"],
+            json!(["desk/music", "lab/music"])
+        );
+        assert!(
+            params["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("target"))
+        );
+        assert_eq!(
+            find(&dir, "录制 导出 音频 文件")["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for q in [
+            "lab record export",
+            "lab/music record export",
+            "absent/music record export",
+            "music impossible",
+            "record record unknown",
+            "music missing export",
+        ] {
+            assert_eq!(find(&dir, q)["items"], json!([]), "{q}");
+        }
+        let narrowed = search(
+            &dir,
+            &dir,
+            &json!({"query":"record export","toolset":"lab.music"}),
+        )
+        .unwrap();
+        assert_eq!(narrowed["items"], json!([]));
+        assert_eq!(find(&dir[..3], "lab record export")["items"], json!([]));
+        let mut revoked = dir.clone();
+        revoked[0]["revision"] = json!("2");
+        assert_eq!(find(&revoked, "record export")["items"], json!([]));
+        assert_eq!(
+            find(&dir, "music export")["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(find(&dir, "music export").get("related").is_none());
+        let page2 = search_page(
+            &dir,
+            &dir,
+            &json!({"query":"music desk record export file","offset":1}),
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(page2["related"], true);
+        assert_eq!(page2["next_offset"], 2);
+        assert_eq!(page2["items"][0], page["items"][1]);
+    }
+
+    #[test]
+    fn related_host_operations_must_share_a_group() {
+        let mut dir: Vec<_> = ["reserve", "cancel", "list", "delete"]
+            .iter()
+            .map(|op| {
+                json!({
+                    "id":format!("calendar.{op}"), "toolset":"calendar", "deferred":true,
+                    "source":"host","direct":true,"description":"Manage reservations"
+                })
+            })
+            .collect();
+        dir[3]["toolset"] = json!("private");
+        let page = search(&dir, &dir, &json!({"query":"reserve cancel dates"})).unwrap();
+        assert_eq!(page["related"], true);
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert!(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["available"] == "next_request")
+        );
+        assert_eq!(
+            search(&dir, &dir, &json!({"query":"reserve delete"})).unwrap()["items"],
+            json!([])
+        );
+    }
+
+    #[test]
     fn only_an_unchanged_still_visible_page_is_repeated() {
         let run = json!({"inputs":[{}],"tool_directory_revision":1});
         let result =
-            json!({"items":[{"id":"docs.read","available":"next_request"}],"has_more":false});
+            json!({"items":[{"name":"docs_read","available":"next_request"}],"has_more":false});
         let query = |offset: usize| json!({"id":"x","function":{"arguments":json!({"query":"docs","offset":offset}).to_string()}});
         let visible = json!(["docs.read"]);
         let prior = [receipt(&run, &[], &Value::Null, &query(0), &result)];
@@ -655,6 +822,9 @@ mod tests {
         let tools =
             vec![json!({"source":"host","id":"example","toolset":"work","deferred":true}); 4];
         let mut tools = tools;
+        for (i, t) in tools.iter_mut().enumerate() {
+            t["id"] = json!(format!("example.{i}"));
+        }
         tools.push(json!({"source":"host","id":"work.name","toolset":"notes","deferred":true}));
         assert!(search(&tools, &tools, &json!({"toolset":"work"})).is_err());
         let f = host_schema(&tools);
@@ -662,7 +832,7 @@ mod tests {
         assert!(params.get("anyOf").is_none());
         assert_eq!(params["required"], json!(["query"]));
         let reply = search(&tools, &tools, &json!({"query":"work"})).unwrap();
-        assert_eq!(reply["items"][0]["id"], "example");
+        assert_eq!(reply["items"][0]["name"], "example_0");
         assert_eq!(reply["items"].as_array().unwrap().len(), 4);
     }
 
@@ -706,10 +876,12 @@ mod tests {
     fn selected_project_is_visible_with_stable_tool_names_and_no_private_binding_fields() {
         let mut tool = tool("office.work.read_file", "mac_read_file", true);
         assert!(workspace_hint(std::slice::from_ref(&tool)).is_none());
+        tool["target"] = json!("mac/loom-one");
         tool["binding"] = json!({"source":"deployment-detail","workspace":{"host":"mac","workspace_ref":"loom-one","settings_revision":"secret-rev"}});
         let mut other = tool.clone();
         other["binding"]["workspace"]["workspace_ref"] = json!("loom-oi");
-        assert_eq!(
+        other["target"] = json!("mac/loom-oi");
+        assert_ne!(
             schemas(std::slice::from_ref(&tool), false),
             schemas(std::slice::from_ref(&other), false)
         );
@@ -724,7 +896,7 @@ mod tests {
                 msgs[0]["content"]
                     .as_str()
                     .unwrap()
-                    .starts_with("stable instructions\n\nCurrent workspace:")
+                    .starts_with("stable instructions\n\nEnvironment (data)")
             );
         }
     }
@@ -743,7 +915,7 @@ mod tests {
             );
             let system = messages[0]["content"].as_str().unwrap();
             assert!(system.len() <= DEFAULT_SYSTEM_BYTES, "{system}");
-            assert!(!system.contains("search_tools"));
+            assert!(system.contains("target"));
             system.to_owned()
         };
         for index in 0..10 {
@@ -755,7 +927,8 @@ mod tests {
                 "list_skills",
             ] {
                 let name = format!("{alias}_{action}");
-                let mut item = tool(&name, &name, action != "directory_info");
+                let mut item = tool(&name, action, action != "directory_info");
+                item["target"] = json!(format!("server/{alias}"));
                 item["binding"] = json!({
                     "workspace":{"host":"server","alias":alias,"workspace_ref":format!("ws_{index:032}"),
                         "managed_revision":"b".repeat(64)},
@@ -765,16 +938,28 @@ mod tests {
             }
             let message = initial(&catalog);
             if index == 0 {
-                assert!(message.contains("desk0_list_directory"));
+                assert!(message.contains("server/desk0"));
             } else if index == 1 {
                 assert!(message.contains("desk0") && message.contains("desk1"));
             }
         }
-        assert!(initial(&catalog).contains("10 selected"));
+        let env = search(
+            &catalog,
+            &catalog,
+            &json!({"query":"environment","offset":9}),
+        )
+        .unwrap();
+        assert_eq!(env["items"][0]["target"], "server/desk9");
         let last = search(&catalog, &catalog, &json!({"query":"workspace desk9"})).unwrap();
         let items = last["items"].as_array().unwrap();
         assert_eq!(items.len(), 4);
-        assert!(items.iter().all(|t| t["workspace"]["alias"] == "desk9"));
+        assert!(items.iter().all(|t| {
+            t["parameters"]["properties"]["target"]["enum"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 10
+        }));
     }
 
     #[test]
@@ -785,8 +970,9 @@ mod tests {
             "workspace":{"workspace_ref":"prj-2","host":"lab","alias":"desk",
                 "managed_revision":"pub-3","settings_revision":"private-connection"},
             "managed":{"directory_policy":{"mode":"per_subject","subject_kind":"session"},
-                "root":"/secret/root","name":"private-display-name"}
+                "root":"/secret/root","name":"desk"}
         });
+        find["target"] = json!("lab/desk");
         let mut list = find.clone();
         list["id"] = json!("office.work.list");
         list["model_name"] = json!("desk_list");
@@ -801,9 +987,8 @@ mod tests {
         unselected["binding"]["workspace"]["workspace_ref"] = json!("prj-other");
         let directory = vec![edit.clone(), list.clone(), find.clone()];
         let hint = workspace_hint(&directory).unwrap();
-        assert_eq!(hint.matches("prj-2").count(), 1);
-        assert!(hint.contains(r#""desk_locate":"code_exec""#));
-        assert!(hint.contains(r#""desk_list":"direct""#));
+        assert_eq!(hint.matches("lab/desk").count(), 1);
+        assert!(!hint.contains("prj-2"));
         assert!(!hint.contains("desk_find_files"));
         let first = search(&directory, &directory, &json!({"query":"LAB","limit":1})).unwrap();
         assert_eq!(first["items"][0]["name"], "desk_list");
@@ -864,7 +1049,7 @@ mod tests {
             assert!(Value::String(page.to_string()).to_string().len() <= 7400);
             let items = page["items"].as_array().unwrap();
             assert!(!items.is_empty());
-            seen.extend(items.iter().map(|item| item["id"].clone()));
+            seen.extend(items.iter().map(|item| item["name"].clone()));
             if page["has_more"] == false {
                 assert!(page["next_offset"].is_null());
                 break;
@@ -874,7 +1059,9 @@ mod tests {
         }
         assert_eq!(
             seen,
-            dir.iter().map(|t| t["id"].clone()).collect::<Vec<_>>()
+            dir.iter()
+                .map(|t| t["model_name"].clone())
+                .collect::<Vec<_>>()
         );
         let huge = search_page(&dir, &dir, &json!({"query":"docs"}), 1, 1).unwrap();
         assert_eq!(huge["next_offset"], 1);
@@ -900,7 +1087,7 @@ mod tests {
             },
         ];
         let exact = search(&directory, &live, &json!({"query":"documents_lookup"})).unwrap();
-        assert_eq!(exact["items"][0]["id"], "office.docs.lookup");
+        assert!(exact["items"][0].get("id").is_none());
         assert_eq!(exact["items"][0]["name"], "documents_lookup");
         assert_eq!(
             exact["items"][0]["parameters"],

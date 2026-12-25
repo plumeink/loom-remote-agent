@@ -155,18 +155,18 @@
             <span id="workspace-scope"></span>
             <span class="resource-item" id="workspace-projects" hidden>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18"/></svg>
-              <span class="resource-label">工作区</span>
+              <span class="resource-label">能力</span>
               <span id="workspace-names"></span>
               <span id="workspace-extra" hidden></span>
-            </span>
-            <span class="resource-item" id="workspace-services" hidden>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0V8Zm7 10v3"/></svg>
-              <span id="workspace-service-count"></span>
             </span>
             <span id="workspace-warning" hidden></span>
             <span class="resource-change"><span id="workspace-action">更改</span></span>
           </button>
         </div>
+        <details id="run-directory" hidden>
+          <summary>本轮生效工具</summary>
+          <div id="run-tools"></div>
+        </details>
         <div id="capability-prompts" aria-label="对话建议" hidden></div>
         <details id="session-usage" hidden>
           <summary aria-label="会话用量与压缩详情">
@@ -198,7 +198,7 @@
           <div id="new-session-agent"></div>
           <button id="session-agent-access" type="button" class="desk-link" aria-haspopup="dialog" aria-controls="desk-dialog">设置 Agent 范围与默认项</button>
         </div>
-        <p id="session-scope-note">从这个 Agent 允许的工作区和服务中，选择本会话要使用的项目。</p>
+        <p id="session-scope-note">在 Agent 允许范围内，选择本会话使用的应用和工作区。</p>
         <div id="new-session-workspace" aria-describedby="new-session-hint"></div>
         <div id="new-session-hint" role="status"></div>
         <button id="new-session-retry" type="button" class="desk-link" hidden>重新加载</button>
@@ -226,7 +226,7 @@
             </label>
           </div>
           <div id="agent-portraits" class="appearance-picker"></div>
-          <label id="new-agent-access"><input type="checkbox" name="configureAccess">创建后设置工作区与服务</label>
+          <label id="new-agent-access"><input type="checkbox" name="configureAccess">创建后设置外部能力</label>
           <p id="new-agent-error" role="alert" hidden></p>
         </div>
       </div>

@@ -125,6 +125,9 @@ details.message-system summary { cursor: pointer; }
 .chat-jump:hover { color: var(--accent-ink); border-color: var(--accent-line); }
 
 /* Resource selection and usage follow the same left edge. */
+#run-directory { margin: 2px 8px; font-size: var(--text-xs); color: var(--muted); }
+#run-directory summary { width: fit-content; cursor: pointer; }
+#run-tools { overflow: auto; overflow-wrap: anywhere; max-height: min(20vh, 150px); line-height: 1.6; }
 #workspace-picker { margin-top: 6px; container-type: inline-size; }
 #workspace-select {
   display: flex; gap: 12px; width: fit-content; max-width: 100%; min-height: 34px;
@@ -133,7 +136,7 @@ details.message-system summary { cursor: pointer; }
 }
 #workspace-select:hover:enabled, #workspace-select:focus-visible { background: var(--canvas); }
 #workspace-select:disabled { opacity: .65; }
-#workspace-scope, #workspace-services, .resource-change, #workspace-extra { flex: none; }
+#workspace-scope, .resource-change, #workspace-extra { flex: none; }
 .resource-item, .resource-change { display: inline-flex; align-items: center; gap: 5px; }
 .resource-item svg {
   flex: none; width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.65;
@@ -143,7 +146,7 @@ details.message-system summary { cursor: pointer; }
 #workspace-names { overflow: hidden; text-overflow: ellipsis; }
 #workspace-extra { font-variant-numeric: tabular-nums; }
 .compact-count, #workspace-extra:has(.wide-count:empty) { display: none; }
-#workspace-names, #workspace-service-count { color: var(--secondary); }
+#workspace-names { color: var(--secondary); }
 #workspace-warning { color: var(--warning); }
 .resource-change { gap: 7px; padding: 2px 9px; color: var(--accent-ink); border-radius: var(--pill); background: var(--accent-soft); }
 .resource-change::after {
@@ -154,7 +157,7 @@ details.message-system summary { cursor: pointer; }
 #workspace-select:hover:enabled .resource-change { background: var(--accent-line); }
 @container (max-width: 520px) {
   #workspace-select { gap: 8px; padding-inline: 4px; min-height: 38px; }
-  .resource-label, #workspace-services svg, .second-project, .wide-count { display: none; }
+  .resource-label, .second-project, .wide-count { display: none; }
   .compact-count, #workspace-extra:has(.wide-count:empty) { display: inline; }
   #workspace-select:has(#workspace-warning:not([hidden])) { flex-wrap: wrap; row-gap: 4px; }
 }

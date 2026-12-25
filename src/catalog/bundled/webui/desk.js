@@ -231,40 +231,6 @@ window.createLoomDesk = function createLoomDesk(client) {
   function field(name, title, value = '', type = 'text', options = {}) {
     return { name, title, value, type, ...options };
   }
-  function credentialPairs(value) {
-    const box = node('div', 'oi-credential-pairs');
-    const rows = node('div', 'oi-credential-rows');
-    const addRow = (service = '', ref = '') => {
-      const row = node('div', 'oi-credential-row');
-      const name = node('input');
-      name.placeholder = 'Service 名称';
-      name.setAttribute('aria-label', 'Service 名称');
-      name.value = service;
-      const credential = node('input');
-      credential.placeholder = '凭据引用';
-      credential.setAttribute('aria-label', '凭据引用');
-      credential.value = ref;
-      row.append(name, credential, button('移除', () => row.remove(), 'desk-link'));
-      rows.append(row);
-      return name;
-    };
-    Object.entries(value || {}).forEach(([service, ref]) => addRow(service, ref));
-    box.append(rows, button('添加专用凭据', () => addRow().focus(), 'desk-link'));
-    return {
-      element: box,
-      read() {
-        const pairs = Object.create(null);
-        for (const row of rows.children) {
-          const [service, credential] = Array.from(row.querySelectorAll('input'), i => i.value.trim());
-          if (!service && !credential) continue;
-          if (!service || !credential) throw Error('请补全 Service 名称和凭据引用');
-          if (Object.hasOwn(pairs, service)) throw Error('重复的 Service 名称：' + service);
-          pairs[service] = credential;
-        }
-        return pairs;
-      },
-    };
-  }
   function edit(title, fields, commit, submit = '保存', canSubmit = () => true) {
     const form = byId('desk-form');
     form.replaceChildren();
@@ -277,16 +243,15 @@ window.createLoomDesk = function createLoomDesk(client) {
     const advancedTitle = fields.find((f) => typeof f.advanced === 'string')?.advanced;
     advanced.append(node('summary', '', advancedTitle || '更多设置'));
     for (const f of fields) {
-      const wrap = node(['pairs', 'custom'].includes(f.type) ? 'div' : 'label', 'desk-field');
+      const wrap = node(f.type === 'custom' ? 'div' : 'label', 'desk-field');
       wrap.append(node('span', '', f.title));
       const section = f.advanced ? advanced : form;
-      if (f.type === 'pairs' || f.type === 'custom') {
-        const pairs = f.type === 'pairs' ? credentialPairs(f.value) : f.value;
+      if (f.type === 'custom') {
         wrap.setAttribute('role', 'group');
         wrap.setAttribute('aria-label', f.title);
-        wrap.append(pairs.element);
+        wrap.append(f.value.element);
         section.append(wrap);
-        inputs.push([f, pairs]);
+        inputs.push([f, f.value]);
         continue;
       }
       const wide = ['json', 'textarea', 'code', 'multiple'].includes(f.type);
@@ -337,7 +302,7 @@ window.createLoomDesk = function createLoomDesk(client) {
       err.textContent = '';
       try {
         for (const [f, i] of inputs) {
-          if (f.type === 'pairs' || f.type === 'custom') values[f.name] = i.read();
+          if (f.type === 'custom') values[f.name] = i.read();
           else if (f.type === 'json') {
             try {
               values[f.name] = JSON.parse(i.value);
@@ -627,7 +592,7 @@ window.createLoomDesk = function createLoomDesk(client) {
       controls(
         client.canChat(id) && button('与 Agent 对话', () => client.chat(id), 'desk-button primary'),
         button('编辑 Agent', () => configure('profile')),
-        button('工作区与服务', () => configure('workspaces')),
+        button('外部能力', () => configure('workspaces')),
         button('绑定工具', () => configure('tools')),
         identity.admin && button('高级授权', () => {
           edit('高级授权 · ' + (a.name || id), [field('grants', '授权范围', a.grants || {}, 'json')], async v => {
@@ -721,7 +686,7 @@ window.createLoomDesk = function createLoomDesk(client) {
       };
       if (target.action === 'update_agent') {
         for (const [id, name] of [['name','名称'], ['description','描述'], ['instructions.self','自写指令'],
-          ['tools','工具绑定'], ['default_services','默认 Service'], ['default_workspaces','默认工作区'],
+          ['tools','工具绑定'], ['default_selection','默认能力'],
           ['model','模型'], ['avatar','头像'], ['extensions','Agent 级插件配置'],
           ['inference','推理参数']]) topic.add(new Option(name, id));
         add(topic, '想调整的内容');
@@ -745,7 +710,7 @@ window.createLoomDesk = function createLoomDesk(client) {
           if (request !== version || actor !== identity || !box.isConnected) return;
           for (const row of rows) agents.add(new Option(row.name ? row.name + ' · ' + row.id : row.id, row.id));
           status.textContent = rows.length ? '下一步只填写对话草稿，确认发送后才会执行。' :
-            '没有具备相应权限的 Agent。请检查自我管理范围或已选的管理服务。';
+            '没有具备相应权限的 Agent。请检查自我管理范围或已选的管理应用。';
           agents.disabled = send.disabled = !rows.length;
         } catch (e) {
           if (version === request) status.textContent = e.message;
@@ -870,114 +835,28 @@ window.createLoomDesk = function createLoomDesk(client) {
   async function oiSettings(instance = null, settings = {}) {
     const actor = identity;
     if (!actor?.admin) return;
-    if (settings.transport === 'oi-http') {
-      edit('工作区与工具设置', [
-        field('auto_sync_services', '自动同步 Service 目录', settings.auto_sync_services !== false, 'checkbox'),
-        field('workspace_management', '启用工作区管理', settings.workspace_management !== false, 'checkbox',
-          {hint:'管理操作需要 OIS 单独授权。关闭管理不会停止远端实例。'}),
-        field('auto_workspaces', '自动接入新发现的工作区', settings.auto_workspaces !== false, 'checkbox',
-          {hint:'新项目会出现在选择器，已有会话的选择保持不变。'}),
-        field('refresh_interval_secs', '刷新间隔（秒）', settings.refresh_interval_secs || 5, 'number'),
-        field('workspace_aliases', '工作区的工具名前缀', settings.workspace_aliases || {}, 'json',
-          {advanced:true, hint:'按 workspace_ref 映射稳定别名，用于解决同名项目冲突。'}),
-        field('service_aliases', 'Service 的工具名前缀', settings.service_aliases || {}, 'json', {advanced:true}),
-        field('workspaces', '手动登记的固定项目（可选）', settings.workspaces || [], 'json', {advanced:true}),
-      ], async (values) => {
-        await requestFor(actor, 'settings/' + eid(instance.id), 'PATCH', {...rev(settings), ...values,
-          workspace_owner:settings.workspace_owner || actor.owner,
-          refresh_interval_secs: Number(values.refresh_interval_secs)});
-        await open('plugins', instance.id, {replace: true});
-      });
-      return;
-    }
-    const plugins = instance ? [] : await activeRead('plugins');
-    let suggestion = 'office';
-    for (let i = 2; plugins.some((p) => p.id === suggestion); i++) suggestion = 'office-' + i;
-    const fields = [
-      ...(!instance ? [ident('instance', '连接名称', suggestion)] : []),
-      field('base_url', 'OIS 地址', settings.base_url || '', 'url', {
-        required: true, placeholder: 'http://127.0.0.1:25220', hint: '填写 OIS 服务地址，例如 http://127.0.0.1:25220。',
-      }),
-      field('catalog_service', '目录 Service', settings.catalog_service || 'oi-catalog', 'text', { required: true }),
-      field('catalog_credential_ref', '目录凭据引用', settings.catalog_credential_ref || '', 'text', {
-        required: true, placeholder: 'oi-directory', hint: '使用宿主已配置的凭据名。例如 oi-directory 对应 LOOM_MCP_CREDENTIAL_OI_DIRECTORY。',
-      }),
-      field('consumer_credential_ref', '默认调用凭据', settings.consumer_credential_ref || '', 'text', {
-        placeholder: 'oi-workbench', required: !!settings.consumer_credential_ref,
-        hint: '用于读取工具和发起调用。各 Service 使用独立凭据时，可在下方分别指定。',
-      }),
-      field('service_credentials', 'Service 专用凭据', settings.service_credentials || {}, 'pairs'),
-      field('workspaces', '已发布的项目工作区', settings.workspaces || [], 'json', {
-        advanced: true, hint: '每项填写 workspace_ref、host（工具名前缀）、service 和 channel；需要映射已发布的成员名时填写 members。',
-      }),
-      field('service_aliases', '普通 Service 的工具名前缀', settings.service_aliases || {}, 'json', {
-        advanced: true, hint: '默认使用 Service 名称。例如 {"workbench":"office_workbench"} 可区分同名服务。',
-      }),
-      field('refresh_interval_secs', '自动刷新间隔（秒）', settings.refresh_interval_secs || 30, 'number', { advanced: true }),
-    ];
-    let saved = instance;
-    let savedSettings = settings;
-    edit(instance ? '编辑旧版 OI 连接' : '连接旧版 OIS', fields, async (v) => {
-      const origin = new URL(v.base_url.trim());
-      if (!['https:', 'http:'].includes(origin.protocol) || origin.username || origin.password ||
-          origin.search || origin.hash || origin.pathname !== '/') throw Error('请填写 OIS 的协议、主机和端口。');
-      const id = instance?.id || v.instance.trim();
-      if (!v.consumer_credential_ref.trim() && !Object.keys(v.service_credentials).length)
-        throw Error('请设置默认调用凭据，或为要使用的 Service 添加专用凭据。');
-      if (!Array.isArray(v.workspaces)) throw Error('项目工作区应填写 JSON 数组。');
-      if (!v.service_aliases || typeof v.service_aliases !== 'object' || Array.isArray(v.service_aliases))
-        throw Error('工具名前缀应填写以 Service 名称为键的 JSON 对象。');
-      const interval = Number(v.refresh_interval_secs);
-      if (!Number.isInteger(interval) || interval < 1 || interval > 86400) throw Error('刷新间隔应为 1 到 86400 秒的整数。');
-      if (saved && saved.id !== id) throw Error('连接已创建为 ' + saved.id + '，请沿用这个名称继续配置。');
-      if (!saved) saved = await requestFor(actor, 'plugins', 'POST', { id, package: 'internal-tools', version: '1.0.0', enabled: false });
-      const change = {
-        base_url: origin.origin, catalog_service: v.catalog_service.trim(), catalog_credential_ref: v.catalog_credential_ref.trim(),
-        service_credentials: v.service_credentials, refresh_interval_secs: interval, ...rev(savedSettings),
-      };
-      if (v.consumer_credential_ref.trim()) change.consumer_credential_ref = v.consumer_credential_ref.trim();
-      if (settings.workspaces || v.workspaces.length) change.workspaces = v.workspaces;
-      if (settings.service_aliases || Object.keys(v.service_aliases).length) change.service_aliases = v.service_aliases;
-      savedSettings = await requestFor(actor, 'settings/' + eid(id), 'PATCH', change);
-      if (!saved.enabled) saved = await requestFor(actor, 'plugins/' + eid(id), 'PATCH', { ...rev(saved), enabled: true });
-      if (identity !== actor) return;
-      await open('plugins', id, { replace: true });
-      const refresh = document.querySelector('#desk-content [data-oi-refresh]');
-      if (refresh) refresh.click();
-    }, '连接并发现服务');
+    edit('工作区与工具设置', [
+      field('auto_sync_instances', '自动同步应用目录', settings.auto_sync_instances !== false, 'checkbox'),
+      field('workspace_management', '启用工作区管理', settings.workspace_management !== false, 'checkbox',
+        {hint:'管理操作需要 OIS 单独授权。关闭管理不会停止远端实例。'}),
+      field('auto_workspaces', '自动接入新发现的工作区', settings.auto_workspaces !== false, 'checkbox',
+        {hint:'新项目会出现在选择器，已有会话的选择保持不变。'}),
+      field('refresh_interval_secs', '刷新间隔（秒）', settings.refresh_interval_secs || 5, 'number'),
+      field('workspace_aliases', '工作区目标别名', settings.workspace_aliases || {}, 'json',
+        {advanced:true, hint:'按 workspace_ref 设置路由别名。同一设备的工作区和应用应使用不同别名，例如 pc/loom 中的 loom。'}),
+      field('instance_aliases', '应用目标别名', settings.instance_aliases || {}, 'json', {advanced:true, hint:'按 instance_ref 设置目标别名，例如 pc/browser 中的 browser。工具名称不变。'}),
+    ], async (values) => {
+      await requestFor(actor, 'settings/' + eid(instance.id), 'PATCH', {...rev(settings), ...values,
+        workspace_owner:settings.workspace_owner || actor.owner,
+        refresh_interval_secs: Number(values.refresh_interval_secs)});
+      await open('plugins', instance.id, {replace: true});
+    });
   }
-
-  async function grantOiService(service, agents, instance) {
-    const actor = identity;
-    if (!actor?.admin) return;
-    if (!agents.length) {
-      notice('请先创建一个 Agent，再绑定这个 Service。', true);
-      return;
-    }
-    const active = client.currentAgent();
-    const preferred = agents.find((a) => a.id === active)?.id || agents[0].id;
-    edit('将 ' + service.service + ' 连接到 Agent', [
-      field('agent_id', 'Agent', preferred, 'select', { required: true, options: agents.map((a) => [a.id, a.name ? a.name + ' · ' + a.id : a.id]) }),
-      field('scope', '授予的工具集', service.id, 'text', { disabled: true, hint: 'Agent 可调用下列工具，也会获得这个 Service 此后发布的成员。' }),
-      field('members', '当前工具', service.members.map((m) => m.slice(service.id.length + 1)).join('、'), 'textarea', { disabled: true }),
-    ], async (v) => {
-      const a = await requestFor(actor, 'agents/' + eid(v.agent_id));
-      const tools = [...(a.tools || [])];
-      const grants = { ...a.grants };
-      if (!tools.some((b) => b?.toolset === service.id)) tools.push({ toolset: service.id });
-      grants.toolsets = [...new Set([...(grants.toolsets || []), service.id])];
-      await requestFor(actor, 'agents/' + eid(a.id), 'PATCH', { ...rev(a), tools, grants });
-      if (identity !== actor) return;
-      await client.reloadAgents();
-      await open('plugins', instance.id, { replace: true });
-    }, '授权并绑定');
-  }
-
-  function serviceWorkspace(instance, settings, discovery, agents) {
+  function instanceCatalog(instance, settings, discovery, agents) {
     const view = node('section', 'oi-workspace');
     const summary = node('div', 'oi-connection');
     const intro = node('div', 'oi-connection-copy');
-    intro.append(node('h3', '', '服务目录'), node('p', '', settings.base_url || '配置 OIS 地址后，即可查看已发布的 Service。'));
+    intro.append(node('h3', '', '应用目录'), node('p', '', settings.base_url || '连接 OIS 后即可查看应用实例。'));
     const refresh = button('刷新目录', async () => {
       refresh.textContent = '正在发现…';
       try {
@@ -989,25 +868,22 @@ window.createLoomDesk = function createLoomDesk(client) {
     refresh.disabled = !instance.enabled || !settings.base_url;
     summary.append(intro, controls(
       button(settings.base_url ? '连接设置' : '配置连接', () => settings.base_url ? oiSettings(instance, settings) : oiSetup()),
-      settings.transport === 'oi-http' && button('管理服务授权', () =>
+      !!settings.base_url && button('管理连接授权', () =>
         connectOi(identity, settings.base_url, true, () => view.isConnected)),
       refresh,
     ));
     view.append(summary);
-    const services = discovery.services || [];
-    const failureText = (message, reference) => {
-      if (message.includes('missing MCP credential') && reference)
-        return '宿主尚未提供凭据 ' + reference + '。请在 Harness 进程配置 LOOM_MCP_CREDENTIAL_' +
-          reference.replaceAll('-', '_').toUpperCase() + ' 后刷新。';
+    const instances = discovery.instances || [];
+    const failureText = message => {
       if (/status (401|403)/.test(message))
-        return 'OI 拒绝了当前身份。请核对连接设置中的凭据引用以及 OIS 的 Service 授权。';
-      if (message.includes('MCP transport:'))
+        return 'OI 拒绝了当前身份。请检查 OIS 的连接授权。';
+      if (message.includes('HTTP transport:'))
         return '暂时无法连接 OIS。请检查服务地址和运行状态，再刷新目录。';
       return message;
     };
-    if (!instance.enabled || discovery.stale || discovery.error || !services.length) {
-      const reason = !instance.enabled ? '连接已停用。' : (discovery.error && failureText(discovery.error, settings.catalog_credential_ref)) ||
-        (discovery.stale ? '连接设置已变化，等待重新发现。' : discovery.healthy ? '目录暂未发布任何 Service。' : '等待首次发现服务。');
+    if (!instance.enabled || discovery.stale || discovery.error || !instances.length) {
+      const reason = !instance.enabled ? '连接已停用。' : (discovery.error && failureText(discovery.error)) ||
+        (discovery.stale ? '连接设置已变化，等待重新发现。' : discovery.healthy ? '暂无已发布的应用实例。' : '等待首次发现应用。');
       view.append(node('p', 'oi-notice', reason));
     }
     for (const item of discovery.conflicts || []) {
@@ -1017,26 +893,34 @@ window.createLoomDesk = function createLoomDesk(client) {
       SKILLS_UNAVAILABLE:'文件和终端可用，Skills 尚未就绪。安装并授权后会自动加入。',
       FILES_OR_TERMINAL_UNAVAILABLE:'请确认文件与终端工具已就绪，并指向同一项目目录。',
       AMBIGUOUS_WORKSPACE:'同一项目有多个来源，请在 OIC 中指定各工具所属的项目。',
-      SERVICE_ID_CONFLICT:'工作区 Service 名已被占用，请在 OIS 中指定其他名称。',
     };
     for (const issue of discovery.workspace_issues || []) {
       view.append(node('p', 'oi-notice', issue.host + ' · ' + (workspaceIssues[issue.code] || issue.code)));
     }
-    const cards = node('div', 'oi-services');
-    for (const service of services) {
-      const card = node('article', 'oi-service');
-      card.dataset.service = service.id;
-      const ready = instance.enabled && !discovery.stale && service.ready;
-      const top = node('div', 'oi-service-head');
+    if (agents.length) {
+      const target = node('select');
+      target.setAttribute('aria-label', '能力授权对象');
+      agents.forEach(a => target.add(new Option(a.name || a.id, a.id, false, a.id === client.currentAgent())));
+      view.append(controls(target, button('配置 Agent 能力', () => configureAgent(target.value, {
+        initial:'workspaces', signal:reader.signal,
+        onSaved:() => open('plugins', instance.id, {replace:true}),
+      }))));
+    }
+    const cards = node('div', 'oi-instances');
+    for (const item of instances) {
+      const card = node('article', 'oi-instance');
+      card.dataset.instance = item.instance_ref;
+      const ready = instance.enabled && !discovery.stale && item.ready;
+      const top = node('div', 'oi-instance-head');
       const names = node('div', '');
-      names.append(node('h4', '', service.service), node('small', '', service.id));
+      names.append(node('h4', '', item.host_display || item.host || item.instance_ref),
+        node('small', '', item.instance_ref));
       top.append(names, node('span', 'oi-state ' + (ready ? 'ready' : ''), ready ? '可用' : '不可用'));
       card.append(top);
-      if (service.error) card.append(node('p', 'oi-notice', failureText(service.error,
-        settings.service_credentials?.[service.service] || settings.consumer_credential_ref)));
-      const members = service.members || [];
+      if (item.error) card.append(node('p', 'oi-notice', failureText(item.error)));
+      const members = item.members || [];
       const items = node('div', 'oi-member-list');
-      const memberLink = (member) => link(member.slice(service.id.length + 1), 'tools', member);
+      const memberLink = (member) => link(member.slice(item.id.length + 1), 'tools', member);
       items.append(...members.slice(0, 3).map(memberLink));
       if (members.length > 3) {
         const detail = node('details', 'oi-members');
@@ -1046,60 +930,11 @@ window.createLoomDesk = function createLoomDesk(client) {
         detail.append(rest); items.append(detail);
       } else if (!members.length) items.append(node('small', '', '暂无工具'));
       card.append(items);
-      if (service.kind === 'manager' || service.kind === 'workspace' || service.workspaces?.length) {
-        card.append(link(service.kind === 'manager' ? '管理这台主机的工作区' : '查看工作区', 'workspaces'));
-        for (const project of service.workspaces || []) {
-          card.append(node('p', 'oi-notice', client.projectLabel(project) +
-            (settings.auto_workspaces ? ' · 新建会话时可选' : ' · 自动接入已关闭')));
-        }
-        cards.append(card);
-        continue;
+      if (item.kind === 'manager' || item.kind === 'workspace') {
+        card.append(link('管理工作区', 'workspaces'));
+        for (const project of item.workspaces || []) card.append(node('p', 'oi-notice', client.projectLabel(project)));
       }
-      if (service.kind === 'host-manager') {
-        card.append(node('p', 'oi-notice', '设备管理 · ' + (service.host || service.service) +
-          '。在 Agent 设置里逐项授权，使用时仅在需要的会话中勾选。'));
-        const target = node('select');
-        target.setAttribute('aria-label', '设备管理授权对象');
-        agents.forEach(a => target.add(new Option(a.name || a.id, a.id, false, a.id === client.currentAgent())));
-        const configure = button('配置管理范围', () => configureAgent(target.value, {
-          initial:'workspaces', signal:reader.signal,
-          onSaved:() => open('plugins', instance.id, {replace:true}),
-        }));
-        configure.disabled = !agents.length;
-        card.append(controls(target, configure));
-        cards.append(card);
-        continue;
-      }
-      if (service.kind === 'device-app') {
-        card.append(node('p', 'oi-notice', '设备应用仅供获授权的 Agent 使用，请在「我的设备」管理。'));
-        cards.append(card);
-        continue;
-      }
-      if (service.kind && service.kind !== 'ordinary') {
-        card.append(node('p', 'oi-notice', '此服务的用途声明无法识别，已暂停使用。'));
-        cards.append(card);
-        continue;
-      }
-      const bound = agents.filter((a) => (a.tools || []).some((b) => b?.toolset === service.id) && a.grants?.toolsets?.includes(service.id));
-      const actions = controls();
-      const available = agents.filter((a) => !bound.includes(a));
-      if (available.length || !bound.length) {
-        const assign = button('连接到 Agent', () => grantOiService(service, available, instance));
-        assign.disabled = !ready || !members.length || !available.length;
-        actions.append(assign);
-      }
-      const prompt = members.includes(service.id + '.list_skills') ? '请使用 list_skills 列出这个主机上的 Skill，并说明各自的用途。'
-        : members.includes(service.id + '.list_hosts') ? '请使用 list_hosts 查看已连接的主机和在线状态。'
-          : '请介绍 ' + service.service + ' 工具集中你可以使用哪些工具。';
-      bound.filter((a) => client.canChat(a.id)).forEach((a) => {
-        const chat = button('与' + (a.name || a.id) + '对话', () => client.draftWithAgent
-          ? client.draftWithAgent(a.id, prompt) : client.chat(a.id), 'desk-link');
-        chat.dataset.chatAgent = a.id;
-        chat.title = a.id;
-        chat.disabled = !ready;
-        actions.append(chat);
-      });
-      card.append(actions);
+      if (item.kind === 'host-manager' || item.kind === 'device-app') card.append(link('我的设备', 'devices'));
       cards.append(card);
     }
     if (cards.childElementCount) view.append(cards);
@@ -1121,8 +956,6 @@ window.createLoomDesk = function createLoomDesk(client) {
     });
     const scanResult = node('div', 'desk-controls');
     scanResult.setAttribute('role', 'status');
-    const legacy = node('details', 'oi-advanced');
-    legacy.append(node('summary', '', '兼容旧版 OIS'), button('使用旧版目录连接', () => oiSettings()));
     const connectionControls = controls(button('连接 Loom OI', oiSetup, 'desk-button primary'), scan,
       link('发现应用', 'discover'), link('我的设备', 'devices'));
     if (items.length === 1) {
@@ -1132,14 +965,12 @@ window.createLoomDesk = function createLoomDesk(client) {
       ]);
       return [
         connectionControls, scanResult, link(instance.id + ' · 实例详情', 'plugins', instance.id),
-        serviceWorkspace(instance, settings, discovery, agents),
-        legacy,
+        instanceCatalog(instance, settings, discovery, agents),
       ];
     }
     return [
       connectionControls, scanResult,
       list(items, (p) => [p.id, 'Loom OI', p.enabled ? '已启用' : '已停用', move('plugins', p.id)], '还没有 OI 连接。'),
-      legacy,
     ];
   }
 
@@ -1149,10 +980,6 @@ window.createLoomDesk = function createLoomDesk(client) {
     const properties = Object.entries(schema?.properties || {});
     const titles = {
       base_url: 'OIS 地址',
-      catalog_service: '目录 Service',
-      catalog_credential_ref: '目录凭据引用',
-      consumer_credential_ref: '业务消费凭据引用',
-      service_credentials: '按 Service 指定凭据引用',
       refresh_interval_secs: '刷新间隔（秒）',
       principals: '各身份的采样设置',
     };
@@ -1263,8 +1090,8 @@ window.createLoomDesk = function createLoomDesk(client) {
       const [discovery, agents] = await Promise.all([activeRead('plugins/' + eid(id) + '/discovery'), activeRead('agents')]);
       const more = node('details', 'oi-advanced');
       more.append(node('summary', '', '实例与技术详情'), ...sections, data('目录诊断原文', discovery));
-      return [serviceWorkspace(p, settings, discovery, agents),
-        controls(discuss({action:'get_plugin',instance_id:id}, '我正在使用 OI 连接 ' + id + '。请帮我检查它能访问的 Host 和 Service，先说明当前配置。')),
+      return [instanceCatalog(p, settings, discovery, agents),
+        controls(discuss({action:'get_plugin',instance_id:id}, '我正在使用 OI 连接 ' + id + '。请帮我检查它能访问的 Host 和应用实例，先说明当前配置。')),
         more];
     }
     return sections;
@@ -1817,8 +1644,8 @@ window.createLoomDesk = function createLoomDesk(client) {
           .filter(Boolean)
       : [];
     const review = c.install_review;
-    const proposed = review?.instances?.filter(i => i.service).map(i =>
-      i.name + ' → ' + i.service.name + ' · ' + i.service.actions.join('、')).join('\n');
+    const proposed = review?.instances?.filter(i => i.exports).map(i =>
+      i.name + ' → ' + i.exports.instance_ref + ' · ' + i.exports.actions.join('、')).join('\n');
     const artifacts = review?.packages?.map(p =>
       [p.name + ' ' + p.version, p.source, 'SHA-256 ' + p.sha256].filter(Boolean).join('\n')).join('\n');
     const impact = review?.needs_admin ?
@@ -1854,9 +1681,9 @@ window.createLoomDesk = function createLoomDesk(client) {
         ['工具 ID', toolName === c.tool_id ? undefined : c.tool_id],
         ['状态', stateTitle(c.status)],
         ['时间', time(c.created_at)],
-        ['来源', c.source || c.external_dispatch?.service],
+        ['来源', c.source || c.external_dispatch?.instance_ref],
         ['OI 调用号', c.oi_call_id],
-        ['Service', binding.service],
+        ['实例', binding.instance_ref],
         ['成员发布名', binding.member],
         ['通道', binding.source?.channel],
         ['App', binding.source?.app],

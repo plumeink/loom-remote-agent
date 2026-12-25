@@ -3,7 +3,7 @@ use loom_core::db::TransactionBehavior;
 
 const WEBUI_MANIFEST: &str = include_str!("bundled/webui/plugin.yaml");
 const WEBUI_ENTRYPOINT: &str = include_str!("bundled/webui/plugin.lua");
-const WEBUI_VERSION: &str = "1.16.0";
+const WEBUI_VERSION: &str = "1.17.0";
 
 enum WebuiState {
     Disabled,
@@ -223,6 +223,8 @@ impl Catalog {
         for &(id, manifest, code) in OFFICIAL {
             let version = if id == "webui" {
                 WEBUI_VERSION
+            } else if id == "internal-tools" {
+                OI_VERSION
             } else {
                 "1.0.0"
             };

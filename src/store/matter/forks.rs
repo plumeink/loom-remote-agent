@@ -281,7 +281,7 @@ impl Store {
                     c,
                     owner,
                     json!({"agent_id":agent,"title":title,"parent_session_id":sid,
-                    "cut_seq":p.cut,"prefix_hash":p.hash,"workspaces":[],"services":[]}),
+                    "cut_seq":p.cut,"prefix_hash":p.hash,"selection":[]}),
                 )?;
                 let child_sid = field(&child, "id")?;
                 for (origin, item) in &p.rows {

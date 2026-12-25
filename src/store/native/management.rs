@@ -58,13 +58,13 @@ pub(super) fn schema(action: &str, fixed: bool) -> anyhow::Result<Value> {
         "get_session" => ("session_id", "", "Read a Session and revision"),
         "create_session" => (
             "agent_id",
-            "title workspaces services",
+            "title selection",
             "Open a Session, inheriting defaults only for omitted selections",
         ),
         "update_session" => (
             "session_id patch expected_revision",
             "",
-            "Update title, workspaces or services at the observed revision",
+            "Update title or capability selection at the observed revision",
         ),
         "send_message" => ("session_id content", "", "Deliver to an existing Session"),
         "list_runs" => ("", "session_id agent_id status cursor", "List visible Runs"),
@@ -86,10 +86,10 @@ pub(super) fn schema(action: &str, fixed: bool) -> anyhow::Result<Value> {
             "agent_id query",
             "List workspaces known to this deployment",
         ),
-        "list_services" => (
+        "list_capabilities" => (
             "",
             "agent_id query",
-            "List services known to this deployment",
+            "List allowed App instances and projects for selection",
         ),
         "list_models" => ("", "query", "List available models"),
         "list_plugins" => ("", "query", "List authorized plugin instances"),
@@ -118,10 +118,14 @@ pub(super) fn schema(action: &str, fixed: bool) -> anyhow::Result<Value> {
     {
         props[key] = match key {
             "spec" | "patch" => json!({"type":"object"}),
-            "fields" | "services" => {
+            "fields" => {
                 json!({"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true})
             }
-            "workspaces" => json!({"type":"array","items":{"type":"object"},"uniqueItems":true}),
+            "selection" => {
+                json!({"type":"array","items":{"type":"object","required":["ref"],"additionalProperties":false,
+                "properties":{"ref":{"type":"string","minLength":1},"actions":{"type":"array","minItems":1,
+                    "uniqueItems":true,"items":{"type":"string","minLength":1}}}},"uniqueItems":true})
+            }
             "limit" => json!({"type":"integer","minimum":1,"maximum":100}),
             "action" => json!({"type":"string","enum":["stop","continue"]}),
             "source" => json!({"type":["string","object"]}),
@@ -213,7 +217,7 @@ fn scope(realm: &str, from: &str, to: &str, entry: &Value, caller: &Value) -> St
         from,
         to,
         entry["principal"],
-        entry["service"],
+        entry["instance_ref"],
         entry["caller_peer"],
         caller
     ])
@@ -271,7 +275,7 @@ impl Store {
             .filter(|p| p.realm == source.realm && p.endpoint == source.endpoint)
             .flat_map(|p| p.entries.iter().map(move |entry| (p, entry)))
             .any(|(p, entry)| {
-                entry["service"] == b["service"]
+                entry["instance_ref"] == b["instance_ref"]
                     && entry["action"] == b["member"]
                     && entry["expected_source"] == b["source"]
                     && entry["owner"] == owner

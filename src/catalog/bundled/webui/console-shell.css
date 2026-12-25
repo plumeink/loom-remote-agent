@@ -148,6 +148,7 @@
 :is(#new-agent-dialog, #new-session-dialog) .dialog-heading { padding: 14px 16px 14px 24px; border-bottom: 1px solid var(--line); }
 #new-agent-title, #new-session-title { margin: 0; font-size: var(--text-lg); }
 :is(#new-agent-dialog, #new-session-dialog) .dialog-actions { justify-content: flex-end; margin: 0; padding: 16px 20px; border-top: 1px solid var(--line); }
+#new-session-dialog { width: min(580px, calc(100% - 28px)); }
 #new-session-dialog form { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; max-height: min(86dvh, 780px); }
 .session-setup {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 20px 24px;

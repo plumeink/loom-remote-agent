@@ -109,24 +109,24 @@ def main():
         assert set(next(p for p in rows if p["alias"]=="local")["actions"]) == smoke.SERVER_ACTIONS
         assert len([p for p in rows if p["alias"]=="deskone"]) == 1
         device = next(p for p in rows if p["alias"]=="deskone")
-        w = {k:device[k] for k in ("instance","workspace_ref")}
+        w = {"ref": device["ref"]}
         assert "read_file" in device["actions"] and "list_skills" in device["actions"]
         assert set(device["actions"]).isdisjoint({"exec_command","write_stdin","write_file","edit_file"})
         host = next(p for p in api("workspace-managers") if p["host"] == device["host"])
-        assert host["service"] is None and host["actions"] == []
+        assert host["instance_ref"] is None and host["actions"] == []
         assert any(p["workspace_ref"] == device["workspace_ref"] and p["ready"] for p in host["projects"])
         assert not any(p["host"] == device["host"] for p in api("agents/other/workspaces?all=true"))
         try:
-            api("sessions",{"agent_id":"other","workspaces":[w]})
+            api("sessions",{"agent_id":"other","selection":[w]})
         except HTTPError as exc:
             assert exc.code == 403, exc.code
         else:
             raise AssertionError("another Agent could use the device")
-        assert api("sessions/"+old["id"]).get("workspaces")==old.get("workspaces")
-        assert any(p["workspace_ref"]==w["workspace_ref"] for p in api("sessions/"+sid)["workspaces"])
+        assert api("sessions/"+old["id"]).get("selection")==old.get("selection")
+        assert w in api("sessions/"+sid)["selection"]
         print("PASS agent scope, session persistence, no terminal, write or host management")
-        steps = [("deskone_read_file",{"path":"probe.txt"}),
-                 ("code_exec",{"code":"return tools.call('deskone_read_file',{path='probe.txt'}).structuredContent.text"})]
+        steps = [("read_file",{"target":device["target"],"path":"probe.txt"}),
+                 ("code_exec",{"code":"return tools.call('read_file',{target=" + json.dumps(device["target"]) + ",path='probe.txt'}).structuredContent.text"})]
         calls = smoke.invoke(sid,"steps",steps)
         assert all(proof in str(c["result"]) for c in calls[:2]) and len(calls)>=2
         print("PASS direct + Code Mode on selected folder")
@@ -145,7 +145,7 @@ def main():
         assert available() == [device]
         proof = uuid.uuid4().hex
         (project / "probe.txt").write_text(proof)
-        assert proof in str(smoke.invoke(sid, "deskone_read_file", {"path":"probe.txt"})[0]["result"])
+        assert proof in str(smoke.invoke(sid, "read_file", {"target":device["target"],"path":"probe.txt"})[0]["result"])
         print("PASS original session reopened exactly one workspace after OIC restart")
 
 

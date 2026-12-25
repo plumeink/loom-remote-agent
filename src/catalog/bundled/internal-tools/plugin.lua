@@ -1,2 +1,2 @@
--- The host binds this official package to the OI Service catalog adapter.
+-- The host binds this official package to the OI instance catalog adapter.
 return function() end

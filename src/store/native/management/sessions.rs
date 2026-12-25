@@ -8,8 +8,7 @@ const SESSION_FIELDS: &[&str] = &[
     "agent_id",
     "title",
     "created_at",
-    "workspaces",
-    "services",
+    "selection",
     "revision",
 ];
 fn project(doc: &Value, fields: &[&str]) -> Value {
@@ -31,9 +30,7 @@ pub(crate) fn session_doc(doc: &Value) -> Value {
         doc["owner"],
         doc["created_at"],
         doc["title"],
-        doc["workspace"],
-        doc["workspaces"],
-        doc["services"],
+        doc["selection"],
         doc["_selection_version"]
     ]);
     result["revision"] = format!("s-{:x}", Sha256::digest(identity.to_string())).into();
@@ -86,7 +83,7 @@ impl Store {
             ));
         }
         let mut changed = false;
-        for key in ["workspaces", "workspace", "services", "title"] {
+        for key in ["selection", "title"] {
             if session[key] != before[key] {
                 return Err(StoreError::Conflict(
                     "Session selection changed; reload and retry".into(),
@@ -136,7 +133,7 @@ impl Store {
                         !map.is_empty()
                             && map
                                 .keys()
-                                .all(|k| matches!(k.as_str(), "title" | "workspaces" | "services"))
+                                .all(|k| matches!(k.as_str(), "title" | "selection"))
                     }) {
                         return Err(invalid("unexpected session patch"));
                     }

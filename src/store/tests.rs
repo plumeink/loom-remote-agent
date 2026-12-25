@@ -46,10 +46,10 @@ pub(super) fn setup(store: &Store) -> (String, String, Work) {
 #[test]
 fn identical_agent_defaults_and_session_switches_are_pinned_on_run_admission() {
     let store = Store::open(":memory:").unwrap();
-    let a = json!({"instance":"office","workspace_ref":"project-a"});
-    let b = json!({"instance":"office","workspace_ref":"project-b"});
+    let a = json!([{"ref":"office:x:project-a"}]);
+    let b = json!([{"ref":"office:y:project-b"}]);
     store.tx(|c| {
-        let agent = json!({"id":"reader","owner":"u","revision":"1","default_workspace":a});
+        let agent = json!({"id":"reader","owner":"u","revision":"1","default_selection":a});
         c.execute("INSERT INTO catalog_versions VALUES('agent','reader','1',?)", [agent.to_string()])?;
         c.execute("INSERT INTO catalog_current VALUES('agent','reader','1'),('settings','office','rev1')", [])?;
         record_agent_prompt(c, &agent)
@@ -57,11 +57,11 @@ fn identical_agent_defaults_and_session_switches_are_pinned_on_run_admission() {
     let explicit = store
         .create_session("u", json!({"agent_id":"reader"}))
         .unwrap();
-    assert_eq!(explicit["workspace"], a);
+    assert_eq!(explicit["selection"], a);
     let empty = store
-        .create_session("u", json!({"agent_id":"reader","workspace":null}))
+        .create_session("u", json!({"agent_id":"reader","selection":[]}))
         .unwrap();
-    assert!(empty["workspace"].is_null());
+    assert!(empty["selection"] == json!([]));
     let event = store
         .post_event("u", json!({"type":"message","text":"work"}), None)
         .unwrap();
@@ -81,11 +81,11 @@ fn identical_agent_defaults_and_session_switches_are_pinned_on_run_admission() {
     };
     let first = start(json!({"agent_id":"reader"}));
     let sid = first["session_id"].as_str().unwrap();
-    assert_eq!(store.get("u", "session", sid).unwrap()["workspace"], a);
+    assert_eq!(store.get("u", "session", sid).unwrap()["selection"], a);
     assert_eq!(first["workspace"]["settings_revision"], "rev1");
     assert_eq!(first["workspace"]["workspace_ref"], "project-a");
     let branched = store.branch("u", sid, 1, json!({})).unwrap();
-    assert_eq!(branched["workspace"], a);
+    assert_eq!(branched["selection"], a);
     store.select_workspace("u", sid, &b).unwrap();
     store
         .tx(|c| {
@@ -121,7 +121,7 @@ fn identical_agent_defaults_and_session_switches_are_pinned_on_run_admission() {
         offline["workspace"].get("settings_revision"),
         Some(&Value::Null)
     );
-    store.select_workspace("u", sid, &Value::Null).unwrap();
+    store.select_workspace("u", sid, &json!([])).unwrap();
     assert!(start(json!({"session_id":sid}))["workspace"].is_null());
 }
 

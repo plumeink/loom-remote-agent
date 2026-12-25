@@ -43,13 +43,8 @@ impl Store {
             let mut doc=body.clone();
             doc.as_object_mut().unwrap().remove("idempotency_key");
             if doc["agent_id"].is_null(){doc["agent_id"]=source["agent_id"].clone()}
-            if doc["agent_id"]==source["agent_id"] {
-                if doc.get("workspace").is_none() && doc.get("workspaces").is_none() {
-                    doc["workspaces"]=json!(crate::catalog::selectors(&source));
-                }
-                if doc.get("services").is_none() && source["services"].is_array(){
-                    doc["services"]=source["services"].clone();
-                }
+            if doc["agent_id"]==source["agent_id"] && doc.get("selection").is_none() {
+                doc["selection"]=source["selection"].clone();
             }
             doc["parent_session_id"]=json!(sid);
             let (cut_seq,hash)=matter::forks::manual_cut(c,owner,sid,at)?;

@@ -52,13 +52,8 @@ impl Catalog {
     // project only display fields and omit workspace-managed bindings.
     pub fn tool_options(&self, owner: &str, admin: bool, agent_id: &str) -> R<Value> {
         let agent = self.get_agent(owner, admin, agent_id)?;
-        let AuthorizedMembers {
-            mut tools, sets, ..
-        } = self.authorized_members(&agent, OiScope::ListWorkspaces)?;
-        tools.retain(|_, t| {
-            t["source"] != "oi"
-                || (t["binding"]["managed"].is_null() && t["binding"]["manager"] != true)
-        });
+        let AuthorizedMembers { tools, sets, .. } =
+            self.authorized_members(&agent, OiScope::Exclude)?;
         let toolsets: Vec<_> = sets
             .into_iter()
             .filter_map(|(id, mut members)| {
@@ -73,7 +68,8 @@ impl Catalog {
             .into_values()
             .map(|t| {
                 json!({"id":t["id"], "source":t["source"], "description":t["description"],
-                "model_name":t["model_name"], "toolset":t["toolset"]})
+                "model_name":crate::engine::model_name(&t,t["id"].as_str().unwrap_or_default()),
+                "target":t["target"], "toolset":t["toolset"]})
             })
             .collect();
         Ok(json!({"tools":tools,"toolsets":toolsets}))

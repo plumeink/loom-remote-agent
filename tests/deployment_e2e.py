@@ -144,46 +144,28 @@ def scenario(bundle, root):
 
     def management(peer, project_sid):
         def visible():
-            services = api("catalog/toolsets")
-            assert not any(s.get("service") == "ra-home" for s in services)
-            return next(
-                (
-                    s
-                    for s in services
-                    if s.get("service") == "remote-agent" and s.get("ready")
-                ),
-                None,
-            )
+            catalog = api("agents/assistant/capabilities?all=true")
+            assert not any(r["app"] == "ra-home" for r in catalog)
+            return next((r for r in catalog if r["app"] == "remote-agent" and r["ready"]), None)
 
-        service = eventually(visible)
-        ts = service["id"]
-        assert sorted(service["members"]) == [
-            ts + "." + a for a in sorted(json.loads(policy.read_text())["actions"])
-        ]
+        remote = eventually(visible)
+        ts = remote["instance"] + "." + remote["instance_ref"]
+        assert sorted(r["name"] for r in remote["actions"]) == sorted(json.loads(policy.read_text())["actions"])
         api("agents", {"id": "research", "name": "Research", "description": "before"})
         revision = api("agents/research")["revision"]
 
         def manager(aid):
-            api(
-                "agents",
-                {
-                    "id": aid,
-                    "tools": [{"toolset": ts}],
-                    "grants": {"toolsets": [ts]},
-                    "default_services": [],
-                },
-            )
-            return api(
-                "sessions", {"agent_id": aid, "services": [ts], "workspaces": []}
-            )["id"]
+            choice = [{"ref": remote["ref"]}]
+            api("agents", {"id": aid, "allowed_selection": choice, "default_selection": []})
+            return api("sessions", {"agent_id": aid, "selection": choice})["id"]
 
         sid = manager("manager")
 
         def check_replica(path):
             return deploy.api(peer, path, (root / "ra/admin-token").read_text())
 
-        found = run_calls(sid, "search_tools", {"query": "remote-agent_list_agents"})
-        assert "remote-agent_list_agents" in str(found[0]["result"]), found[0].get(
+        found = run_calls(sid, "search_tools", {"query": "remote_agent_list_agents"})
+        assert "remote_agent_list_agents" in str(found[0]["result"]), found[0].get(
             "error"
         )
         assert any(
@@ -191,12 +173,12 @@ def scenario(bundle, root):
             for c in found
         ), [(c["tool_id"], c.get("error")) for c in found]
         assert all(
-            not t["function"]["name"].startswith("remote-agent_")
+            not t["function"]["name"].startswith("remote_agent_")
             for t in model.models[-1]["tools"]
         )
 
         def call(session, action, extra=""):
-            code = f"return tools.call('remote-agent_{action}', {{agent_id='research'{extra}}})"
+            code = f"return tools.call('remote_agent_{action}', {{agent_id='research'{extra}}})"
             calls = run_calls(session, "code_exec", {"code": code})
             assert calls[0]["external_dispatch"]["transport"] == "core"
             return calls
@@ -223,7 +205,7 @@ def scenario(bundle, root):
             sid,
             "code_exec",
             {
-                "code": "return tools.call('remote-agent_create_agent', {name='Fresh',spec={description='Assigned'}})"
+                "code": "return tools.call('remote_agent_create_agent', {name='Fresh',spec={description='Assigned'}})"
             },
         )
         fresh = next((a for a in api("agents") if a["name"] == "Fresh"), None)
@@ -238,7 +220,7 @@ def scenario(bundle, root):
             sid,
             "code_exec",
             {
-                "code": f"return tools.call('remote-agent_get_agent', {{agent_id='{fresh['id']}'}})"
+                "code": f"return tools.call('remote_agent_get_agent', {{agent_id='{fresh['id']}'}})"
             },
         )
         assert "Assigned" in str(read[0]["result"])
@@ -253,7 +235,7 @@ def scenario(bundle, root):
             ("list_events", f"run_id='{rid}'", rid),
             ("get_run", f"run_id='{rid}'", project_sid),
         ):
-            code = f"return tools.call('remote-agent_{action}', {{{selection}}})"
+            code = f"return tools.call('remote_agent_{action}', {{{selection}}})"
             calls = run_calls(sid, "code_exec", {"code": code})
             assert expected in str(calls[0].get("result")), [
                 (c["tool_id"], c.get("error"), str(c.get("result"))[:260])
@@ -263,7 +245,7 @@ def scenario(bundle, root):
         # update is needed to enable the new instance.
         source_table = ",".join(f"{k}={v!r}" for k, v in release.items())
         install = (
-            "return tools.call('remote-agent_install_plugin', {package='proof-tools',version='1',source={"
+            "return tools.call('remote_agent_install_plugin', {package='proof-tools',version='1',source={"
             + source_table
             + "}})"
         )
@@ -280,7 +262,7 @@ def scenario(bundle, root):
         plugin = check_replica("plugins/proof-tools")
         assert plugin["enabled"] is False
         enable = (
-            "return tools.call('remote-agent_update_plugin', {instance_id='proof-tools',patch={enabled=true},expected_revision='"
+            "return tools.call('remote_agent_update_plugin', {instance_id='proof-tools',patch={enabled=true},expected_revision='"
             + plugin["revision"]
             + "'})"
         )
@@ -294,7 +276,7 @@ def scenario(bundle, root):
                 flush=True,
             )
         print(
-            "Scoped Remote Agent Service discovery, Code Mode call and caller/field restrictions verified",
+            "Scoped Remote Agent instance discovery, Code Mode call and caller/field restrictions verified",
             flush=True,
         )
 
@@ -305,7 +287,7 @@ def scenario(bundle, root):
             "/api/v1/exec",
             (root / "ois/home-token").read_text(),
             {
-                "service": "ra-home",
+                "instance_ref": deploy.local_ref("ra-main","ra-home"),
                 "action": action,
                 "arguments": kwargs,
                 "expected_source": {
@@ -376,7 +358,7 @@ def scenario(bundle, root):
             rows = api("agents/assistant/workspaces")
             if len(rows) == n and all(set(p["actions"]) == SERVER_ACTIONS for p in rows):
                 return {
-                    p["alias"]: {k: p[k] for k in ("instance", "workspace_ref")}
+                    p["alias"]: {k: p[k] for k in ("ref", "workspace_ref")}
                     for p in rows
                 }
 
@@ -409,7 +391,7 @@ def scenario(bundle, root):
                 "workspace-managers/"
                 + manager["instance"]
                 + "/"
-                + manager["service"]
+                + manager["instance_ref"]
                 + "/"
             )
             api(
@@ -423,34 +405,35 @@ def scenario(bundle, root):
                 },
             )
             projects = choices(2)
+            targets = {p["alias"]: p["target"] for p in api("agents/assistant/workspaces")}
             assert (
                 first["local"] == projects["local"]
                 and first["local"] != projects["two"]
             )
             parallel = api(
                 "sessions",
-                {"agent_id": "assistant", "workspaces": list(projects.values())},
+                {"agent_id": "assistant", "selection": [{"ref": p["ref"]} for p in projects.values()]},
             )
-            assert len(parallel["workspaces"]) == 2 and not parallel["workspace"]
+            assert len(parallel["selection"]) == 2
             for name, project in projects.items():
                 single = api(
-                    "sessions", {"agent_id": "assistant", "workspaces": [project]}
+                    "sessions", {"agent_id": "assistant", "selection": [{"ref": project["ref"]}]}
                 )
                 cmd = (
                     f"[IO.File]::WriteAllText((Join-Path $PWD 'proof.txt'), '{name}')"
                     if os.name == "nt"
                     else f"printf '{name}' > proof.txt"
                 )
-                result = invoke(single["id"], name + "_exec_command", {"cmd": cmd})
+                result = invoke(single["id"], "exec_command", {"cmd": cmd})
                 assert result["exit_code"] == 0, result
             for name in reversed(projects):
                 assert (
-                    invoke(parallel["id"], name + "_read_file", {"path": "proof.txt"})[
+                    invoke(parallel["id"], "read_file", {"target": targets[name], "path": "proof.txt"})[
                         "text"
                     ]
                     == name
                 )
-                assert invoke(parallel["id"], name + "_list_skills", {}) is not None
+                assert invoke(parallel["id"], "list_skills", {"target": targets[name]}) is not None
             print(
                 "Two independently writable projects; shared session, filesystem and skills verified",
                 flush=True,
@@ -463,9 +446,9 @@ def scenario(bundle, root):
             selected = api(
                 "agents/assistant/tools/preview", {"session_id": parallel["id"]}
             )
-            assert not any(t.get("model_name", "").startswith("two_") for t in selected)
+            assert not any(t.get("target") == targets["two"] for t in selected)
             assert (
-                invoke(parallel["id"], "local_read_file", {"path": "proof.txt"})["text"]
+                invoke(parallel["id"], "read_file", {"target": targets["local"], "path": "proof.txt"})["text"]
                 == "local"
             )
             previous = (root / "ra/ois-id").read_text()
@@ -481,7 +464,7 @@ def scenario(bundle, root):
             )
             assert choices(2) == projects
             assert (
-                invoke(parallel["id"], "two_read_file", {"path": "proof.txt"})["text"]
+                invoke(parallel["id"], "read_file", {"target": targets["two"], "path": "proof.txt"})["text"]
                 == "two"
             )
             print(

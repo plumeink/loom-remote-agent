@@ -90,7 +90,7 @@ def submit(app, peer, url):
         },
     )
     sid = app.api("POST", "sessions", {"agent_id": "review"})["id"]
-    peer.steps.append(("checks_dci_dsubmit", {}))
+    peer.steps.append(("checks_ci_submit", {}))
     rid = app.send(sid, "Submit CI; analyze its final error.")["run_id"]
     app.wait(rid, ("waiting",), timeout=10)
     call = next(

@@ -90,12 +90,12 @@ class Wakeup(unittest.TestCase):
 
     def test_agent_sets_and_host_resumes_session_once_after_offline_deadline(self):
         first = {"key": "report", "at": at(int(time.time()) + 600), "reason": "Review build"}
-        responses = iter([tool("set_uwakeup", first), answer("scheduled"), answer("reviewed")])
+        responses = iter([tool("set_wakeup", first), answer("scheduled"), answer("reviewed")])
         self.provider.respond = lambda _: next(responses)
         rid = self.app.send(self.sid, "Remind me to review the build")["run_id"]
         self.assertEqual(self.app.wait(rid, timeout=15)["status"], "completed")
         tools = {t["function"]["name"]: t["function"] for t in self.provider.calls[0]["tools"]}
-        self.assertNotIn("separate_run", tools["set_uwakeup"]["parameters"]["properties"])
+        self.assertNotIn("separate_run", tools["set_wakeup"]["parameters"]["properties"])
         call, = self.api("GET", f"runs/{rid}/tool-calls")
         self.assertEqual(call["status"], "completed", call)
         self.assertEqual(call["result"], self.api("GET", self.path + "?key=report"))

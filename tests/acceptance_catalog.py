@@ -593,7 +593,7 @@ class CatalogAcceptance(unittest.TestCase):
                 extensions=config,
             )
             _, calls = self.run_tools(
-                self.session(a), ["return tools.call('%s', {})" % n for n in names]
+                self.session(a), ["return tools.call('%s', {})" % n.replace(".", "_") for n in names]
             )
             actual = {
                 c["tool_id"]: c["result"] for c in calls if c.get("tool_id") in names
@@ -680,13 +680,13 @@ class CatalogAcceptance(unittest.TestCase):
             ["remote.ci.search"],
         )
         search_sid = self.session("only-one-ci")
-        self.run_tools(search_sid, ["return tools.call('remote.ci.search',{})"])
+        self.run_tools(search_sid, ["return tools.call('remote_ci_search',{})"])
         self.assertEqual(self.peer.counts["/remote", "search"], 1)
         self.assertEqual(self.peer.counts["/otherremote", "search"], 0)
 
         def revoke_search(_):
             self.admin("PATCH", "agents/only-one-ci", {"grants": {"tools": []}})
-            return "return tools.call('remote.ci.search',{})"
+            return "return tools.call('remote_ci_search',{})"
 
         _, rejected = self.run_tools(search_sid, [revoke_search])
         self.assertTrue(
@@ -707,7 +707,7 @@ class CatalogAcceptance(unittest.TestCase):
         _, calls = self.run_tools(
             s,
             [
-                "local a=tools.call('home.check',{tag='v1.2.3-rc.1'});local b=tools.call('remote.ci.get_report',{});return {a=a,b=b}"
+                "local a=tools.call('home_check',{tag='v1.2.3-rc.1'});local b=tools.call('remote_ci_get_report',{});return {a=a,b=b}"
             ],
         )
         outer = next(c for c in calls if c["tool_id"] == "code_exec")
@@ -718,7 +718,7 @@ class CatalogAcceptance(unittest.TestCase):
         )
         self.assertEqual(self.peer.counts["/remote", "get_report"], 1)
         self.assertEqual(self.peer.counts["/otherremote", "search"], 0)
-        _, wrong = self.run_tools(s, [("remote_dci_dget_ureport", {})])
+        _, wrong = self.run_tools(s, [("remote_ci_get_report", {})])
         self.assertTrue(any(c["status"] == "failed" for c in wrong))
         self.assertEqual(self.peer.counts["/remote", "get_report"], 1)
         definition["description"] = "Accept formal tags and release candidates"
@@ -757,7 +757,7 @@ class CatalogAcceptance(unittest.TestCase):
             )
         )
         _, calls = self.run_tools(
-            s, ["return tools.call('home.check',{tag='v1.2.3-rc.1'})"]
+            s, ["return tools.call('home_check',{tag='v1.2.3-rc.1'})"]
         )
         self.assertIs(
             next(c["result"] for c in calls if c["tool_id"] == "home.check"), True
@@ -778,7 +778,7 @@ class CatalogAcceptance(unittest.TestCase):
                 [d["id"] for d in self.bound_tools("mixed")], ["home.check"]
             )
             _, local = self.run_tools(
-                s, ["return tools.call('home.check',{tag='v1.2.3'})"]
+                s, ["return tools.call('home_check',{tag='v1.2.3'})"]
             )
             self.assertTrue(
                 any(c["tool_id"] == "home.check" and c["result"] is True for c in local)
@@ -789,7 +789,7 @@ class CatalogAcceptance(unittest.TestCase):
 
         def revoke_after_model_input(_request):
             self.admin("PATCH", "agents/mixed", {"grants": {"tools": ["home.check"]}})
-            return "return tools.call('remote.ci.get_report',{})"
+            return "return tools.call('remote_ci_get_report',{})"
 
         _, calls = self.run_tools(s, [revoke_after_model_input])
         self.assertTrue(any(c["status"] == "failed" for c in calls))
@@ -825,11 +825,11 @@ class CatalogAcceptance(unittest.TestCase):
         _, calls = self.run_tools(
             sid,
             [
-                "return tools.call('self.get',{})",
-                "return tools.call('sessions.history',{})",
-                "return tools.call('events.search',{scope='current_agent_inbox'})",
+                "return tools.call('self_get',{})",
+                "return tools.call('sessions_history',{})",
+                "return tools.call('events_search',{scope='current_agent_inbox'})",
                 "return tools.call('write_note',{description='example',body='actual note'})",
-                "return tools.call('plugins.install',{id='attacker'})",
+                "return tools.call('plugins_install',{id='attacker'})",
             ],
         )
 
@@ -841,7 +841,10 @@ class CatalogAcceptance(unittest.TestCase):
         self.assertNotIn("DIRECT_ONLY", json.dumps(get("sessions.history")["result"]))
         self.assertEqual([e["id"] for e in get("events.search")["result"]], [e2])
         self.assertNotIn("OTHER_OWNER", json.dumps(calls))
-        self.assertEqual(get("plugins.install")["status"], "failed")
+        # No grant means there is no internal ID in this Run's directory.
+        denied = get("plugins_install")
+        self.assertEqual(denied["status"], "failed")
+        self.assertFalse(denied.get("result"))
         note_ref = get("write_note")["result"]["note_ref"]
         _, calls = self.run_tools(
             sid,
@@ -911,7 +914,7 @@ class CatalogAcceptance(unittest.TestCase):
         )
         sid = self.session("author")
         _, original = self.run_tools(
-            sid, ["return tools.call('cilog.build.build_report',{})"]
+            sid, ["return tools.call('cilog_build_build_report',{})"]
         )
         ref = next(
             c["result"]["note_ref"]
@@ -920,15 +923,15 @@ class CatalogAcceptance(unittest.TestCase):
         )
         package = """return function(loom) loom.register_tool({id='code',input_schema={type='object',properties={note_ref={type='string'}}},handler=function(ctx,args) return ctx.read_note(args.note_ref):match('E%d+') end}) end"""
         revision = self.api("GET", "agents/author")["revision"]
-        bind = "return tools.call('self.update',{expected_revision='%s',patch={tools={{toolset='loom.daily'},{toolset='plugins.authoring'},{toolset='loom.self'},{tool='extract.code'}}}})" % revision
+        bind = "return tools.call('self_update',{expected_revision='%s',patch={tools={{toolset='loom.daily'},{toolset='plugins.authoring'},{toolset='loom.self'},{tool='extract.code'}}}})" % revision
         _, calls = self.run_tools(
             sid,
             [
-                "return tools.call('harness.docs',{id='agent-authoring'})",
+                "return tools.call('harness_docs',{id='agent-authoring'})",
                 "return tools.call('search_notes',{keyword='build_report'})",
-                "return tools.call('plugins.install',{id='extract',version='1',manifest={},code=[[%s]]})"
+                "return tools.call('plugins_install',{id='extract',version='1',manifest={},code=[[%s]]})"
                 % package,
-                "return tools.call('plugins.set_enabled',{id='extract',version='1',enabled=true})",
+                "return tools.call('plugins_set_enabled',{id='extract',version='1',enabled=true})",
                 bind,
             ],
         )
@@ -936,7 +939,7 @@ class CatalogAcceptance(unittest.TestCase):
         _, calls = self.run_tools(
             sid,
             [
-                "return tools.call('extract.code',{note_ref='%s'})" % ref,
+                "return tools.call('extract_code',{note_ref='%s'})" % ref,
             ],
         )
         executed = next(c for c in calls if c["tool_id"] == "extract.code")
@@ -962,9 +965,9 @@ class CatalogAcceptance(unittest.TestCase):
         _, denied = self.run_tools(
             sid,
             [
-                "return tools.call('self.update',{id='stranger',expected_revision='bogus',patch={description='bad'}})",
-                "return tools.call('plugins.set_enabled',{id='cilog',enabled=false})",
-                "return tools.call('plugins.set_enabled',{id='extract',enabled=false})",
+                "return tools.call('self_update',{id='stranger',expected_revision='bogus',patch={description='bad'}})",
+                "return tools.call('plugins_set_enabled',{id='cilog',enabled=false})",
+                "return tools.call('plugins_set_enabled',{id='extract',enabled=false})",
             ],
         )
         self.assertEqual(
@@ -982,7 +985,7 @@ class CatalogAcceptance(unittest.TestCase):
 
         def disable_after_model_input(_):
             self.admin("PATCH", "plugins/extract", {"enabled": False})
-            return "return tools.call('extract.code',{note_ref='%s'})" % ref
+            return "return tools.call('extract_code',{note_ref='%s'})" % ref
 
         _, late = self.run_tools(sid, [disable_after_model_input])
         self.assertTrue(
@@ -1036,7 +1039,7 @@ class CatalogAcceptance(unittest.TestCase):
             agent = "recover-" + name
             self.agent(agent, [{"tool": qualified}], {"tools": [qualified]})
             sid = self.session(agent)
-            self.peer.steps.append("return tools.call('%s',{build='B42'})" % qualified)
+            self.peer.steps.append("return tools.call('%s',{build='B42'})" % qualified.replace(".", "_"))
             eid = self.event("wait for the final report " + name)
             delivery = {"target": {"session_id": sid}, "action": "start_run"}
             if name == "unknown":
@@ -1264,7 +1267,7 @@ class CatalogAcceptance(unittest.TestCase):
                 "properties": {"revision": {"type": "integer"}},
             }
             self.admin("POST", connection + "/refresh", {})
-            return "return tools.call('late.ci.new_name',{})"
+            return "return tools.call('late_ci_new_name',{})"
 
         _, calls = self.run_tools(self.session("lateagent"), [change_signature])
         self.assertTrue(
@@ -1284,7 +1287,7 @@ class CatalogAcceptance(unittest.TestCase):
             {"imports": [{"name": "new_name", "requires_approval": True}]},
         )
         self.admin("POST", connection + "/refresh", {})
-        self.peer.steps.append("return tools.call('late.ci.new_name',{})")
+        self.peer.steps.append("return tools.call('late_ci_new_name',{})")
         sid = self.session("lateagent")
         eid = self.event("hold original call at the approval boundary")
         rid = self.api(
@@ -1368,7 +1371,7 @@ class CatalogAcceptance(unittest.TestCase):
         names = ["two.ci.search", "two.docs.search"]
         self.agent("two-agent", [{"tool": x} for x in names], {"tools": names})
         self.run_tools(
-            self.session("two-agent"), ["return tools.call('%s',{})" % x for x in names]
+            self.session("two-agent"), ["return tools.call('%s',{})" % x.replace(".", "_") for x in names]
         )
         self.assertEqual(self.peer.counts["/two-ci", "search"], 0)
         self.assertEqual(self.peer.counts["/two-ci-new", "search"], 1)
@@ -1494,14 +1497,14 @@ class CatalogAcceptance(unittest.TestCase):
         sid = self.session("direct-agent")
         run, calls = self.run_tools(
             sid, [
-                ("direct_drecord", {}),
-                "return tools.call('direct.record', {})",
+                ("direct_record", {}),
+                "return tools.call('direct_record', {})",
             ],
         )
         model_calls = self.api("GET", f"runs/{run['id']}/model-calls")
         self.assertCountEqual(
             [t["function"]["name"] for t in model_calls[0]["tools"]],
-            ["direct_drecord", "code_exec", "self_dget", "self_dcapabilities", "self_dhistory", "context_dpreview", "search_tools", "refresh_context"],
+            ["direct_record", "code_exec", "self_get", "self_capabilities", "self_history", "context_preview", "search_tools", "refresh_context"],
         )
         native, outer, child = calls
         self.assertEqual((native["entry"], native["tool_id"]), ("direct", "direct.record"))
@@ -1513,7 +1516,7 @@ class CatalogAcceptance(unittest.TestCase):
 
         def revoke_before_dispatch(_):
             self.admin("PATCH", "agents/direct-agent", {"grants": {"tools": []}})
-            return "return tools.call('direct_drecord', {})"
+            return "return tools.call('direct_record', {})"
 
         _, denied = self.run_tools(sid, [revoke_before_dispatch])
         rejected = next(c for c in denied if c["entry"] == "program")

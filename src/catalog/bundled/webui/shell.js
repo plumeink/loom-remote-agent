@@ -5,7 +5,8 @@ window.createLoomShell = function createLoomShell(client) {
   const nav = el('desk-nav');
   let generation = 0, tools = [], sessions = [], actions = [], selected = 0;
   const toolName = t => t.model_name || (t.source === 'oi' && t.binding?.member) || t.id;
-  const toolDetail = t => ((t.source === 'oi' && !t.direct) ? 'Code Mode · ' : '') + (t.description || t.id);
+  const toolTarget = t => t.target ? ' target="' + t.target + '"' : '';
+  const toolDetail = t => [t.target, t.source === 'oi' && !t.direct && 'Code Mode', t.description || t.id].filter(Boolean).join(' · ');
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   el('quick-open').querySelector('kbd').textContent = mac ? '⌘ K' : 'Ctrl K';
 
@@ -35,7 +36,7 @@ window.createLoomShell = function createLoomShell(client) {
     }
     add('操作','新建会话','',client.newChat);
     if(isAdmin) add('操作','添加设备','Windows · 设备与工作区',()=>client.openDesk('workspaces'));
-    if(isAdmin) add('操作','接入 OI','连接主机 · 发现 OIS Service 并授权给 Agent',()=>client.openDesk('oi'));
+    if(isAdmin) add('操作','接入 OI','连接主机 · 查看已发布的应用和工作区',()=>client.openDesk('oi'));
     for(const b of nav.querySelectorAll('[data-section]:not([data-section="oi"])'))
       add('管控台',b.lastElementChild.textContent,b.dataset.section,()=>b.click());
     for(const s of sessions)
@@ -49,14 +50,14 @@ window.createLoomShell = function createLoomShell(client) {
         const agent=client.currentAgent();
         const granted=await client.listTools();
         if (client.currentAgent()!==agent) return;
-        const current=granted?.find(item=>item.id===t.id && toolName(item)===name);
+        const current=granted?.find(item=>item.id===t.id && item.target===t.target && toolName(item)===name);
         if(!current) throw new Error('当前 Agent 的工具已变化，请重新选择。');
         const hint=current.webui?.suggestion;
         const label=typeof hint?.label==='string' && hint.label.trim();
         const prompt=typeof hint?.prompt==='string' && hint.prompt.trim();
         const fallback = current.source === 'oi' && !current.direct ?
-          '请用 search_tools 查找 '+name+'，说明如何通过 Code Mode 调用它。' :
-          '请告诉我 '+name+' 能做什么，以及它需要哪些参数。';
+          '请用 search_tools 查找 '+name+'，说明如何通过 Code Mode 调用它'+toolTarget(t)+'。' :
+          '请告诉我 '+name+toolTarget(t)+' 能做什么，以及它需要哪些参数。';
         await client.draft(label && label.length<=64 && prompt && prompt.length<=1200 ? prompt : fallback,agent);
       });
     }
@@ -167,7 +168,7 @@ window.createLoomShell = function createLoomShell(client) {
       if(version!==stamp||prompt.value.slice(0,prompt.selectionStart)!==before||document.activeElement!==prompt)return;
       for(const t of available) {
         const name=toolName(t);
-        if(name)rows.push({label:name,meta:toolDetail(t),insert:name+' '});
+        if(name)rows.push({label:name,meta:toolDetail(t),insert:name+toolTarget(t)+' '});
       }
     }
     range={start:end-match[2].length-1,end};position=0;

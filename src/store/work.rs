@@ -29,7 +29,7 @@ const RUN_FIXED: &[&str] = &[
     "agent_snapshot",
     "workspace",
     "workspaces",
-    "services",
+    "selection",
     "oi_bindings",
     "tool_directory_revision",
     "refresh_base_call_id",
@@ -205,9 +205,22 @@ fn refresh_tools(
         run["tool_directory_revision"] = json!(next);
         run["reserved_oi_names"] = selection["reserved_oi_names"].clone();
         run["oi_bindings"] = selection["oi_bindings"].clone();
-        run["workspace_diagnostic"] = selection["workspace_diagnostic"].clone();
     }
-    Ok(changed)
+    // Identical members can represent different choices (whole vs. explicit)
+    // or a new diagnostic. Save that view without advancing the tool revision.
+    let mut dirty = changed;
+    for key in [
+        "workspace",
+        "workspaces",
+        "selection",
+        "workspace_diagnostic",
+    ] {
+        if run[key] != selection[key] {
+            run[key] = selection[key].clone();
+            dirty = true;
+        }
+    }
+    Ok(dirty)
 }
 
 fn complete_refresh(c: &Connection, run: &Value, mut call: Value, receipt: Value) -> Result<Value> {
@@ -389,7 +402,7 @@ impl Store {
             let revision = run["tool_directory_revision"].as_u64().unwrap_or(0);
             if (selection.is_some() || receipt.get("skills").is_some())
                 && (revision != call["tool_directory_revision"].as_u64().unwrap_or(0)
-                    || ["id", "agent_id", "workspace", "workspaces", "services"]
+                    || ["id", "agent_id", "selection"]
                         .iter()
                         .any(|k| current[*k] != session[*k]))
             {
@@ -875,10 +888,12 @@ pub(super) fn tool_history(
             .find(|tool| tool["id"] == call["tool_id"])?
             .get("binding")
     });
-    if let Some(scope) = binding.and_then(|b| {
-        b["workspace"]["alias"]
-            .as_str()
-            .or_else(|| b["service"].as_str())
+    if let Some(scope) = call["target"].as_str().or_else(|| {
+        binding.and_then(|b| {
+            b["workspace"]["alias"]
+                .as_str()
+                .or_else(|| b["instance_ref"].as_str())
+        })
     }) {
         item["tool_scope"] = json!(scope);
     }

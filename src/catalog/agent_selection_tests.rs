@@ -75,7 +75,7 @@ fn oi_fixture() -> (tempfile::TempDir, Catalog) {
     c.save(
         "plugin",
         "office",
-        json!({"id":"office","enabled":true,"package":"internal-tools","version":"1.0.0"}),
+        json!({"id":"office","enabled":true,"package":"internal-tools","version":crate::catalog::OI_VERSION}),
         None,
         None,
     )
@@ -95,7 +95,7 @@ fn oi_fixture() -> (tempfile::TempDir, Catalog) {
         for action in ["read", "write"] {
             let key = format!("{set}.{action}");
             let tool = json!({"source":"oi","id":key,"toolset":set,"instance":"office","settings_revision":settings["revision"],
-                "binding":{"service":service,"member":action,"manager":service=="manage"}});
+                "binding":{"instance_ref":service,"member":action,"source":{"action":action,"app":service,"channel":"desk"},"manager":service=="manage"}});
             c.save("tool", &key, tool, None, None).unwrap();
             members.push(key);
         }
@@ -105,78 +105,126 @@ fn oi_fixture() -> (tempfile::TempDir, Catalog) {
 }
 
 #[test]
-fn oi_toolset_selection_requires_a_grant_without_broadening_member_access() {
+fn agent_and_session_choose_members_without_ambient_access() {
     let (_home, c) = oi_fixture();
-    let tools =
-        json!([{"toolset":"office.docs"},{"toolset":"office.browser"},{"toolset":"loom.daily"}]);
-    let denied = c
-        .create_agent(
-            "qa",
-            false,
-            json!({"id":"worker","tools":tools,"grants":{"toolsets":["office.docs"]}}),
-        )
-        .unwrap_err();
-    assert!(
-        denied.starts_with("invalid:")
-            && denied.contains("office.docs")
-            && denied.contains("office.browser")
-            && !denied.contains("loom.daily"),
-        "{denied}"
+    let agent = c.create_agent("qa", true, json!({"id":"worker"})).unwrap();
+    assert!(c.capabilities_for("qa", false, "worker", true).is_err());
+    assert_eq!(
+        c.capabilities_for("qa", false, "worker", false).unwrap(),
+        json!([])
     );
-    let agent = c
-        .create_agent(
+    let rows = c.capabilities_for("qa", true, "worker", true).unwrap();
+    let reference = |app: &str| array(&rows).find(|r| r["app"] == app).unwrap()["ref"].clone();
+    let docs = reference("docs");
+    let browser = reference("browser");
+    let allowed = json!([{"ref":docs},{"ref":browser,"actions":["read"]}]);
+    let defaults = json!([{"ref":docs,"actions":["write"]}]);
+    for input in [
+        json!({"allowed_selection":allowed}),
+        json!({"spec":{"allowed_selection":allowed}}),
+    ] {
+        let mut input = input;
+        input["id"] = json!("forged");
+        assert!(c.create_agent("qa", false, input).is_err());
+    }
+    assert!(
+        c.patch_agent("qa", false, "worker", json!({"allowed_selection":allowed}))
+            .is_err()
+    );
+    assert!(
+        c.prepare_selection(&agent, None, &json!({"selection":defaults}))
+            .is_err()
+    );
+    let a = c
+        .patch_agent(
             "qa",
             true,
-            json!({"id":"worker","grants":{"toolsets":["office.docs"]}}),
+            "worker",
+            json!({"allowed_selection":allowed,"default_selection":defaults}),
         )
         .unwrap();
-    let denied = c
-        .patch_agent("qa", false, "worker", json!({"tools":tools}))
-        .unwrap_err();
+    let rows = c.capabilities_for("qa", false, "worker", false).unwrap();
+    let item = array(&rows).find(|r| r["ref"] == browser).unwrap();
+    assert_eq!(item["whole"], false);
+    assert_eq!(item["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        c.prepare_selection(&a, None, &json!({})).unwrap()["selection"],
+        defaults
+    );
+    assert_eq!(
+        c.prepare_selection(&a, None, &json!({"selection":[]}))
+            .unwrap()["selection"],
+        json!([])
+    );
+    for input in [
+        json!({"selection":[{"ref":browser}]}),
+        json!({"selection":[{"ref":browser,"actions":["read","write"]}]}),
+        json!({"selection":[{"ref":docs,"actions":["read","read"]}]}),
+        json!({"selection":[{"ref":docs,"actions":[]}]}),
+        json!({"selection":[{"ref":docs},{"ref":docs}]}),
+        json!({"selection":[{"ref":"office.docs"}]}),
+        json!({"services":[]}),
+        json!({"workspaces":[]}),
+        json!({"workspace":null}),
+    ] {
+        assert!(c.prepare_selection(&a, None, &input).is_err(), "{input}");
+    }
     assert!(
-        denied.contains("office.browser") && !denied.contains("office.docs"),
-        "{denied}"
+        c.patch_agent(
+            "qa",
+            false,
+            "worker",
+            json!({"default_selection":[{"ref":browser}]})
+        )
+        .is_err()
     );
-    assert_eq!(c.get_agent("qa", false, "worker").unwrap(), agent);
-    c.patch_agent("qa",true,"worker",json!({"tools":tools,"grants":{"toolsets":["office.docs"],"tools":["office.browser.read"]}})).unwrap();
-    let directory = c.tools("qa", false, "worker").unwrap();
-    assert!(array(&directory).any(|t| t["id"] == "office.browser.read"));
-    assert!(!array(&directory).any(|t| t["id"] == "office.browser.write"));
-}
-
-#[test]
-fn session_reports_agent_service_drift_without_widening_its_run_directory() {
-    let (_home, c) = oi_fixture();
-    let agent = c.create_agent("qa",true,json!({"id":"worker","tools":[{"toolset":"office.docs"}],"grants":{"toolsets":["office.docs"]}})).unwrap();
-    let mut session = c.prepare_selection(&agent, None, &json!({})).unwrap();
-    session["agent_id"] = json!("worker");
-    assert_eq!(session["services"], json!(["office.docs"]));
-    assert_eq!(c.unselected_toolsets("qa", &session).unwrap(), json!([]));
-    let agent = c.patch_agent("qa",true,"worker",json!({
-        "tools":[{"toolset":"office.docs"},{"toolset":"office.browser"},{"toolset":"office.manage"}],
-        "grants":{"toolsets":["office.docs","office.browser","office.manage"]}
-    })).unwrap();
-    assert_eq!(
-        c.unselected_toolsets("qa", &session).unwrap(),
-        json!(["office.browser"])
+    for old_binding in [
+        json!({"grants":{"tools":["office.docs.read"]}}),
+        json!({"grants":{"toolsets":["office.docs"]}}),
+        json!({"tools":[{"tool":"office.docs.read"}]}),
+        json!({"tools":[{"toolset":"office.docs"}]}),
+    ] {
+        assert!(c.patch_agent("qa", true, "worker", old_binding).is_err());
+    }
+    let new = c
+        .prepare_selection(&a, None, &json!({"selection":allowed}))
+        .unwrap();
+    let forged = json!({"selection":[{"ref":docs,"actions":["invented"]}]});
+    assert!(c.prepare_selection(&a, Some(&new), &forged).is_err());
+    assert!(
+        c.patch_agent(
+            "qa",
+            true,
+            "worker",
+            json!({"allowed_selection":forged["selection"]})
+        )
+        .is_err()
     );
-    assert!(c.unselected_toolsets("stranger", &session).is_err());
-    assert_eq!(
-        c.unselected_toolsets("qa", &json!({"agent_id":"worker","services":[]}))
-            .unwrap(),
-        json!(["office.browser", "office.docs"])
-    );
-    let contains_browser = |s| {
-        let (dir, _) = c.run_tools("qa", false, "worker", s).unwrap();
-        array(&dir).any(|t| t["id"] == "office.browser.read")
+    let old = c.freeze_selection(&a, &new).unwrap();
+    let contains = |snapshot: &Value, name: &str| {
+        let (dir, _) = c.run_tools("qa", false, "worker", snapshot).unwrap();
+        array(&dir).any(|t| t["id"] == name)
     };
-    assert!(!contains_browser(&session));
-    let updated = c
-        .prepare_selection(
-            &agent,
-            Some(&session),
-            &json!({"services":["office.docs","office.browser"]}),
+    assert!(contains(&old, "office.browser.read"));
+    assert!(!contains(&old, "office.browser.write"));
+    let next = c
+        .patch_agent(
+            "qa",
+            true,
+            "worker",
+            json!({"allowed_selection":[{"ref":docs}]}),
         )
         .unwrap();
-    assert!(contains_browser(&updated));
+    assert!(!contains(&old, "office.browser.read"));
+    assert!(contains(&old, "office.docs.write"));
+    assert_eq!(
+        c.prepare_selection(&next, Some(&new), &json!({})).unwrap(),
+        new
+    );
+    assert!(c.prepare_selection(&next, None, &new).is_err());
+    let updated = c
+        .prepare_selection(&next, Some(&new), &json!({"selection":defaults}))
+        .unwrap();
+    assert!(!contains(&updated, "office.docs.read"));
+    assert!(contains(&updated, "office.docs.write"));
 }

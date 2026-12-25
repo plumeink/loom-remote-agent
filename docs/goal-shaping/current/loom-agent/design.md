@@ -16,11 +16,11 @@ RA 内嵌 Loom Core 管理通用事件与插件机制，自身保留运行状态
 
 RA 发行程序可用脚本或 Compose 部署 RA 与 OI，也可复用独立 OI。RA 提供获准的 HOME 文件视图，分布式环境由各副本共用 PostgreSQL 中的资源和修订。仅在明确按文件维护 Agent 定义时开放 `ra-home`，与 WebUI 使用相同的校验。自动装包、发布和使用的范围见[设备接入共识](../oi-workspace-tools/design.md)。
 
-RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既可使用 Service，也可按授权把自己的能力登记为 App。独立 OIC 负责托管本机应用。两者共用 Service 的固定来源和授权规则，无需按产品或通信方式区分成员。
+RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既可调用其他 App 实例，也可按授权把自己的能力登记为 App。独立 OIC 负责托管本机应用。两者共用实例的固定来源和授权规则，无需按产品或通信方式区分成员。
 
 工具回执只推进原 ToolCall。外部应用调用获准的 Agent 入口时，RA 对同一次决定只可靠收件一次，再按自己的规则选择 Session、决定是否推理。收件成功与 Run 完成分别核验。[双向架构](../../../spec/architecture/oi-integration.md) · [目标验收](../../../spec/goals/project.md#oi-interop)
 
-模型可以用 `code_exec` 临时组合本轮工具，也可在获授管理权限后保存、测试和发布可复用程序。官方 `code-mode` OIApp 执行受限 Lua、管理代码修订及程序实例的 Action。OIS 另行决定 Service 发布和授权。RA 只保留工具目录、调用与上下文，按原 Run 处理受限委托和审批。保存程序不会保存会话权限。[Code Mode 委托与恢复](../../../spec/architecture/oi-integration.md#code-mode)
+模型可以用 `code_exec` 临时组合本轮工具，也可在获授管理权限后保存、测试和发布可复用程序。官方 `code-mode` OIApp 执行受限 Lua、管理代码修订及程序实例的 Action。OIS 核实实例登记后按声明自动发布，消费权限另行核验。RA 只保留工具目录、调用与上下文，按原 Run 处理受限委托和审批。保存程序不会保存会话权限。[Code Mode 委托与恢复](../../../spec/architecture/oi-integration.md#code-mode)
 
 ## 第一期交付目标
 
@@ -34,8 +34,8 @@ RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既�
 
 ### 自己的配置与 RA 管理
 
-- **查看和调整自己。** RA 内置 `loom.self`，运行上下文确定当前 Agent。默认可自查，所有者按字段授权修改。所有者指令与自写指令分别保存，Agent 只维护后者。它可以在获准范围内调整工具绑定和默认选择，预览、查历史、恢复修订。指令可显式[刷新到当前 Run](../../../spec/reference/agent-management.md#refresh-context)，未刷新时由下一 Run 采用。模型从下一 Run 生效，工作区与 Service 默认值供以后创建会话时采用。
-- **管理 RA 的其他资源。** 通过内嵌 OIC SDK 提供 `remote-agent` App。管理员按需发布成员和目标范围，使用者选择获准的 Service 即可。Agent 沿用工具搜索与 Code Mode。管理其他 Agent、投递消息、查询或控制运行、查看目录和管理插件可以分别授权。日常会话历史、直接收件和 Note 仍按当前会话或 Agent 的权限读取。
+- **查看和调整自己。** RA 内置 `loom.self`，运行上下文确定当前 Agent。默认可自查，所有者按字段授权修改。所有者指令与自写指令分别保存，Agent 只维护后者。它可以在获准范围内调整工具绑定和默认选择，预览、查历史、恢复修订。指令可显式[刷新到当前 Run](../../../spec/reference/agent-management.md#refresh-context)，未刷新时由下一 Run 采用。模型从下一 Run 生效，默认能力选择供以后创建会话时采用。
+- **管理 RA 的其他资源。** 通过内嵌 OIC SDK 提供 `remote-agent` App。管理员限定成员和目标范围，使用者选择获准的实例或操作。Agent 沿用工具搜索与 Code Mode。管理其他 Agent、投递消息、查询或控制运行、查看目录和管理插件可以分别授权。日常会话历史、直接收件和 Note 仍按当前会话或 Agent 的权限读取。
 - **维护同一份定义。** 内置工具、WebUI/API、OI 管理操作和显式使用的 RA HOME 文件视图共享资源校验、修订和审计。普通项目文件不改变 RA 运行配置。模型无需选择文件路径或重复提交。停用原有特权模板，保留已有 Agent、历史和实际授权。[目标与验收](../../../spec/goals/agent-management.md) · [工具与旧配置迁移](../../../spec/reference/agent-management.md)
 
 消费配置的插件包独立声明 `agent_config_schema`，其他提供方的模板也可预填相应字段。创建时按目标插件实例校验 `spec.extensions.<instance-id>`，宿主调用该实例时，只将当前 Agent 对应修订的那份数据传入其 `ctx.agent_config`。实例 Settings 继续由实例管理。同包的其他实例、同一实例处理的其他 Agent 各有自己的配置范围。
@@ -44,11 +44,11 @@ RA 内嵌官方 OIC SDK，复用本进程 Core 实现 OIS 标准协议。它既�
 
 Agent 可调用的操作统一称为 Tool。内置工具处理自我管理、会话、历史、Note、Goal 和上下文。宿主插件可在受限扩展点运行 Lua。外部设备、第三方 MCP 和需要操作执行环境的工具由 OI 发布，RA 从授权目录发现成员。模型无需配置传输方式或接触凭据。
 
-工作区与普通 Service 分别多选。默认范围、Session 实选、当前授权和来源状态共同决定可用工具。每个 ToolCall 固定执行者与版本，派发时复核授权，回执按原调用接回。[工作区与 Service](../oi-workspace-tools/design.md)
+Agent 和 Session 按应用或设备选项目、实例及操作。Agent 允许范围、Session 实选、当前授权和来源状态共同决定可用工具，RA 动态生成本轮 Env。每个 ToolCall 固定执行者与版本，派发时复核授权，回执按原调用接回。[项目与独立 App 实例](../oi-workspace-tools/design.md)
 
-部署者可以在工具管理实例中维护显式成员表，组合来自不同来源的工具。Agent 可绑定整组或单项。宿主按稳定 ID 去重，并按本轮授权、来源状态与绑定开启状态生成目录。初次应用时，明确不存在的成员使该修订无法生效，待发现的远端引用保留为待解析。生效后某个来源失联，集合保留该引用，其他获准成员仍可使用。撤下集合只撤其绑定与共用说明。[混合工具集规则](../../../spec/reference/tool-sources.md#mixed-toolset)
+部署者可以在工具管理实例中维护显式成员表，组合来自不同来源的工具。Agent 可绑定整组或单项。若引用 OI 工具，仍须满足实例授权与会话选择，不得借工具集绕开这些限制。宿主按稳定 ID 去重，并按本轮授权、来源状态与绑定开启状态生成目录。初次应用时，明确不存在的成员使该修订无法生效，待发现的远端引用保留为待解析。生效后某个来源失联，集合保留该引用，其他获准成员仍可使用。撤下集合只撤其绑定与共用说明。[混合工具集规则](../../../spec/reference/tool-sources.md#mixed-toolset)
 
-工作区获准的标准成员默认支持直接调用，有获准执行器时也可在 Code Mode 使用。普通 Service 与工作区扩展成员默认用 `search_tools` 发现，再用 `code_exec`。缺少执行器时不把这些成员改成直接调用。内置工具仍按 RA 权限提供。[装配与命名](../../../spec/reference/oi-http-workspaces.md#tool-exposure)
+工作区获准的标准成员默认支持直接调用，有获准执行器时也可在 Code Mode 使用。独立 App 与工作区扩展成员默认用 `search_tools` 发现，再用 `code_exec`。缺少执行器时不把这些成员改成直接调用。内置工具仍按 RA 权限提供。[装配与命名](../../../spec/reference/oi-http-workspaces.md#tool-exposure)
 
 ### Skill
 

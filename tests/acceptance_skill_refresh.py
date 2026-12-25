@@ -19,7 +19,7 @@ class SkillPeer(ManagedPeer):
             return self.reply({}, 403)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append(body)
-        if body.get("workspace", {}).get("workspace_ref") == "broken":
+        if body["instance_ref"] == "project-linux-broken":
             return self.reply({"error": {"code": "FORBIDDEN", "message": "private error"}}, 403)
         return self.reply({"call_id": "list-" + str(len(self.server.calls)),
                            "result": self.server.result})
@@ -36,11 +36,11 @@ class SkillRefresh(unittest.TestCase):
         modern = project("dev", "dev")
         modern["metadata"].update({"workspace_id": "dev", "alias": "dev"})
         modern["actions"] = [member("skills-dev", "list_skills"), member("other", "read_skill")]
-        peer.catalog = [modern, managed("local", "r1", "home", "other"),
+        peer.catalog = [modern, managed("local", "r1", "home"), managed("local", "r1", "other"),
                         managed("linux", "r1", "broken"),
                         managed("remote", "r1", "plain", skills=False)]
-        for service in peer.catalog:
-            for action in service["actions"]:
+        for instance in peer.catalog:
+            for action in instance["actions"]:
                 if action["source"]["action"] == "list_skills":
                     action["inputSchema"]["properties"] = {"limit": {"type": "integer"}}
         threading.Thread(target=peer.serve_forever, daemon=True).start()
@@ -58,7 +58,7 @@ class SkillRefresh(unittest.TestCase):
                 "realm": "qa", "endpoint": "ois", "peer": "ra", "origin": base,
                 "consumer_token_env": "LOOM_OI_LOCAL_WORKSPACE_TOKEN",
                 "redis_url": "redis://127.0.0.1:1", "key": "test-skill-peer",
-                "approval_services": ["ra-workspace-local"]
+                "approval_instances": ["project-local-home"]
             }})
         self.ra = self.enterContext(Instance(env))
         self.ra.api("POST", "agents", {"id": "reader"})
@@ -66,12 +66,12 @@ class SkillRefresh(unittest.TestCase):
         while not (choices := self.ra.api("GET", "agents/reader/workspaces")):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.1)
-        self.choices = {p["workspace_ref"]: {k: p[k] for k in ("instance", "workspace_ref")}
+        self.choices = {p["workspace_ref"]: {"ref": p["ref"]}
                         for p in choices}
 
     def begin(self, *projects):
         sid = self.ra.api("POST", "sessions", {
-            "agent_id": "reader", "workspaces": [self.choices[p] for p in projects],
+            "agent_id": "reader", "selection": [self.choices[p] for p in projects],
         })["id"]
         return sid, self.ra.send(sid, "refresh skills")["run_id"]
 
@@ -104,8 +104,9 @@ class SkillRefresh(unittest.TestCase):
         self.assertEqual(len(first["index"][0]["items"][0]["description"]), 160)
         self.assertEqual([second[k] for k in ("added", "changed", "removed")], [1, 1, 1])
         self.assertEqual(run["skill_index"], second["index"])
-        self.assertEqual(second["index"][0]["read_tool"], "local_read_skill")
-        self.assertEqual([c["action"] for c in self.peer.calls], ["list_skills_home"] * 2)
+        self.assertEqual(second["index"][0]["read_tool"], "read_skill")
+        self.assertEqual(second["index"][0]["target"], "local/home")
+        self.assertEqual([(c["instance_ref"], c["action"]) for c in self.peer.calls], [("project-local-home", "list_skills")] * 2)
         self.assertTrue(all(0 < c["arguments"]["limit"] <= 24 for c in self.peer.calls))
         self.model.respond = lambda _: answer("done")
         self.ra.wait(self.ra.send(sid, "next Run")["run_id"], timeout=15)
@@ -128,8 +129,8 @@ class SkillRefresh(unittest.TestCase):
                 self.assertEqual({i["code"] for i in result["issues"]},
                                  {"SKILLS_UNAVAILABLE", "LIST_SKILLS_FAILED"})
                 self.assertNotIn("private error", str(result))
-        self.assertCountEqual([c["action"] for c in self.peer.calls],
-                              ["list_skills_home", "list_skills_broken"])
+        self.assertCountEqual([c["instance_ref"] for c in self.peer.calls],
+                              ["project-local-home", "project-linux-broken"])
 
     def test_grant_revoked_after_model_request_never_dispatches(self):
         self.start()
@@ -137,7 +138,7 @@ class SkillRefresh(unittest.TestCase):
         def respond(payload):
             if payload["messages"][-1]["role"] == "tool":
                 return answer("done")
-            self.ra.api("PATCH", "agents/reader", {"workspace_policy": "none"}, "admin-token")
+            self.ra.api("PATCH", "agents/reader", {"allowed_selection": []}, "admin-token")
             return tool("refresh_context", {"scopes": ["skills"]})
 
         self.model.respond = respond
@@ -149,7 +150,7 @@ class SkillRefresh(unittest.TestCase):
         self.assertEqual(result["index"], [])
         self.assertEqual(self.peer.calls, [])
 
-    def test_dedicated_service_uses_revision_and_keeps_references_on_issuing_app(self):
+    def test_project_instance_uses_revision_and_keeps_references_on_issuing_app(self):
         self.start()
         self.peer.result = {"items": [{"ref": "r", "name": "one", "description": "text"}]}
         replies = iter([tool("refresh_context", {}), answer("done")])
@@ -161,7 +162,8 @@ class SkillRefresh(unittest.TestCase):
         self.assertEqual(call["expected_revision"], "r1")
         self.assertEqual(call["expected_source"]["app"], "skills-dev")
         page, = run["skill_index"]
-        self.assertEqual(page["list_tool"], "dev_list_skills")
+        self.assertEqual(page["list_tool"], "list_skills")
+        self.assertEqual(page["target"], "mac/dev")
         self.assertNotIn("read_tool", page)
 
     def test_core_child_is_approved_before_dispatch_and_denial_resumes_parent(self):
@@ -191,7 +193,8 @@ class SkillRefresh(unittest.TestCase):
                 time.sleep(0.05)
             command, = [json.loads(row[0]) for row in rows]
             self.assertEqual(command["request_id"], child["id"])
-            self.assertEqual(command["payload"]["action"], "list_skills_home")
+            self.assertEqual(command["payload"]["action"], "list_skills")
+            self.assertEqual(command["payload"]["instance_ref"], "project-local-home")
         self.assertEqual(self.peer.calls, [])
 
 

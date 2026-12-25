@@ -65,7 +65,8 @@ async function main() {
     await shot('device-ready');
     await p.locator('#device-new-session').click();
     const dialog=p.locator('#new-session-dialog');
-    const target=dialog.getByLabel(/deskone/);
+    const target=dialog.locator('.cap-row[data-kind=workspace]').filter({hasText:'deskone'})
+      .locator(':scope > .cap-line input[data-col=select]');
     await target.waitFor();
     assert(!await target.isChecked());
     await target.check();

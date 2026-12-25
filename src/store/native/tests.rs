@@ -25,7 +25,6 @@ fn app(home: &Path) -> App {
         note_threshold: 4096,
         note_budget: 8192,
         notification_targets: vec![],
-        workspace_service: None,
     };
     App {
         db: Store::open(":memory:").unwrap(),
@@ -46,7 +45,7 @@ fn endpoint(id: &str) -> Endpoint {
 }
 
 fn body() -> Value {
-    json!({"service":"project","action":"write_file","expected_source":{
+    json!({"instance_ref":"project","action":"write_file","expected_source":{
         "channel":"server","app":"files","action":"write_file"
     },"arguments":{"path":"shared.md","text":"sample"}})
 }
@@ -77,23 +76,35 @@ fn workspace_subject_comes_from_the_run_and_stays_outside_tool_arguments() {
     let (_, _, work) = setup(&store);
     let peer = endpoint("office");
     let args = json!({"path":"report.md","content":"data"});
-    let call = store.record_call(&work, "tool_call",
-        json!({"call_key":"business","tool_id":"office.write_file","arguments":args})).unwrap();
+    let call = store
+        .record_call(
+            &work,
+            "tool_call",
+            json!({"call_key":"business","tool_id":"office.write_file","arguments":args}),
+        )
+        .unwrap();
     let id = call["id"].as_str().unwrap();
     let mut request = body();
     request["arguments"] = args.clone();
     let tool = json!({"binding":{"managed":{"directory_policy":{"mode":"per_subject","subject_kind":"session"}},
-        "service":"project","member":"write_file","source":request["expected_source"],"expected_revision":"rev"}});
+        "instance_ref":"project","member":"write_file","source":request["expected_source"],"expected_revision":"rev"}});
     let tracking = json!({"binding":tool["binding"],"idempotency_key":id});
     let request = Catalog::invocation(&tool, &args, &tracking);
-    store.submit_native(&work, id, &peer, tracking, request).unwrap();
-    let cmd = store.read(|c| Ok(peer.existing(c, &store.journal, id).unwrap().unwrap().0)).unwrap();
+    store
+        .submit_native(&work, id, &peer, tracking, request)
+        .unwrap();
+    let cmd = store
+        .read(|c| Ok(peer.existing(c, &store.journal, id).unwrap().unwrap().0))
+        .unwrap();
     let payload = &cmd["payload"];
     assert_eq!(payload["arguments"], args);
     assert_eq!(payload["idempotency_key"], id);
-    assert_eq!(payload["invocation"], json!({
-        "caller":{"issuer":store.instance_id().unwrap(),"subject":"actor1.dQ.cmVhZGVy"}
-    }));
+    assert_eq!(
+        payload["invocation"],
+        json!({
+            "caller":{"issuer":store.instance_id().unwrap(),"subject":"actor1.dQ.cmVhZGVy"}
+        })
+    );
     assert_eq!(payload["session_id"], work.run["session_id"]);
     assert!(payload.get("subject").is_none());
 }
@@ -411,24 +422,27 @@ async fn signed_executor_can_delegate_only_the_advertised_nonlocal_names() {
 }
 
 #[tokio::test]
-async fn mixed_alias_and_id_local_receipts_are_audited_under_the_same_tool_once() {
+async fn same_name_local_receipts_are_audited_under_the_selected_targets_once() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());
     let store = &app.db;
     let (_, rid, work) = setup(store);
     let ep = endpoint("east");
     let id = "east.loom-devops.status";
-    let alias = "loom-devops_status";
-    let source = json!({"app":"devops","action":"status","channel":"ops"});
-    let tool = json!({"source":"oi","id":id,"model_name":alias,"revision":"r1",
-        "binding":{"service":"loom-devops","member":"status","source":source}});
+    let alias = "devops_status";
+    let tool = |host: &str, id: &str| {
+        json!({"id":id,"source":"oi","target":format!("{host}/devops"),"model_name":alias,"revision":"r1",
+        "binding":{"instance_ref":"loom-devops","member":"status","source":{"app":"devops","action":"status","channel":host}}})
+    };
+    let a = tool("a", id);
+    let b = tool("b", "west.loom-devops.status");
     let call = store.record_call(&work,"tool_call",json!({
-        "call_key":"parallel","tool_id":"code_exec","arguments":{"code":"return 1"},"directory":[tool]
+        "call_key":"parallel","tool_id":"code_exec","arguments":{"code":"return 1"},"directory":[a,b]
     })).unwrap();
     let pid = call["id"].as_str().unwrap();
-    let target = json!({"service":"loom-devops","action":"status","expected_source":source});
+    let target = |tool: &Value| json!({"instance_ref":"loom-devops","action":"status","expected_source":tool["binding"]["source"]});
     let mut command = body();
-    command["local_bindings"] = json!({(id):target,(alias):target});
+    command["local_bindings"] = json!({(alias):{"selector":"target","required":true,"choices":{"a/devops":target(&a),"b/devops":target(&b)}}});
     store
         .submit_native(&work, pid, &ep, json!({}), command)
         .unwrap();
@@ -436,8 +450,8 @@ async fn mixed_alias_and_id_local_receipts_are_audited_under_the_same_tool_once(
         .read(|c| Ok(ep.existing(c, &store.journal, pid).unwrap().unwrap().0))
         .unwrap();
     let reply = envelope.receipt(1,"succeeded",json!({"result":["a","b"],"local_calls":[
-        {"action":alias,"child_id":"1","arguments":{},"call_id":"alias","status":"succeeded","result":"a"},
-        {"action":id,"child_id":"2","arguments":{},"call_id":"id","status":"succeeded","result":"b"}
+        {"action":alias,"child_id":"1","arguments":{"target":"a/devops"},"call_id":"alias","status":"succeeded","result":"a"},
+        {"action":alias,"child_id":"2","arguments":{"target":"b/devops"},"call_id":"id","status":"succeeded","result":"b"}
     ]})).unwrap();
     receive(&app, &ep, &reply).await;
     receive(&app, &ep, &reply).await;
@@ -452,13 +466,13 @@ async fn mixed_alias_and_id_local_receipts_are_audited_under_the_same_tool_once(
     assert!(
         children
             .iter()
-            .all(|c| c["tool_id"] == id && c["status"] == "completed")
+            .all(|c| c["arguments"] == json!({}) && c["status"] == "completed")
     );
-    for (cid, value) in [("alias", "a"), ("id", "b")] {
+    for (cid, value, tool_id) in [("alias", "a", id), ("id", "b", "west.loom-devops.status")] {
         assert!(
             children
                 .iter()
-                .any(|c| c["oi_call_id"] == cid && c["result"] == value)
+                .any(|c| c["oi_call_id"] == cid && c["result"] == value && c["tool_id"] == tool_id)
         );
     }
 }
@@ -518,12 +532,12 @@ fn dynamic_executor_requires_current_pairing_owner_and_agent_until_dispatch() {
     let settings = json!({"transport":"oi-http","ois_instance_id":"office-id","workspace_owner":"u","revision":"s1"});
     let source = json!({"channel":"server","app":"code-mode","action":"execute"});
     let raw = json!({"realm":"r","endpoint":"ois","peer":"ra","key":"test-only","redis_url":"redis://127.0.0.1/",
-        "executor":{"service":"runner","action":"run","expected_source":source,"agents":["other"]}});
+        "executor":{"instance_ref":"runner","action":"run","expected_source":source,"agents":["other"]}});
     let service = json!({"id":"runner","ready":true,"actions":[{"name":"run","source":source}]});
     let safe = prepare_binding(raw.clone(), &[service]).unwrap();
     assert!(safe["executor"].get("agents").is_none());
     assert!(prepare_binding(raw, &[]).unwrap().get("executor").is_none());
-    let ready = json!({"service":"runner","ready":true});
+    let ready = json!({"instance_ref":"runner","ready":true});
     let permitted = |owner: &str, agent: &str| matches!(store.executor(owner, agent), Ok(Some(_)));
     let publish = |binding: Option<Value>, service: Value| {
         store
@@ -624,7 +638,7 @@ fn dynamic_executor_requires_current_pairing_owner_and_agent_until_dispatch() {
     assert!(!permitted("u", "reader"));
     publish(
         Some(safe.clone()),
-        json!({"service":"runner","ready":false}),
+        json!({"instance_ref":"runner","ready":false}),
     );
     assert!(!permitted("u", "reader"));
     publish(Some(safe), ready);

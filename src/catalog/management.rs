@@ -7,14 +7,13 @@ const DEFAULTS: &[&str] = &[
     "description",
     "instructions.self",
     "tools",
-    "default_services",
-    "default_workspaces",
+    "default_selection",
     "extensions",
 ];
 const EXTRA: &[&str] = &["name", "avatar", "model", "inference"];
 
 pub(super) fn descriptor(name: &str) -> Value {
-    let patch = json!({"type":"object","minProperties":1,"description":"Only writable fields returned by self.get. Use {instructions:{self:...}} to change your working instructions."});
+    let patch = json!({"type":"object","minProperties":1,"description":"Only writable fields returned by self_get. Use {instructions:{self:...}} to change your working instructions."});
     let revision = json!({"type":"string","minLength":1});
     let cursor = json!({"type":"string"});
     let (description, properties, required) = match name {
@@ -24,8 +23,8 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!([]),
         ),
         "self.capabilities" => (
-            "Check grants and active selections for tools, toolsets, workspaces, services or models when diagnosing access or configuring the agent.",
-            json!({"kind":{"enum":["tool","toolset","workspace","service","model"]},"query":{"type":"string"},"cursor":cursor}),
+            "Check grants and active selections for tools, toolsets, workspaces, apps or models when diagnosing access or configuring the agent.",
+            json!({"kind":{"enum":["tool","toolset","workspace","app","model"]},"query":{"type":"string"},"cursor":cursor}),
             json!([]),
         ),
         "self.history" => (
@@ -34,7 +33,7 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!([]),
         ),
         "self.update" => (
-            "Change only your own permitted settings. Read self.get first. On conflict reload before merging.",
+            "Change only your own permitted settings. Read self_get first. On conflict reload before merging.",
             json!({"patch":patch,"expected_revision":revision,"reason":{"type":"string","maxLength":512}}),
             json!(["patch", "expected_revision"]),
         ),
@@ -44,7 +43,7 @@ pub(super) fn descriptor(name: &str) -> Value {
             json!(["revision", "expected_revision"]),
         ),
         "context.preview" => (
-            "Inspect the assembled context and tools for debugging or preview a self.update patch. Changes nothing and calls no model.",
+            "Inspect the assembled context and tools for debugging or preview a self_update patch. Changes nothing and calls no model.",
             json!({"patch":patch}),
             json!([]),
         ),
@@ -257,8 +256,7 @@ pub(super) fn project(mut raw: Value, fields: &Value) -> Value {
         "description",
         "instructions",
         "tools",
-        "default_services",
-        "default_workspaces",
+        "default_selection",
         "model",
         "inference",
         "avatar",
@@ -311,7 +309,7 @@ pub(crate) fn receipt(a: &Value, patch: &Value) -> Value {
             };
             when[key] = json!(match key {
                 "name" | "avatar" | "description" => "immediate",
-                "default_workspaces" | "default_services" => "new_session",
+                "default_selection" => "new_session",
                 "tools" | "instructions.self" => "next_run_or_refresh",
                 _ => "next_run",
             });
@@ -460,13 +458,8 @@ impl Catalog {
                 next["webui"]["avatar"] = json!({"preset":preset});
                 continue;
             }
-            if field == "default_workspaces" {
-                next.as_object_mut().unwrap().remove("default_workspace");
-            }
             if restoring && value.is_null() {
-                if field == "default_services" || field == "default_workspaces" {
-                    // Absence meant implicit selection in old versions. Never recover
-                    // obsolete permissions or silently enable unrelated new services.
+                if field == "default_selection" {
                     next[field] = json!([]);
                     continue;
                 }
@@ -503,7 +496,7 @@ impl Catalog {
                 }
                 "tools" => {
                     let AuthorizedMembers { tools, sets, .. } =
-                        self.authorized_members(a, OiScope::ListWorkspaces)?;
+                        self.authorized_members(a, OiScope::Exclude)?;
                     for b in value.as_array().ok_or("invalid: tools")? {
                         if b.as_object().is_some_and(|o| o.len() != 1) {
                             return Err("invalid: tool binding".into());
@@ -542,7 +535,7 @@ impl Catalog {
                     }
                 }
                 "inference" if value.is_object() => {}
-                "default_workspaces" | "default_services" if value.is_array() => {}
+                "default_selection" if value.is_array() => {}
                 _ => return Err(format!("invalid: value for {field}")),
             }
             next[field] = value.clone();
@@ -560,7 +553,7 @@ impl Catalog {
         let owner = string(a, "owner")?;
         let agent = string(a, "id")?;
         let mut items = vec![];
-        let selected = self.selected_members(a, OiScope::ListWorkspaces)?;
+        let selected = self.selected_members(a, OiScope::AllowedInstances)?;
         let bound = |id: &Value| selected.iter().any(|t| t["id"] == *id);
         let active = |id: &Value| array(dir).any(|t| t["id"] == *id);
         let want = |k: &str| args["kind"].is_null() || args["kind"] == k;
@@ -605,30 +598,16 @@ impl Catalog {
                 items.push(json!({"kind":"model","id":m,"active":run["agent_snapshot"]["model"]["default"]==m||run["agent_snapshot"]["model"]==m}));
             }
         }
-        if want("workspace") {
-            for w in array(&self.workspaces_for(owner, false, agent, false)?) {
-                items.push(json!({"kind":"workspace","instance":w["instance"],"workspace_ref":w["workspace_ref"],"name":w["name"],
-                    "active":array(dir).any(|t|t["instance"]==w["instance"]&&t["binding"]["workspace"]["workspace_ref"]==w["workspace_ref"])}));
-            }
-        }
-        if want("service") {
-            let authorized = self.authorized_members(a, OiScope::ListWorkspaces)?;
-            let mut services = BTreeMap::new();
-            for t in authorized
-                .tools
-                .values()
-                .filter(|t| t["source"] == "oi" && t["binding"]["managed"].is_null())
-            {
-                let key = string(t, "toolset")?;
-                let item=services.entry(key).or_insert_with(||json!({"kind":"service","id":key,"instance":t["instance"],"name":t["binding"]["service"],"active":false,"bound":false}));
-                if bound(&t["id"]) {
-                    item["bound"] = json!(true);
-                    if active(&t["id"]) {
-                        item["active"] = json!(true);
-                    }
+        if want("workspace") || want("app") {
+            for row in array(&self.capabilities_for(owner, false, agent, false)?) {
+                if want(string(row, "kind")?) {
+                    let mut item = row.clone();
+                    item["bound"] =
+                        json!(array(&a["default_selection"]).any(|d| d["ref"] == row["ref"]));
+                    item["active"] = json!(array(dir).any(|t| t["capability_ref"] == row["ref"]));
+                    items.push(item);
                 }
             }
-            items.extend(services.into_values());
         }
         page(items, args)
     }

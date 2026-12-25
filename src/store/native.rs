@@ -56,7 +56,7 @@ pub(crate) struct Endpoint {
     #[serde(default)]
     share_with_executor: Vec<String>,
     #[serde(default)]
-    approval_services: Vec<String>,
+    approval_instances: Vec<String>,
 }
 fn secret(literal: &str, name: &str) -> anyhow::Result<String> {
     let value = if !name.is_empty() {
@@ -127,7 +127,7 @@ impl Endpoint {
             members.entry(app.clone()).or_default();
             events.insert(app,json!([{"name":"run_completed","schema":{"type":"object","required":["status"],"properties":{"status":{"type":"string"}},"additionalProperties":false}}]));
         }
-        let apps=members.into_iter().map(|(app,m)|json!({"app":app,"ready":true,"actions":m.into_values().collect::<Vec<_>>(),"events":events.get(&app).cloned().unwrap_or_else(||json!([])) })).collect::<Vec<_>>();
+        let apps=members.into_iter().map(|(app,m)|json!({"app":app,"package":app,"ready":true,"actions":m.into_values().collect::<Vec<_>>(),"events":events.get(&app).cloned().unwrap_or_else(||json!([])) })).collect::<Vec<_>>();
         loom_oic_sdk::registration(&channel.unwrap_or_default(), json!(apps)).map(Some)
     }
     fn wire(&self) -> anyhow::Result<Peer> {
@@ -185,35 +185,36 @@ pub(crate) fn static_token(
 }
 /// Aliases are provisioned client identities, never OIS discovery identities.
 /// Do not accept a dynamic link or substitute a default credential here.
-pub(crate) fn service_peer(
+pub(crate) fn instance_peer(
     instance: &str,
     alias: &str,
     origin: &str,
 ) -> std::result::Result<(Endpoint, String), String> {
     let mut peers = configured().map_err(|e| e.to_string())?;
-    let ep = peers.remove(alias).ok_or("missing OIS service peer")?;
+    let ep = peers.remove(alias).ok_or("missing OIS instance peer")?;
     if ep.origin.trim_end_matches('/') != origin
         || alias == instance
         || ep.consumer_token_env.is_empty()
     {
-        return Err("invalid OIS service credential binding".into());
+        return Err("invalid OIS instance credential binding".into());
     }
     if let Some(default) = peers.get(instance)
         && (ep.realm != default.realm
             || ep.endpoint != default.endpoint
             || (!default.origin.is_empty() && default.origin.trim_end_matches('/') != origin))
     {
-        return Err("conflict: service peer belongs to another OIS".into());
+        return Err("conflict: instance peer belongs to another OIS".into());
     }
     if peers
         .values()
         .any(|p| p.realm == ep.realm && p.endpoint == ep.endpoint && p.peer == ep.peer)
     {
-        return Err("conflict: service peer must have a distinct Core identity".into());
+        return Err("conflict: instance peer must have a distinct Core identity".into());
     }
     ep.link()
-        .map_err(|_| "invalid OIS service peer transport")?;
-    let token = secret("", &ep.consumer_token_env).map_err(|_| "missing OIS service credential")?;
+        .map_err(|_| "invalid OIS instance peer transport")?;
+    let token =
+        secret("", &ep.consumer_token_env).map_err(|_| "missing OIS instance credential")?;
     Ok((ep, token))
 }
 fn map_err(e: impl fmt::Display) -> StoreError {
@@ -234,15 +235,15 @@ fn configs(c: &Connection) -> Result<BTreeMap<String, Endpoint>> {
 }
 pub(crate) fn prepare_binding(
     data: Value,
-    services: &[Value],
+    instances: &[Value],
 ) -> std::result::Result<Value, String> {
     // Never accept env references or inbound grants through remote discovery.
     let mut safe = json!({"realm":data["realm"],"endpoint":data["endpoint"],"peer":data["peer"],"key":data["key"],"redis_url":data["redis_url"]});
     if let Ok(exec) = serde_json::from_value::<Publication>(data["executor"].clone())
         && exec.expected_source.app == "code-mode"
         && exec.expected_source.action == "execute"
-        && services.iter().any(|s| {
-            s["id"] == exec.service
+        && instances.iter().any(|s| {
+            s["id"] == exec.instance_ref
                 && s["ready"] == true
                 && s["actions"].as_array().is_some_and(|members| {
                     members.iter().any(|m| {
@@ -294,7 +295,7 @@ pub(crate) fn bind(
     if safe["executor"].is_object()
         && sets
             .iter()
-            .any(|s| s["ready"] == true && s["service"] == safe["executor"]["service"])
+            .any(|s| s["ready"] == true && s["instance_ref"] == safe["executor"]["instance_ref"])
     {
         c.execute("INSERT INTO oi_executor_grants(plugin,instance,plugin_rev,settings_rev) VALUES(?,?,?,?)",
             params![key,instance,field(plugin,"revision").map_err(|e|e.to_string())?,field(settings,"revision").map_err(|e|e.to_string())?])
@@ -348,7 +349,7 @@ impl Store {
             e["realm"],
             e["from"],
             p["principal"],
-            entry["service"],
+            entry["instance_ref"],
             entry["action"],
             entry["expected_source"],
             agent
